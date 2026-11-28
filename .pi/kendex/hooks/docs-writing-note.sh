@@ -5,13 +5,112 @@
 # matcher: Edit|MultiEdit|Write
 # description: On the first Markdown edit of a session, hands the session the edited file's docs-writing type and the paths of that type's reference and example, as the commit-guards md-type lane installed in this hook's own scope routes them, once per session. The first line is `docs-writing-note: path=<file> type=<type>`, or `type=unclassified` naming the route table in docs-writing's SKILL.md. Later Markdown edits of the session, any other edit, a git-ignored file and a file outside a repository get nothing. Claude Code Bash edits are detected after successful tool calls by the companion docs-writing-bash-note, from tracked Markdown changes in git, including changes already dirty when the call began. A Claude Code subagent counts as its own session. Codex reports the edit as apply_patch, and the hook reads the patch's Add, Update, Move and Delete headers, excluding deleted files and taking a moved file by its destination; a Codex subagent shares its lead's session. Not run on copilot: preToolUse has no measured additionalContext delivery to the model. Not run on gemini: the BeforeTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it reads hooks as advisory prose and executes no edit event. Not run on antigravity: its toolCall.args payload has no tool_input.file_path reader here.
 # summary: Points the assistant at the docs-writing rules and example for the first Markdown file it edits in a session. Deleted files need no reminder, and every edit remains allowed.
-# safety: Advisory reader. Reads the tool payload. After Bash, reads tracked Markdown status from git; a call with none costs one git read, and an existing session marker costs none. Runs `git rev-parse` in the session's directory to bound its install walk. Runs only the commit-guards md-type installed with this hook, never one found from the edited path; md-type reads the edited repository's installed docs-writing files as data and runs `git rev-parse` and `git check-ignore` there. Writes one marker file per session under the XDG state directory, and prunes markers older than 30 days. Missing tools, an unreadable payload, a missing judge or an unwritable marker produce a keyed notice at exit 0. Uses additionalContext on stdout because successful stderr does not reach the Claude Code model.
+# safety: Advisory reader. Reads the tool payload. After Bash, reads tracked Markdown status from git; a call with none costs one git read, and an existing session marker costs none. Uses the Pi carrier's registration for its install or runs `git rev-parse` in the session's directory to bound the other harnesses' install walk. Runs only the commit-guards md-type installed with this hook, never one found from the edited path; md-type reads the edited repository's installed docs-writing files as data and runs `git rev-parse` and `git check-ignore` there. Writes one marker file per session under the XDG state directory, and prunes markers older than 30 days. Missing tools, an unreadable payload, a missing judge or an unwritable marker produce a keyed notice at exit 0. Uses additionalContext on stdout because successful stderr does not reach the Claude Code model.
 # timeout: 10
 # harnesses: [claude, codex, pi]
 # requires-skills: [docs-writing]
 # requires: [docs-writing-bash-note]
 # requires-on: [claude]
+# reads-registration: true
 # ---
+# kendex: a pi-hooks carrier before 0.19.3 names no registration, so this
+# render reads it from the path the registry spawned (docs/adapters/pi.md).
+if [ -z "${KENDEX_HOOK_SCOPE+set}${KENDEX_HOOK_ROOT+set}" ]; then
+  kendex_hook_at=${BASH_SOURCE[0]-}
+  kendex_hook_tail='/kendex/hooks/docs-writing-note.sh'
+  kendex_hook_scope=''
+  case ${kendex_hook_at//\\//} in
+    */.pi"$kendex_hook_tail") kendex_hook_scope=project ;;
+    *"$kendex_hook_tail") kendex_hook_scope=global ;;
+  esac
+  if [ "$kendex_hook_scope" = project ]; then
+    kendex_hook_win=''
+    case ${OSTYPE-} in msys* | cygwin* | win32*) kendex_hook_win=1 ;; esac
+    kendex_hook_home=${HOME-}
+    [ -z "$kendex_hook_win" ] || kendex_hook_home=${USERPROFILE-}
+    kendex_hook_rest=${PI_CODING_AGENT_DIR-}
+    kendex_hook_rest=${kendex_hook_rest#"${kendex_hook_rest%%[![:space:]]*}"}
+    kendex_hook_rest=${kendex_hook_rest%"${kendex_hook_rest##*[![:space:]]}"}
+    case $kendex_hook_rest in
+      '~') kendex_hook_rest=$kendex_hook_home ;;
+      '~/'*) kendex_hook_rest=$kendex_hook_home/${kendex_hook_rest:2} ;;
+    esac
+    kendex_hook_rest=${kendex_hook_rest//\\//}
+    kendex_hook_lead=''
+    if [ -z "$kendex_hook_win" ]; then
+      case $kendex_hook_rest in /*) ;; *) kendex_hook_rest='' ;; esac
+    else
+      case $kendex_hook_rest in
+        [A-Za-z]:/*) kendex_hook_lead=${kendex_hook_rest:0:2} kendex_hook_rest=${kendex_hook_rest:2} ;;
+        //[!/]*/[!/]*) kendex_hook_lead=/ ;;
+        *) kendex_hook_rest='' ;;
+      esac
+    fi
+    kendex_hook_global=''
+    if [ -n "$kendex_hook_rest" ]; then
+      while [ -n "$kendex_hook_rest" ]; do
+        kendex_hook_part=${kendex_hook_rest%%/*}
+        case $kendex_hook_rest in */*) kendex_hook_rest=${kendex_hook_rest#*/} ;; *) kendex_hook_rest='' ;; esac
+        case $kendex_hook_part in
+          '' | .) ;;
+          ..) kendex_hook_global=${kendex_hook_global%/*} ;;
+          *) kendex_hook_global=$kendex_hook_global/$kendex_hook_part ;;
+        esac
+      done
+      kendex_hook_global=$kendex_hook_lead${kendex_hook_global:-/}
+    fi
+    kendex_hook_pi=${kendex_hook_at//\\//}
+    kendex_hook_pi=${kendex_hook_pi%"$kendex_hook_tail"}
+    if [ -n "$kendex_hook_global" ] && [ "$kendex_hook_global" = "$kendex_hook_pi" ]; then
+      kendex_hook_scope=global
+      kendex_hook_project=${kendex_hook_pi%/.pi}
+      case $kendex_hook_project in '' | [A-Za-z]:) kendex_hook_project=$kendex_hook_project/ ;; esac
+      # The carrier's project: config.ts::walkProjectRoot from its cwd.
+      kendex_hook_here=$(pwd -P 2>/dev/null) || kendex_hook_here=''
+      while [ -n "$kendex_hook_here" ]; do
+        [ ! -f "$kendex_hook_here/.kendex-lock.json" ] || break
+        if [ "$kendex_hook_here" -ef "$kendex_hook_home" ]; then
+          kendex_hook_here=''
+          break
+        fi
+        for kendex_hook_marker in .claude .codex .opencode .cursor .pi .agents .gemini; do
+          [ ! -d "$kendex_hook_here/$kendex_hook_marker" ] || break 2
+        done
+        case $kendex_hook_here in
+          */?*)
+            kendex_hook_here=${kendex_hook_here%/*}
+            kendex_hook_here=${kendex_hook_here:-/}
+            ;;
+          *) kendex_hook_here='' ;;
+        esac
+      done
+      if [ -n "$kendex_hook_here" ] && [ "$kendex_hook_here" -ef "$kendex_hook_project" ]; then
+        kendex_hook_scope=both
+      fi
+    else
+      kendex_hook_tail=/.pi$kendex_hook_tail
+    fi
+  fi
+  if [ "$kendex_hook_scope" = both ]; then
+    printf '%s\n' 'kendex-hook-scope-overlap: hook=docs-writing-note carrier=pi-hooks>=0.19.3' 'The hook did not run, and the call goes ahead: PI_CODING_AGENT_DIR names this project'\''s .pi, so one Pi registry file is both the project'\''s and the global one, and this pi-hooks carrier does not say which registration started the hook. Update pi-hooks to 0.19.3 or later, which names the registration, or point PI_CODING_AGENT_DIR at a directory outside the project.'
+    exit 0
+  fi
+  case $kendex_hook_scope in
+    project | global)
+      kendex_hook_root=${kendex_hook_at:0:${#kendex_hook_at}-${#kendex_hook_tail}}
+      case ${kendex_hook_root//\\//} in
+        '') kendex_hook_root=${kendex_hook_at:0:1} ;;
+        [A-Za-z]:) kendex_hook_root+=${kendex_hook_at:2:1} ;;
+      esac
+      case ${kendex_hook_root//\\//} in
+        /* | [A-Za-z]:/*) export KENDEX_HOOK_SCOPE=$kendex_hook_scope KENDEX_HOOK_ROOT="$kendex_hook_root" ;;
+      esac
+      ;;
+  esac
+  unset kendex_hook_at kendex_hook_tail kendex_hook_scope kendex_hook_win kendex_hook_home \
+    kendex_hook_rest kendex_hook_lead kendex_hook_global kendex_hook_part kendex_hook_pi \
+    kendex_hook_project kendex_hook_here kendex_hook_marker kendex_hook_root
+fi
 
 set -euo pipefail
 
@@ -119,33 +218,64 @@ while IFS= read -r candidate; do
 done <<<"$TARGETS"
 [ -n "$TARGET" ] || exit 0
 
-# The harness this copy was installed for, from where kendex renders it,
-# for the marker.
-HOOK_DIR=$(cd -- "${BASH_SOURCE[0]%/*}" 2>/dev/null && pwd -P) || HOOK_DIR=""
-case "$HOOK_DIR" in
-  */.claude/hooks) HARNESS=claude ;;
-  */.codex/hooks | "${CODEX_HOME:-/nonexistent}/hooks") HARNESS=codex ;;
-  */.pi/agent/kendex/hooks | */.pi/kendex/hooks | "${PI_CODING_AGENT_DIR:-/nonexistent}/kendex/hooks") HARNESS=pi ;;
-  "") HARNESS=unknown ;;
-  *) HARNESS=source ;;
+# Pi's registration names its own skills. The parent of a global Pi root
+# can be an unrelated checkout and cannot supply skills to that install.
+HOOK_DIR=${BASH_SOURCE[0]%/*}
+NATIVE_ROOT=""
+SHARED_ROOT=""
+# A registered Codex home can also end in kendex.
+install_harness=unknown
+case "${KENDEX_HOOK_SCOPE:-}:$HOOK_DIR" in
+  :*/kendex/hooks | :kendex/hooks)
+    if [[ "$HOOK_DIR" = "${CODEX_HOME:-}/hooks" ||
+          ( "${CODEX_HOME:-}" = /* && "$HOOK_DIR" -ef "$CODEX_HOME/hooks" ) ]]; then
+      install_harness=codex
+    else
+      install_harness=pi
+    fi
+    ;;
 esac
-# The skills come from this hook's own install, never from the edited path,
-# which a clone or another project controls. The walk goes from the hook's
-# physical directory up five levels, each level's `skills/` and shared
-# `.agents/skills/` tree, which reaches a harness's own copy delivery such as
-# ~/.codex/skills, stopping after the open repository's root and after the
-# home directory; then the home's shared tree, for a harness root CODEX_HOME
-# or PI_CODING_AGENT_DIR moved out of the home. At the root only
-# `.agents/skills/` is read: a repository's own `skills/` is a catalog's
-# source tree, not an install (docs/adapters/README.md). This departs from
-# hooks/lane-mail-check.sh's reader walk, which stops before the root and
-# reads the root's `.agents/skills/` last, after the home's tree: here a hook
-# installed in the repository takes the repository's install before any
-# global one, while a global hook never reaches that root.
-HOME_DIR=$(cd -- "${HOME:-/}" 2>/dev/null && pwd -P) || HOME_DIR=""
-[ -n "$ROOT" ] || ROOT=$(git -C "$BASE" rev-parse --show-toplevel 2>/dev/null) || ROOT=""
+case "${KENDEX_HOOK_SCOPE:-}:$install_harness" in
+  global:* | project:*)
+    HARNESS=pi
+    pi_root=${KENDEX_HOOK_ROOT:-}
+    if [ -n "$pi_root" ]; then
+      if [ "$KENDEX_HOOK_SCOPE" = project ]; then
+        NATIVE_ROOT="$pi_root/.pi"
+        SHARED_ROOT="$pi_root"
+      else
+        NATIVE_ROOT="$pi_root"
+        SHARED_ROOT=${HOME:-}
+      fi
+    fi
+    ;;
+  *:pi) HARNESS=pi ;; # An older Pi carrier supplies no install.
+  *)
+    # Other harnesses name the marker by the install directory. Their skill
+    # walk stops at the repository or home and never uses catalog sources
+    # from the repository root.
+    HOOK_DIR=$(cd -- "$HOOK_DIR" 2>/dev/null && pwd -P) || HOOK_DIR=""
+    case "$HOOK_DIR" in
+      */.claude/hooks) HARNESS=claude ;;
+      */.codex/hooks | "${CODEX_HOME:-/nonexistent}/hooks") HARNESS=codex ;;
+      "") HARNESS=unknown ;;
+      *) if [ "$install_harness" = codex ]; then HARNESS=codex; else HARNESS=source; fi ;;
+    esac
+    HOME_DIR=$(cd -- "${HOME:-/}" 2>/dev/null && pwd -P) || HOME_DIR=""
+    [ -n "$ROOT" ] || ROOT=$(git -C "$BASE" rev-parse --show-toplevel 2>/dev/null) || ROOT=""
+    ;;
+esac
 in_scope() { # SKILL — the skill's directory in this hook's install; 1 when none
   local at="$HOOK_DIR" levels=0 candidate
+  if [ "$HARNESS" = pi ]; then
+    for candidate in "${NATIVE_ROOT:+$NATIVE_ROOT/skills/$1}" "${SHARED_ROOT:+$SHARED_ROOT/.agents/skills/$1}"; do
+      if [ -d "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    done
+    return 1
+  fi
   [ -n "$at" ] || return 1
   while [ "$levels" -lt 5 ] && [ "$at" != / ]; do
     for candidate in "$at/skills/$1" "$at/.agents/skills/$1"; do
@@ -177,6 +307,12 @@ ROUTE=""
 ROUTE_STATUS=0
 JUDGE=""
 if GUARDS=$(in_scope commit-guards); then JUDGE="$GUARDS/scripts/md-type"; fi
+# A project docs-writing install can use the user's shared md-type even
+# when commit-guards was installed only at global scope.
+if [ ! -f "$JUDGE" ] && [ "${KENDEX_HOOK_SCOPE:-}" = project ] &&
+   [ -n "${KENDEX_HOOK_ROOT:-}" ] && [ -n "${HOME:-}" ]; then
+  JUDGE="$HOME/.agents/skills/commit-guards/scripts/md-type"
+fi
 if [ -n "$JUDGE" ] && [ -f "$JUDGE" ]; then
   ROUTE=$("$BASH" "$JUDGE" --route "$TARGET" 2>&1) || ROUTE_STATUS=$?
 else
