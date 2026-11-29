@@ -177,6 +177,13 @@ enum Verb {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    #[command(hide = true)]
+    HostedLaunchJob {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        intent: String,
+    },
     /// Start a command detached as a recorded job: a transient user unit
     /// where the user manager lingers, else a `setsid` group, the record
     /// `PATH.runner` written whole before the start. The job writes the
@@ -470,8 +477,8 @@ enum Verb {
     /// refusal, with nothing started or synced, at exit 1:
     /// `server-socket-unrecorded field=server_socket`, `session-unrecorded
     /// field=session_id`, `harness-unnamed`, `session-missing`,
-    /// `watch-flags-unrecorded`, and the start transition's own, such as
-    /// `intent-open`.
+    /// `watch-flags-unrecorded`, `watch-repo-unresolved`, and the start
+    /// transition's own, such as `intent-open`.
     ResumeController {
         #[command(flatten)]
         target: Target,
@@ -2016,6 +2023,19 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 &SystemClock,
             )?)?
         }
+        Verb::HostedLaunchJob { file, intent } => {
+            // The caller already reported skipped settings before admission.
+            let settings = load_settings(&flags)?;
+            effects::run_hosted_launch_job(
+                &file,
+                &intent,
+                &settings,
+                &Env::system()?,
+                locking,
+                &SystemClock,
+            )?;
+            serde_json::Value::Null
+        }
         Verb::LaunchJob {
             name,
             run,
@@ -2668,15 +2688,25 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             interval,
             max_loops,
             since,
-            repos,
+            mut repos,
             credential_selected,
             fresh,
             reach: _,
         } => {
+            let origin = repos
+                .is_empty()
+                .then(|| watch_origin(&settings))
+                .transpose()?;
             if !credential_selected {
                 ready::admit(ready::Duty::Watch, &settings)?;
                 return Err(reexec_with_github_auth(&settings));
             }
+            let recovery = origin.map(|repo| {
+                let line = format!("watch-repo-recovered repo={repo} source=origin");
+                let _ = writeln!(std::io::stderr(), "{line}");
+                repos.push(repo);
+                line
+            });
             watch::github::install_sign_in(&settings.roots.project);
             let path = target_path(&target, &settings);
             let paths = watch::Paths::of(&path)?;
@@ -2750,6 +2780,7 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 verifying,
                 &env,
                 locking,
+                recovery,
             );
             watch::report::register(&mut runner, &path, &settings, repos.clone(), shared.clone());
             watch::retention::register(&mut runner, &path, &settings, locking)?;
@@ -2793,9 +2824,12 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             let path = target_path(&target, &settings);
             let program = watch_program(flags)?;
             if foreground {
-                let words = recorded_run_words(&path)?;
+                let words = recorded_run_words(&path, &settings)?;
                 let argv = effects::watch_argv(&path, &settings, &program, &words)?;
                 return Err(become_watch(&argv));
+            }
+            if repos.is_empty() {
+                watch_origin(&settings)?;
             }
             let words = run_words(interval, max_loops, since, repos);
             let name = format!("watch-{}", Env::system()?.iso().replace(['-', ':'], ""));
@@ -2836,17 +2870,37 @@ fn watch_program(flags: &Flags) -> Result<Vec<String>> {
 /// `watch run`'s flag words as the last claimed runner beside the fleet
 /// state at `path` recorded them: what a restart's watch runs with.
 /// Refuses `watch-flags-unrecorded` where no runner has recorded any.
-fn recorded_run_words(path: &Path) -> Result<Vec<String>> {
+fn recorded_run_words(path: &Path, settings: &Settings) -> Result<Vec<String>> {
     let paths = watch::Paths::of(path)?;
     let Some(recorded) = watch::claim::read_flags(&paths)? else {
         return Err(orch_runtime::error::WatchError::FlagsUnrecorded { path: paths.flags }.into());
     };
+    if recorded.repos.is_empty() {
+        // Refuse before launch while leaving the child to report its recovery.
+        watch_origin(settings)?;
+    }
     Ok(run_words(
         Some(recorded.interval),
         Some(recorded.max_loops),
         recorded.since,
         recorded.repos,
     ))
+}
+
+fn watch_origin(settings: &Settings) -> Result<String> {
+    let project = &settings.roots.project;
+    match orch_runtime::repo::origin(&orch_runtime::repo::resolver(project), project) {
+        Ok(repo) => Ok(repo),
+        Err(cause) => Err(agent_runtime::Error::refused(
+            "watch-repo-unresolved",
+            &[
+                ("checkout", &project.display().to_string()),
+                ("cause", &cause.to_string()),
+                ("repair", "start with --repo OWNER/REPO"),
+            ],
+        )
+        .into()),
+    }
 }
 
 /// `watch run`'s flag words for the values a start names, in its own
@@ -3820,7 +3874,8 @@ fn resume_controller(
     let settings = on_recorded_server(settings, &path)?;
     let choice = agent_runtime::controller::successor::resumed(&settings.launch, &path)?;
     // The start's companion reach adds the mailbox and server words.
-    let words = effects::watch_words(&path, &watch_program(flags)?, &recorded_run_words(&path)?);
+    let recorded = recorded_run_words(&path, &settings)?;
+    let words = effects::watch_words(&path, &watch_program(flags)?, &recorded);
     let mut start: StartController = serde_json::from_value(serde_json::json!({
         "controller": choice["successor"],
         "watch": words,
@@ -4205,7 +4260,7 @@ fn applied_effect(
         if let Some(reach) = &notice_reach {
             orch_runtime::validate::run::deliver_owed(settings, reach, path, env, locking)?;
         }
-        let Some(outcome) = effects::run(
+        let hosted = effects::start_hosted_launch(
             path,
             request,
             &applied.report,
@@ -4213,8 +4268,27 @@ fn applied_effect(
             env,
             locking,
             &SystemClock,
-        )?
-        else {
+        )?;
+        let outcome = if let Some(hosted) = hosted {
+            if let Some(mut stderr) = hosted.stderr {
+                let _ = std::io::copy(&mut stderr, &mut std::io::stderr().lock());
+            }
+            match hosted.reply.result {
+                Some(applied) => Some(effects::Effected::Recorded(applied)),
+                None => answered(true, &serde_json::to_string(&hosted.reply)?, 1),
+            }
+        } else {
+            effects::run(
+                path,
+                request,
+                &applied.report,
+                settings,
+                env,
+                locking,
+                &SystemClock,
+            )?
+        };
+        let Some(outcome) = outcome else {
             return Ok(OpAnswer {
                 reply: serde_json::to_value(applied)?,
                 settled: None,
