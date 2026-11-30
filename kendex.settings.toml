@@ -100,33 +100,29 @@ ORCH_LANE_CLOUD_REPOS = "2claude=vanillagreencom/vsys,3claude=vanillagreencom/vs
 # Execute the audit's accepted creations and cancellations without a question.
 PM_CREATE_AUTONOMY = "auto"
 
-# Second-opinion order: Claude CLI first, then GPT through the Copilot seat
-# (pi-copilot-gpt, 1copilot), then Codex CLI as the fallback. The owner set
-# this order for the organization's repositories on 2026-11-01 (Slack
-# 1793558900.347579): the package must not default to Copilot first.
+# VSYS-ORCH-03 tries Claude first, then Pi on 1copilot, then Codex.
 SECOND_OPINION_MODELS = "claude pi-copilot-gpt codex"
 
-# Each entry pins its model and command, and runs only when its room command
-# picks an account with room. A refused room check skips that entry and the
-# roster continues. The pi-copilot-gpt check refuses while no Copilot pool
-# reading exists for a Pi account (ORCH_LANE_COPILOT_POOL); the fix is that
-# reading, not an empty check. The claude entry loads no project settings or
-# hooks (--setting-sources=). Organization common block: Jarvis directives
-# 1793840201-1115901-5626 and 1793840144-1107653-31129 (owner Slack
-# 1793840110.122229, 1793840145.668199).
-SECOND_OPINION_CLAUDE_MODEL = "claude-opus-5.5"
+# Pin Opus 5.5 because the built-in command resolves the standard tier's opus alias.
 SECOND_OPINION_CLAUDE_CMD = "claude -p --output-format json --no-session-persistence --model claude-opus-5-5 --effort high --restricted --permission-mode dontAsk --tools Bash,Read,Glob,Grep --allowedTools Bash(read-only:true),Read,Glob,Grep --setting-sources="
+# The custom Claude command needs its own account check for the pinned model.
 SECOND_OPINION_CLAUDE_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness claude --native-model claude-opus-5-5 --max-pct 100"
+
+# Declare the custom Pi reviewer's GPT identity so GPT sessions skip it.
 SECOND_OPINION_PI_COPILOT_GPT_MODEL = "github-copilot/gpt-6.1-sol"
+# Pi on 1copilot offers GPT-6.1 Sol. The built-in command requests GPT-6.2 Sol.
 SECOND_OPINION_PI_COPILOT_GPT_CMD = "pi -p --no-session --no-extensions --model github-copilot/gpt-6.1-sol --thinking high --tools read,grep,find,ls"
+# The custom Pi command has no Git tool and needs the diff in its prompt.
 SECOND_OPINION_PI_COPILOT_GPT_INLINE_DIFF = "1"
+# The custom Pi command needs its own check of the Copilot seat's GPT-6.1 Sol quota.
 SECOND_OPINION_PI_COPILOT_GPT_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness pi --native-model github-copilot/gpt-6.1-sol --max-pct 100"
-SECOND_OPINION_CODEX_MODEL = "gpt-6.2-sol"
+
+# VSYS-ORCH-03 routes the fallback through this command, with GH_TOKEN removed.
 SECOND_OPINION_CODEX_CMD = "env -u GH_TOKEN codex exec --disable hooks -m gpt-6.2-sol -s read-only -c model_reasoning_effort=xhigh --ephemeral"
+# The custom Codex command needs the account judge to enforce the binding limit on the allowed accounts.
 SECOND_OPINION_CODEX_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness codex --native-model gpt-6.2-sol --binding-floor --max-pct 100"
 
-# Repo instruction files appended to the review prompt (repo-rule lens).
-# Empty disables.
+# Keep the prompt scoped to vsys's agent and Copilot rules. The default also loads code-review.md.
 SECOND_OPINION_REVIEW_INSTRUCTIONS = "AGENTS.md .github/instructions/*.instructions.md .github/copilot-instructions.md"
 
 # ── Skill settings ───────────────────────────────────────────────────────
