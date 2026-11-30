@@ -114,7 +114,7 @@ SECOND_OPINION_PI_COPILOT_GPT_INLINE_DIFF = "1"
 # The custom Pi command needs its own check of the Copilot seat's GPT-6.1 Sol quota.
 SECOND_OPINION_PI_COPILOT_GPT_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness pi --native-model github-copilot/gpt-6.1-sol --max-pct 100"
 
-# VSYS-ORCH-03 routes the fallback through this command, with GH_TOKEN removed.
+# VSYS-ORCH-03 routes the codex entry through this command, with GH_TOKEN removed.
 SECOND_OPINION_CODEX_CMD = "env -u GH_TOKEN codex exec --disable hooks -m gpt-6.2-sol -s read-only -c model_reasoning_effort=xhigh --ephemeral"
 # The custom Codex command needs the account judge to enforce the binding limit on the allowed accounts.
 SECOND_OPINION_CODEX_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness codex --native-model gpt-6.2-sol --binding-floor --max-pct 100"
