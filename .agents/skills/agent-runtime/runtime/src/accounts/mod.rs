@@ -824,7 +824,13 @@ pub fn roster_naming(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> std::result::Result<Roster, String> {
-    roster_with(settings, provider, named, false, now)
+    roster_with(settings, provider, named, LocalUsage::All, false, now)
+}
+
+#[derive(Clone, Copy)]
+pub enum LocalUsage {
+    All,
+    Named,
 }
 
 /// Measure the local accounts with the sign-in the pick's launch uses.
@@ -834,17 +840,37 @@ pub fn roster_for_pick(
     req: &PickRequest,
     now: u64,
 ) -> std::result::Result<Roster, String> {
+    roster_for_pick_scoped(settings, provider, req, LocalUsage::All, now)
+}
+
+/// The watch's own-account judgement reads the named local account's
+/// usage while retaining the provider facts used by the fleet pick.
+pub fn roster_for_pick_scoped(
+    settings: &Env,
+    provider: Option<Provider>,
+    req: &PickRequest,
+    local_usage: LocalUsage,
+    now: u64,
+) -> std::result::Result<Roster, String> {
     let model = req.model.as_deref().unwrap_or("");
     let billed = req.harness.billed(model);
     let named = billed.zip(req.lane.as_deref());
     let use_declared_tokens = billed.is_some_and(|billed| measures_declared_token(req, billed));
-    roster_with(settings, provider, named, use_declared_tokens, now)
+    roster_with(
+        settings,
+        provider,
+        named,
+        local_usage,
+        use_declared_tokens,
+        now,
+    )
 }
 
 fn roster_with(
     settings: &Env,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
+    local_usage: LocalUsage,
     use_declared_tokens: bool,
     now: u64,
 ) -> std::result::Result<Roster, String> {
@@ -858,6 +884,7 @@ fn roster_with(
         &accounts,
         provider,
         named,
+        local_usage,
         use_declared_tokens,
         now,
     )
@@ -2424,6 +2451,8 @@ fn judge(
 const EXCLUDED: &str = "excluded";
 const NOT_SIGNED_IN: &str = "not-signed-in";
 pub(super) const PLAN_ENDED: &str = "plan_ended";
+/// The declared credential's usage 429 when the folder supplies the reading.
+const DECLARED_USAGE_429: &str = "declared_usage_429";
 
 /// Whether `req` is a controller's question about one account by name: the
 /// read of its own account at its trigger (`Caller::own_account`) and the
@@ -2701,7 +2730,9 @@ pub fn pick(
 /// report nor its kept figure holds spent
 /// ([`AccountRow::session_spent_until`]), the fewest claims first,
 /// then listing order. A usage 429 is eligible only where no reading
-/// confirmed an ended plan. A token renewal 429 posted no usage query.
+/// confirmed an ended plan. Only the launch credential's usage 429 qualifies,
+/// even when another credential supplies the figure. A token renewal 429
+/// posted no usage query.
 /// Unreachable, unauthorized and empty readings provide no fallback. A spent window
 /// admits no start until its reset, and with no plan window read the judge
 /// reads it unmeasured rather than walled, so it is refused here. Nothing measured
@@ -2718,13 +2749,21 @@ fn fallback(
     judged
         .iter()
         .filter(|j| {
-            j.verdict == "unmeasured"
-                && j.row.usage_refused_429()
-                && (j.row.headroom_pct.is_none() || j.usage_stale)
-                && j.row.session_spent_until(now).is_none()
-                && (files.declared(&j.row.config_dir).is_none()
-                    || usage::stored_login(j.row.harness, &j.row.config_dir, now)
-                        == usage::StoredLogin::Held)
+            if j.verdict != "unmeasured"
+                || (j.row.headroom_pct.is_some() && !j.usage_stale)
+                || j.row.session_spent_until(now).is_some()
+            {
+                return false;
+            }
+            if files.declared(&j.row.config_dir).is_none() {
+                return j.row.usage_refused_429();
+            }
+            let launch_refused = j.row.raw[DECLARED_USAGE_429]
+                .as_bool()
+                .unwrap_or_else(|| j.row.usage_refused_429());
+            launch_refused
+                && usage::stored_login(j.row.harness, &j.row.config_dir, now)
+                    == usage::StoredLogin::Held
         })
         .min_by_key(|j| j.claims)
         .cloned()
