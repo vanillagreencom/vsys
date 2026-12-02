@@ -397,6 +397,26 @@ pub struct LandingDisposal {
     pub of: Disposed,
 }
 
+/// Missing proof the close has already read when it asks to end the lane.
+/// Its comment has not been attempted at the confirmation transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseBoxGap {
+    pub note: String,
+    pub comment_at_confirmation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxDelivery {
+    pub repo: String,
+    pub pr: u64,
+}
+
+impl BoxDelivery {
+    pub fn same_pull(&self, other: &Self) -> bool {
+        self.pr == other.pr && self.repo.eq_ignore_ascii_case(&other.repo)
+    }
+}
+
 /// What a landing's disposal gives up: the merge cycle's record, the merged
 /// item's box completion, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1287,6 +1307,11 @@ pub struct LaneMembers {
     /// The landing a close gave up, written as its fleet-log row when it
     /// confirms.
     pub disposed: Option<LandingDisposal>,
+    /// Missing checklist proof retained on a close and its confirmed row.
+    pub box_gap: Option<CloseBoxGap>,
+    /// The named pull request associated with the saved checklist gap,
+    /// including when the check was disposed, or checked clear.
+    pub box_check_delivery: Option<BoxDelivery>,
     /// The lane status an outcome read when the lane had moved under its
     /// intent.
     pub observed_status: Option<LaneStatus>,
@@ -1304,6 +1329,8 @@ impl LaneMembers {
             close: field(path, row, "close")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
+            box_gap: field(path, row, "box_gap")?,
+            box_check_delivery: field(path, row, "box_check_delivery")?,
             observed_status: field(path, row, "observed_status")?,
         })
     }
@@ -1319,6 +1346,8 @@ impl LaneMembers {
         put(row, "close", self.close.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
+        put(row, "box_gap", self.box_gap.as_ref())?;
+        put(row, "box_check_delivery", self.box_check_delivery.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())
     }
 }
@@ -1358,6 +1387,7 @@ pub struct FleetState {
     pub overseer: Option<Overseer>,
     pub fleet_log: Vec<Value>,
     pub triaged: Vec<Value>,
+    pub alert_verdicts: Vec<Value>,
     pub launch_queue: Vec<String>,
     pub intents: Vec<Intent>,
 }
@@ -1401,9 +1431,19 @@ impl FleetState {
             overseer: field(path, doc, "controller")?,
             fleet_log: field(path, doc, "fleet_log")?.unwrap_or_default(),
             triaged: field(path, doc, "triaged")?.unwrap_or_default(),
+            alert_verdicts: alert_verdicts(doc).to_vec(),
             launch_queue: field(path, doc, "launch_queue")?.unwrap_or_default(),
             intents: intents()?,
         })
+    }
+}
+
+/// Preserve a malformed ledger as evidence for the watch's unread report.
+pub(crate) fn alert_verdicts(doc: &Document) -> &[Value] {
+    match doc.get("alerts_triaged") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(rows)) => rows,
+        Some(other) => std::slice::from_ref(other),
     }
 }
 

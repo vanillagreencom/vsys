@@ -70,6 +70,9 @@
 # measured=false, and only this script can tell the two apart: the cause alone
 # does not, so a consumer that must not treat a fallback as a class reads the
 # marker rather than a list of causes of its own.
+# A final measured trivial class adds skill-markdown-render-proof=true when
+# the mixed proof covered a range of skill Markdown and its tracked renders.
+# An absent field carries no proof.
 # Every verdict prints `quick-proof: proved=true|false` on stderr just before
 # its `class:` line. It is true only on --event pull_request, for a trivial
 # answer with HARNESS_CI_TRIVIAL_PATHS unset or empty, where every changed
@@ -133,7 +136,7 @@
 #   trivial  a range confined to kendex manifests, JSON settings files and
 #            Markdown files takes this class at any size by default, except a harness
 #            registry file and .gemini/settings.json (below), changed catalog
-#            selection, a changed .kendex-lock.json and a path
+#            selection, a changed .kendex-lock.json, rule documents and paths
 #            HARNESS_CI_STANDARD_PATHS names. A mixed range needs passing
 #            render proof for its inventoried paths before it can be trivial.
 #            When that range contains only skill Markdown sources and their
@@ -195,6 +198,8 @@
 # or python3-failed.
 # .gemini/settings.json at any depth refuses every narrow class, render
 # included, cause=configuration-source: Gemini's shim owns one key of it.
+# Rule documents named by `rule-doc` in references/narrow-change.conf take
+# standard before render proof or size measurement, cause=rule-document.
 # harness-only removes a byte-exact top-level kendex.toml schema step first.
 # A harness's own registry files, at any depth, refuse every narrow class but
 # render, cause=configuration-source, the files it executes as configuration:
@@ -330,6 +335,7 @@ head="HEAD"
 repo="."
 paths_output=""
 render_probe=false
+skill_markdown_render_proved=false
 changed=""
 # The changed kendex manifests and JSON settings files, one per line.
 QUICK_FILES=""
@@ -572,7 +578,7 @@ quick_proof() { # CLASS
 }
 
 answer() { # CLASS FIELDS [measured]
-  local quick=false
+  local quick=false render_proof=""
   if [ "$render_probe" = true ]; then
     printf 'needs_render_verifier=false\n'
     exit 0
@@ -584,8 +590,11 @@ answer() { # CLASS FIELDS [measured]
   [ "$1" != standard ] || measured=false
   [ "${3:-}" != measured ] || measured=true
   ! quick_proof "$1" || quick=true
+  if [ "$1" = trivial ] && [ "${skill_markdown_render_proved:-false}" = true ]; then
+    render_proof=" skill-markdown-render-proof=true"
+  fi
   printf 'quick-proof: proved=%s\n' "$quick" >&2
-  printf 'class: class=%s measured=%s %s\n' "$1" "$measured" "$2" >&2
+  printf 'class: class=%s measured=%s %s%s\n' "$1" "$measured" "$2" "$render_proof" >&2
   printf 'change_class=%s\n' "$1"
   exit 0
 }
@@ -753,6 +762,7 @@ print("changed" if sides[0] != sides[1] else "unchanged")
 ' "$repo" "$1" "$base_rev" "$head_rev" 2>/dev/null
 }
 
+change_class_path_load "$NARROW_CONF" review || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
 ! path_class_matches before-render standard ||
   answer standard "cause=$CHANGE_CLASS_PATH_CAUSE" measured
 while IFS= read -r path; do
@@ -846,7 +856,7 @@ full_render_candidate() {
   [ "$candidate" = render_candidate=true ]
 }
 
-renders_match() { # [mixed INVENTORIED]
+renders_match() { # [mixed SKILL_MARKDOWN]
   local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version
   if [ "$render_probe" = true ]; then
     local needed=false
@@ -898,9 +908,8 @@ renders_match() { # [mixed INVENTORIED]
       RENDER_BOT_INSTRUCTIONS=true
       verify_args=("${verify_args[@]}" --bot-instructions-from "$BOT_INSTRUCTIONS_DIR")
     fi
-    if [ -n "$base_rev" ] && [ "${1:-}" = mixed ] &&
-      grep -Eq -- '(^|[[:space:]])--allow-record-trails([[:space:]=]|$)' <<<"$verify_help" &&
-      skill_markdown_range "$2"; then
+    if [ -n "$base_rev" ] && [ "${2:-}" = true ] &&
+      grep -Eq -- '(^|[[:space:]])--allow-record-trails([[:space:]=]|$)' <<<"$verify_help"; then
       verify_args=("${verify_args[@]}" --allow-record-trails)
     fi
   fi
@@ -1214,7 +1223,6 @@ case "$inventory_change" in
     fi ;;
 esac
 
-change_class_path_load "$NARROW_CONF" || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
 if path_class_matches narrow standard; then
   narrow_refusal="$CHANGE_CLASS_PATH_CAUSE"
   # Package outputs outside the engine inventory can still be proved by
@@ -1268,15 +1276,17 @@ fi
 docs_read
 
 prove_mixed_renders() {
-  local inventoried
+  local inventoried skill_markdown=false
   inventoried="$(range_inventory_index |
     jq -r --arg changed "$changed" '
       . as $inventory
       | $changed | split("\n")[] | select($inventory[.] != null)
     ')" || answer standard "cause=mixed-render-paths-unreadable"
   [ -n "$inventoried" ] || return 0
-  renders_match mixed "$inventoried" && render_paths_covered "$inventoried" ||
+  ! skill_markdown_range "$inventoried" || skill_markdown=true
+  renders_match mixed "$skill_markdown" && render_paths_covered "$inventoried" ||
     answer standard "$RENDER_REFUSAL" "$RENDER_MEASURED"
+  skill_markdown_render_proved="$skill_markdown"
 }
 
 # A diff that removes test protection, read by the measurement library's

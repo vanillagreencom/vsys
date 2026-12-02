@@ -157,6 +157,9 @@ pub type ForegroundRead<'a> = &'a dyn Fn(u32, Option<Harness>, Option<&Identity>
 /// directory and id.
 pub type SessionFailureRead<'a> =
     &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<Option<session::Failure>>;
+
+/// The latest lead Copilot prompt before the observed Stop, in epoch milliseconds.
+pub type CopilotTurnRead<'a> = &'a dyn Fn(&Path, &str, u64) -> Reading<u64>;
 /// The windows of a session on the server at the socket the controller
 /// record names, else the one the fleet's reach names, with the server's
 /// pid.
@@ -231,6 +234,7 @@ pub struct Readers<'a> {
     /// record read through `session::last_failure`, the one reading of a
     /// failed turn those harnesses write no hook row for.
     pub session_failure: SessionFailureRead<'a>,
+    pub copilot_turn_start: CopilotTurnRead<'a>,
     /// Whether a lane's status file stands.
     pub status_file: &'a dyn Fn(&Path) -> Reading<()>,
     /// The windows of the fleet session; `Gone` for no such session.
@@ -313,6 +317,9 @@ impl Readers<'static> {
             start_epoch: &observe::start_epoch,
             rows: &rows::last_row,
             session_failure: &session_failure,
+            copilot_turn_start: &|home, id, stop_ms| {
+                session::copilot_turn_start_before(home, id, stop_ms)
+            },
             status_file: &status_file,
             windows: &windows,
             receipts: &receipts_in,
@@ -2096,12 +2103,7 @@ pub(super) fn open_restack(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("checkout={} {error}", root.display())),
     };
-    let common = lane_common(&worktree)?;
-    let state_dir = if common == lane_common(project)? {
-        fleet_state_dir.to_path_buf()
-    } else {
-        state_dir_for(&worktree, common)?
-    };
+    let state_dir = local_state_dir(&worktree, project, fleet_state_dir)?;
     match handoff_standing(&state_dir, lane) {
         HandoffReading::None => {}
         HandoffReading::Stands { .. } => return Ok(None),
@@ -4576,6 +4578,22 @@ fn lane_state_dir(root: &Path) -> Result<PathBuf, String> {
     state_dir_for(root, lane_common(root)?)
 }
 
+/// The local lane's state directory. A worktree of the fleet's repository
+/// shares its resolved directory, including overrides. A connected
+/// worktree's state follows its own checkout settings and common root.
+pub(crate) fn local_state_dir(
+    worktree: &Path,
+    project: &Path,
+    fleet_state_dir: &Path,
+) -> Result<PathBuf, String> {
+    let common = lane_common(worktree)?;
+    if common == lane_common(project)? {
+        Ok(fleet_state_dir.to_path_buf())
+    } else {
+        state_dir_for(worktree, common)
+    }
+}
+
 fn lane_common(root: &Path) -> Result<PathBuf, String> {
     let gitfile = root.join(".git");
     let unread = |cause: String| format!("gitfile-unread path={} {cause}", gitfile.display());
@@ -4937,6 +4955,7 @@ mod tests {
             overseer: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
+            alert_verdicts: Vec::new(),
             launch_queue: Vec::new(),
             intents: Vec::new(),
         };
@@ -5680,6 +5699,7 @@ mod tests {
             overseer: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
+            alert_verdicts: Vec::new(),
             launch_queue: Vec::new(),
             intents: Vec::new(),
         };
