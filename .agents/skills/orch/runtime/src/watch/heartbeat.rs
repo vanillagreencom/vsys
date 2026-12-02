@@ -58,7 +58,7 @@ use crate::settings::Settings;
 use crate::watch::tracker::{OwedItem, Shared};
 use crate::watch::verifying::Lines;
 use crate::watch::{Baseline, Body, Change, Event, Produced, Runner, Tick, ended, github};
-use agent_runtime::accounts::{PickAnswer, PickRequest, Roster, text_or_dash};
+use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, Roster, text_or_dash};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
 
@@ -408,6 +408,7 @@ fn wall_verdict(
         Some(&owed.host),
         None,
         &request,
+        Naming::Judge,
         now,
     ) {
         PickAnswer::Lane(_) => "verdict=queue".to_owned(),
@@ -765,10 +766,8 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             &ctx.path,
             fleet,
             &env,
-            match ctx.repos.as_slice() {
-                [repo] => Some(repo.as_str()),
-                _ => None,
-            },
+            // The oversee workflow passes the item repository first.
+            ctx.repos.first().map(String::as_str),
             &host,
             &reads,
         ) {
