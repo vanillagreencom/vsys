@@ -96,6 +96,9 @@ source = "kendex"
 [skills.github]
 source = "kendex"
 
+[skills.github-repository-settings]
+source = "kendex"
+
 [skills.harness-ci]
 source = "kendex"
 
