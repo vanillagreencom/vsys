@@ -36,6 +36,9 @@ GITHUB_STANDARD_CONTEXTS = "CI"
 # these keys grant none.
 GITHUB_STANDARD_QUEUE_BYPASS = "Integration:4925608:always;Integration:5115517:pull_request"
 GITHUB_STANDARD_CHECKS_BYPASS = "Integration:5115517:pull_request"
+# Review files for the GitHub bots: "on" renders the full doctrine and the
+# bots [bot-instructions.bots] enables; "off" renders local review only.
+GITHUB_STANDARD_BOT_REVIEW = "on"
 
 # Refresh review route, read by orch's approval-wait from the base checkout.
 # "overseer" sends a pull request on the refresh branch, opened by the
