@@ -160,13 +160,6 @@ DEV_VALIDATE_CI_CONTEXT = "CI"
 # it runs. Use a glob where a category is a whole directory or file family.
 HARNESS_CI_QUEUE_PATHS = "scripts/ci.py scripts/package_file_list_check.py scripts/refusal.py scripts/build.ts scripts/sample-check.ts scripts/bench-*.ts scripts/percentile.ts package.json bun.lock .bun-version biome.json tsconfig.json bunfig.toml src/test/* warden/agent_warden_testlib.py .agents/skills/bot-instructions/scripts/* kendex.toml kendex.settings.toml"
 
-# Keep the legacy allowlist while Kendex 1.25.0's default treats the whole
-# file as quick-files. With this setting, ORCH_REPORT_EVERY_MINUTES is
-# trivial (allowlisted-settings) and GITHUB_STANDARD_CONTEXTS is
-# standard (unadmitted-change). Without it, both are trivial (quick-files).
-# List only keys that CI and the review gate do not read.
-HARNESS_CI_TRIVIAL_SETTINGS = "SECOND_OPINION_* ORCH_LANE_* ORCH_REPORT_* AGENT_RUNTIME_TMUX_* AGENT_RUNTIME_ACCOUNT_* AGENT_RUNTIME_CODEX_* ORCH_OWNER_* LINEAR_* REVIEWER_SLOT_BUDGET"
-
 # Test files outside the built-in test rule, counted as test lines rather
 # than production by the branch size and change-class measurements: the
 # Python suites and the warden's shared test library. `*` also matches `/`.
