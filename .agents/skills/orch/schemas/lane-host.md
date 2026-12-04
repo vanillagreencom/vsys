@@ -142,18 +142,20 @@ Each verb, its arguments, and its answer:
   - With `--worktree`, `running` is followed by one line holding the absolute root proved by the running attempt. `exited` carries no root. If the provider cannot prove a root for a running attempt, it exits nonzero.
 - `stop --item ID --harness claude|codex|pi|copilot`.
   - Ends the named harness's processes of the item's lane and prints `stopped item=ID processes=COUNT`; `processes=0` where none ran.
+  - Leaves the item worktree's validation runs running.
   - Exit `4` with `stop-worktree-removed item=ID` on stderr is an item whose own close-out removed its worktree.
   - Exit `75` with `stop-unowned item=ID` is an item whose sandbox the host does not hold for the lane.
   - Never type a shell command into the lane's session.
 - `close --item ID [--merged] [--preserve-branch] [--if-unstarted PROOF]`.
   - Ends the item's sandbox and removes its worktree.
+  - Ends the item worktree's validation runs before removing the worktree.
   - Exit `0` is the provider's word that the sandbox ends, even where its teardown has yet to show in `list`. The close asks no `list` after it.
   - Exit `0` with `kept=PATH` on stdout names the archive of the lane's records the provider kept; no `kept=` line reads as `kept=none`.
   - An item the host holds no sandbox for answers exit `0` with `closed=absent item=ID`.
   - Exit `3` with `close-refused path=PATH` on stderr or stdout refuses and keeps the checkout at `PATH`.
   - On exit `3`, the close record and reply carry `host_close: refused`, the `path` from the first `close-refused path=` line (stderr before stdout, `unknown` without one), and the bounded stderr `cause` described above. The close stays unconfirmed.
   - `--merged` is the caller's word that the item's pull request merged; a provider may then keep less of the archive, and every provider accepts the flag.
-  - A provider that offers `--preserve-branch` runs `.agents/skills/worktree/scripts/worktree preserve-branch --checkout /path --item ID` from the repository that owns the checkout. It holds the same ownership lock through the proof and teardown. `worktree preserve-branch --help` defines the merge-check exits and when the command must publish the tip to origin. A provider that needs the removal disposition can pass `--report-disposition` and read `worktree-preserve-disposition: merged|pushed|absent` on stderr.
+  - A provider that offers `--preserve-branch` runs `.agents/skills/worktree/scripts/worktree preserve-branch --checkout /path --item ID` from the repository that owns the checkout. It holds the same ownership lock through the proof and teardown. The command checks ancestry on the origin default branch first. A same-repository pull request for the checkout's branch that merged into the default branch with the exact tip as its head also proves the merge. `worktree preserve-branch --help` defines the merge-check exits and when the command must publish the tip to origin. A provider that needs the removal disposition can pass `--report-disposition` and read `worktree-preserve-disposition: merged|pushed|absent` on stderr.
   - SSH uses legacy preservation only when the new verb's help probe exits `1` with empty stdout and exactly one `worktree-command-unknown: preserve-branch` line on stderr. The legacy route requires one matching origin destination that resolves independently of the checkout and equivalent Git transport settings before it can send. An unproved origin gives `worktree-preserve-host-upgrade` and keeps the checkout. After a legacy push, SSH also reads back the exact tip from the owning checkout's trusted origin before teardown.
   - On a preservation request, exit `0` confirms closure only with one of these stdout lines: `preserved=SHA` with a 40- or 64-digit hexadecimal object ID, `preserved=absent` if the worktree was already absent, or `closed=absent item=ID` if the provider held no sandbox for the item. An exit `0` without that receipt leaves the close unconfirmed.
   - A preservation refusal keeps the worktree and disk. The SSH provider answers exit `3`. If mailbox settlement fails after Git removes the worktree, the SSH provider keeps its item marker, reports the held mailbox, and retries settlement on the next close before reporting success.
