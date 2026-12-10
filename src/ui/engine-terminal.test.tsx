@@ -4,7 +4,12 @@ import { engineAbsent } from "../collect/hc";
 import { defaults } from "../config/config";
 import type { LaneCommand } from "../model/actions";
 import { agentRows, laneProjection } from "../model/lanes";
-import type { Capability, LaneEngineTerminal, Snapshot } from "../model/types";
+import type {
+  Capability,
+  Lane,
+  LaneEngineTerminal,
+  Snapshot,
+} from "../model/types";
 import {
   emptySnapshot,
   groupSnapshot,
@@ -24,34 +29,47 @@ const secondAddress = "t89f";
 const secondKey = `hc:${coreA}/${secondAddress}`;
 const scope = "agents.slice/a.scope";
 const terminalName = "Review build";
-const engineLane = (
+function engineSnapshot(
   core: string,
   name: string,
   mainPid: number,
   status: LaneEngineTerminal["status"] = "ready",
-) =>
-  laneSnapshot({
-    id: "shared.scope",
-    rowKey: `hc:${core}/${address}`,
+  tmux?: Pick<Lane, "pane" | "address" | "server">,
+): Snapshot {
+  const rowKey = `hc:${core}/${address}`;
+  const engine: LaneEngineTerminal = {
+    core,
+    address,
+    status,
+    ...(status === "ready"
+      ? { name: terminalName, agent: { pid: mainPid, start: 100 } }
+      : {}),
+  };
+  const lane = laneSnapshot({
+    rowKey,
     name,
     mainPid,
-    engine: {
-      core,
-      address,
-      status,
-      ...(status === "ready" ? { name: terminalName } : {}),
-    },
+    pids: [mainPid],
+    engine,
+    ...tmux,
   });
+  return {
+    ...emptySnapshot(),
+    lanes: [lane],
+    terminalRows: [{ id: lane.id, rowKey, mainPid, engine, identity: {} }],
+  };
+}
 
 const viewport = { width: 100, height: 42 };
 function project(s: Snapshot, twoLocal = false, name = terminalName): Snapshot {
   const terminals = new Map([
-    [address, { foreground: 4201, created: 100, name }],
+    [address, { foreground: 4201, foregroundStart: 100, core: coreA, name }],
   ]);
   if (twoLocal)
     terminals.set(secondAddress, {
       foreground: 4202,
-      created: 100,
+      foregroundStart: 100,
+      core: coreA,
       name: "Docs terminal",
     });
   return {
@@ -118,7 +136,7 @@ const openTerminal = async (t: Screen) => {
 
 test("Agents keeps both engine rows and their selection when the cgroup and terminal address coincide", async () => {
   const s = sharedSnapshot();
-  const c = { ...defaults(), writeMode: true };
+  const c = { ...defaults(), sort: "name" as const, writeMode: true };
   expect(s.lanes.map(({ id, pids }) => [id, pids])).toEqual([
     [scope, [4201, 4202]],
   ]);
@@ -153,14 +171,15 @@ test("Agents keeps both engine rows and their selection when the cgroup and term
     expect(selectedRow(t.frame())).toContain("4201");
     await t.press("j");
     await t.press(c.keys.hold);
-    await t.update({
-      ...s,
-      time: 2000,
-      agentRows: agentRows(s).map((lane) => ({
-        ...lane,
-        cpu: lane.mainPid === 4202 ? 51 : 25,
-      })),
-    });
+    await t.update(
+      project({
+        ...s,
+        time: 2000,
+        procs: s.procs.map((proc) =>
+          proc.pid === 4202 ? { ...proc, cwd: "/repo/zz-docs-worker" } : proc,
+        ),
+      }),
+    );
     expect(selectedRow(t.frame())).toContain("4202");
     expect(t.frame().indexOf("4201")).toBeLessThan(t.frame().indexOf("4202"));
     await t.press(c.keys.details);
@@ -248,14 +267,12 @@ test("open detail loses access when its terminal key moves to a different cgroup
 });
 
 test("a tmux pane stays usable when its inherited Herdr claim cannot be verified", async () => {
-  const s = emptySnapshot();
-  const lane = {
-    ...engineLane(coreA, "Review worker", 4201, "unverified"),
+  const tmux = {
     pane: "%9",
     address: "review:1.1",
     server: "running" as const,
   };
-  s.lanes = [lane];
+  const s = engineSnapshot(coreA, "Review worker", 4201, "unverified", tmux);
   const calls: string[] = [];
   const t = await mount(s, defaults(), viewport, {
     onCapture: async (pane) => {
@@ -281,7 +298,9 @@ test("a tmux pane stays usable when its inherited Herdr claim cannot be verified
     expect(t.frame()).toContain(
       "vsys could not verify that this terminal runs the agent",
     );
-    expect(t.frame()).toContain("TMUX PANE OUTPUT");
+    expect(t.frame()).toMatch(
+      /could not verify that this terminal runs the agent.*tmux pane\s+review:1\.1.*TMUX PANE OUTPUT/s,
+    );
     await t.press("j");
     expect(selectedRow(t.frame())).toContain(
       "moves this terminal to review:1.1",
@@ -289,12 +308,20 @@ test("a tmux pane stays usable when its inherited Herdr claim cannot be verified
     await t.press("enter");
     expect(calls).toEqual(["capture %9", "switch %9"]);
 
+    const partial = engineSnapshot(coreA, "Review worker", 4201, "ready", tmux);
     await t.update({
-      ...s,
+      ...partial,
       time: 2000,
-      lanes: [
-        { ...lane, engine: engineLane(coreA, lane.name, lane.mainPid).engine },
+      capabilities: [
+        {
+          id: "hc",
+          available: false,
+          failure: "unreadable",
+          source: "hc",
+          detail: "hc get t89f timed out",
+        },
       ],
+      errors: [{ source: "hc get t89f", message: "hc get t89f timed out" }],
     });
     expect(t.frame()).toContain("HERDR TERMINAL OUTPUT");
     expect(t.frame()).not.toContain("TMUX PANE OUTPUT");
@@ -313,8 +340,7 @@ test("a tmux pane stays usable when its inherited Herdr claim cannot be verified
 test.each(["own", "unverified", "other-core", "unavailable"] as const)(
   "engine terminal status %s keeps identity but offers neither capture nor jump",
   async (status) => {
-    const s = emptySnapshot();
-    s.lanes = [engineLane(coreB, "Docs worker", 4202, status)];
+    const s = engineSnapshot(coreB, "Docs worker", 4202, status);
     const captures: string[] = [];
     const jumps: string[] = [];
     const t = await mount(s, defaults(), viewport, {
@@ -402,49 +428,87 @@ test("engine capture and jump follow the open live row without showing late outp
   }
 });
 
-test("Agents reserves PID and State at 80 columns when a terminal name is long", async () => {
-  const name = "release-review-terminal-pr-297";
-  const s = sharedSnapshot(false, name);
-  s.agentRows = agentRows(s).map((lane) => ({ ...lane, unconfined: true }));
-  const c = defaults();
-  const t = await mount(s, c, { width: 80, height: 36 });
-  try {
-    await t.press("2");
-    for (const table of [false, true]) {
-      if (table) await t.press(c.keys.details);
+test.each([80, 62])(
+  "Agents keeps State visible and Terminal in horizontal reach at %i columns",
+  async (width) => {
+    const name = "release-review-terminal-pr-297";
+    const s = sharedSnapshot(false, name);
+    s.lanes = s.lanes.map((lane) => ({ ...lane, unconfined: true }));
+    const c = defaults();
+    const t = await mount(s, c, { width, height: 36 });
+    try {
+      await t.press("2");
+      if (width === 80) {
+        expect(t.frame()).toMatch(/PID\s+.*State/);
+        expect(selectedRow(t.frame())).toMatch(/t89d · release[^…]*…/);
+        expect(selectedRow(t.frame())).toContain("Error");
+      }
+      await t.press(c.keys.details);
       expect(t.frame()).toMatch(/PID\s+.*State/);
       const row = selectedRow(t.frame());
       expect(row).toContain("4201");
       expect(row).toContain("Error");
-      expect(row).toMatch(/t89d · release[^…]*…/);
+      const cutName = /Error[^\n]*t89d · release[^\n…]*…/;
+      for (let step = 0; step < width && !cutName.test(t.frame()); step++)
+        await t.press("right");
+      await t.settle();
+      expect(t.frame()).toContain("Terminal");
+      expect(t.frame()).toMatch(cutName);
+      await t.press("enter");
+      expect(t.frame()).toContain(name);
+    } finally {
+      await t.close();
     }
-    await t.press("enter");
-    expect(t.frame()).toContain(name);
-  } finally {
-    await t.close();
-  }
-});
+  },
+);
 
 const hcResults = [
-  ["absent", "no hc on the path", "Agents cannot show Herdr terminal names"],
-  [
-    "incomplete",
-    "hc is installed but no Herdr core is running",
-    "Agents cannot show Herdr terminal names",
-  ],
-  [
-    "unreadable",
-    "some Herdr terminal data could not be read",
-    "Agents can still show names, screens and jumps for Herdr terminals it verified",
-  ],
-] as const satisfies ReadonlyArray<
-  readonly [Capability["failure"], string, string]
->;
+  {
+    status: "missing",
+    failure: "absent",
+    detail: "hc is not on PATH",
+    reason: "no hc on the path",
+    loss: "Agents cannot show Herdr terminal names",
+  },
+  {
+    status: "stopped",
+    failure: "incomplete",
+    detail: "No Herdr core is running",
+    reason: "hc is installed but no Herdr core is running",
+    loss: "Agents cannot show Herdr terminal names",
+  },
+  {
+    status: "read failed",
+    failure: "unreadable",
+    detail: "hc server status timed out",
+    sourceError: "hc server status",
+    reason: "Herdr terminal data could not be read",
+    loss: "This sample has no verified Herdr terminals",
+  },
+  {
+    status: "partial read",
+    failure: "unreadable",
+    detail: "hc get t89f timed out",
+    sourceError: "hc get t89f",
+    reason: "some Herdr terminal data could not be read",
+    loss: "Agents can still show names, read screens and jump for verified Herdr terminals",
+  },
+] satisfies Array<{
+  status: string;
+  failure: Capability["failure"];
+  detail: string;
+  sourceError?: string;
+  reason: string;
+  loss: string;
+}>;
 
 test.each(hcResults)(
-  "Settings renders the %s Herdr result separately from tmux",
-  async (failure, reason, loss) => {
-    const s = emptySnapshot();
+  "Settings renders the Herdr result as $status",
+  async ({ status, failure, detail, sourceError, reason, loss }) => {
+    const s =
+      status === "partial read"
+        ? sharedSnapshot()
+        : engineSnapshot(coreA, "Review worker", 4201, "unavailable");
     s.capabilities = [
       {
         id: "tmux",
@@ -453,18 +517,24 @@ test.each(hcResults)(
         source: "tmux",
         detail: "",
       },
-      { id: "hc", available: false, failure, source: "hc", detail: "" },
+      { id: "hc", available: false, failure, source: "hc", detail },
     ];
+    if (sourceError) s.errors = [{ source: sourceError, message: detail }];
     const t = await mount(s, defaults(), viewport);
     try {
       await t.press("7");
       expect(t.frame()).toContain(capabilityLabels.tmux);
+      const heading = t.frame();
       await t.press("j");
-      expect(selectedRow(t.frame())).toContain(capabilityLabels.hc);
+      expect(selectedRow(t.frame())).toMatch(
+        new RegExp(`Engine terminals \\(Herdr\\)\\s+${status}\\b`),
+      );
+      if (sourceError) expect(heading).toContain("Herdr read issue");
       await t.press("enter");
       expect(t.frame()).toMatch(/Read from\s+hc\s/);
       expect(t.frame()).toContain(reason);
       expect(t.frame()).toContain(loss);
+      if (sourceError) expect(t.frame()).toContain("Sources vsys cannot read");
     } finally {
       await t.close();
     }

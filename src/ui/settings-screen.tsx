@@ -15,11 +15,10 @@ import { useScreenKeys } from "./keys";
 import { errorText } from "./refusals";
 import { rowsById } from "./selection";
 import {
+  capabilityDisplay,
   capabilityGives,
   capabilityLabels,
-  capabilityLoss,
   capabilityOffer,
-  capabilityReason,
   editorKind,
   reporterOffer,
   settingDisplay,
@@ -386,7 +385,23 @@ export function Settings({
     return false;
   });
   const sources = sourceCounts(s);
-  const missing = s.capabilities.filter((cap) => !cap.available);
+  const capabilities = s.capabilities.map((cap) => ({
+    cap,
+    ...capabilityDisplay(cap, c, s),
+  }));
+  const missing = capabilities.filter(
+    ({ status }) =>
+      status === "missing" ||
+      status === "stopped" ||
+      status === "not available",
+  ).length;
+  const herdrReadIssue = capabilities.some(
+    ({ status }) => status === "partial read" || status === "read failed",
+  );
+  const availability = [
+    ...(missing ? [`${missing} not available`] : []),
+    ...(herdrReadIssue ? ["Herdr read issue"] : []),
+  ].join(" · ");
   const shown = new Set(
     items.flatMap((item) => (item.kind === "setting" ? [item.key] : [])),
   );
@@ -579,16 +594,14 @@ export function Settings({
         <Section
           title="Data sources"
           width={width}
-          count={`${
-            missing.length ? `${missing.length} not available` : "all available"
-          }${
+          count={`${availability || "all available"}${
             sources.length
               ? ` · ${sources.length} ${sources.length === 1 ? "source" : "sources"} unreadable`
               : ""
           }`}
           marginTop={0}
         />
-        {s.capabilities.map((cap) => {
+        {capabilities.map(({ cap, status, reason, loss }) => {
           // The row less its marker, its dot, its disclosure and its label.
           const costWidth = width - 1 - 2 - 2 - 40;
           // One answer for the marker and the detail under it. A missing
@@ -608,20 +621,11 @@ export function Settings({
                   open={opened(chosen)}
                   name={fit(capabilityLabels[cap.id], 40)}
                 />
-                <Ink
-                  color={statusColor(
-                    cap.available ? "available" : "not available",
-                  )}
-                >
-                  {cap.available ? "available" : "not available"}
-                </Ink>
+                <Ink color={statusColor(status)}>{status}</Ink>
                 {!cap.available && (
                   <span attributes={ui.dim}>
                     {" "}
-                    {fit(
-                      safe(capabilityLoss(cap, c)),
-                      Math.max(0, costWidth - 14),
-                    )}
+                    {fit(safe(loss), costWidth - status.length - 1)}
                   </span>
                 )}
               </>
@@ -637,11 +641,7 @@ export function Settings({
                       wrap
                     />
                     {!cap.available && (
-                      <Field
-                        label="Reason"
-                        value={capabilityReason(cap)}
-                        wrap
-                      />
+                      <Field label="Reason" value={reason} wrap />
                     )}
                     {cap.id === "tmux" ? (
                       <>
@@ -664,7 +664,7 @@ export function Settings({
                         marginTop={1}
                         attributes={ui.dim}
                       >
-                        {safe(capabilityLoss(cap, c))}
+                        {safe(loss)}
                       </Line>
                     )}
                     {offer && (

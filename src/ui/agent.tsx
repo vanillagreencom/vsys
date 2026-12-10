@@ -938,6 +938,16 @@ export function Agent({
                         {row.name === "Terminal" &&
                           (terminalKind === "tmux" || !engine) && (
                             <>
+                              {engine && (
+                                <>
+                                  <box height={1} flexShrink={0} />
+                                  <Field
+                                    label="tmux pane"
+                                    value={lane.address || lane.pane}
+                                    wrap
+                                  />
+                                </>
+                              )}
                               {!lane.pane && (
                                 <Empty text="This agent exported no pane address, so vsys cannot find its terminal." />
                               )}

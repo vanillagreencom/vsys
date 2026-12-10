@@ -664,7 +664,9 @@ export function Agents({
   const engineWidths = lanes.flatMap((lane) =>
     lane.engine ? [textWidth(safe(engineTerminalText(lane.engine)))] : [],
   );
-  const terminalColumn = (room: number): Column | undefined =>
+  const terminalColumn = (
+    room = Number.POSITIVE_INFINITY,
+  ): Column | undefined =>
     engineWidths.length && room >= terminalLabel.length
       ? {
           label: terminalLabel,
@@ -816,12 +818,7 @@ export function Agents({
     { name: null, column: pidColumn },
     { name: "state", column: tableColumn("state") },
   ];
-  const tableTerminal = terminalColumn(
-    listWidth -
-      margins -
-      columnsWidth(tableIdentity.map(({ column }) => column)) -
-      columnGap.length,
-  );
+  const tableTerminal = terminalColumn();
   const tableCells = [
     ...tableIdentity,
     ...(tableTerminal ? [{ name: "engine", column: tableTerminal }] : []),

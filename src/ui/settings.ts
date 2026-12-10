@@ -1,4 +1,5 @@
 import { type Config, choices, defaults } from "../config/config";
+import { agentRows } from "../model/lanes";
 import { shellLine } from "../model/shell";
 import type {
   Capability,
@@ -345,7 +346,7 @@ const absentReasons: Record<CapabilityId, string> = {
  * words beside this.
  */
 const unreadableReasons: Partial<Record<CapabilityId, string>> = {
-  hc: "some Herdr terminal data could not be read",
+  hc: "Herdr terminal data could not be read",
   "kernel-log": "journalctl refused the search",
 };
 /**
@@ -424,7 +425,7 @@ export function capabilityLoss(
 ): string {
   if (cap.available) return "";
   if (cap.id === "hc" && cap.failure === "unreadable")
-    return "Agents can still show names, screens and jumps for Herdr terminals it verified";
+    return "This sample has no verified Herdr terminals. Live screen reads and jumps require verification";
   if (
     cap.id === "io-stat" &&
     cap.failure === "incomplete" &&
@@ -485,6 +486,34 @@ export function capabilityReason(cap: Capability): string {
     default:
       return "";
   }
+}
+
+export function capabilityDisplay(cap: Capability, c: Config, s: Snapshot) {
+  const reason = capabilityReason(cap);
+  if (cap.id === "hc" && !cap.available && cap.failure === "unreadable") {
+    if (agentRows(s).some((lane) => lane.engine?.status === "ready"))
+      return {
+        status: "partial read",
+        reason: "some Herdr terminal data could not be read",
+        loss: "Agents can still show names, read screens and jump for verified Herdr terminals",
+      } as const;
+    return {
+      status: "read failed",
+      reason,
+      loss: capabilityLoss(cap, c),
+    } as const;
+  }
+  return {
+    status: cap.available
+      ? "available"
+      : cap.id === "hc" && cap.failure === "absent"
+        ? "missing"
+        : cap.id === "hc" && cap.failure === "incomplete"
+          ? "stopped"
+          : "not available",
+    reason,
+    loss: capabilityLoss(cap, c),
+  } as const;
 }
 /**
  * The command that installs the scrub reporter vsys ships: the root helper
