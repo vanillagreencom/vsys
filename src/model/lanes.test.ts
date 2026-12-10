@@ -85,31 +85,56 @@ test("managed rows with the same local address on different cores select indepen
   }
 });
 
-test("tmux agents in an engine terminal keep their pane and scope row", () => {
+test("a tmux member keeps the physical scope row in either member order", () => {
   const tmux = "/tmp/tmux/test,999,0";
-  const worker = processSnapshot({
-    group: "/agents.slice/a.scope",
+  const tmuxWorker = processSnapshot({
     env: {
       TMUX: tmux,
       TMUX_PANE: "%1",
       AGENT_RUNTIME_TERMINAL: "core-a/t1",
     },
   });
-  const sample = laneProjection(
-    [groupSnapshot({ pids: [worker.pid] })],
-    [worker],
-    defaults(),
-    1,
-    tmuxRead(
-      new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
-      serverPart(tmux),
-    ),
+  const herdrWorker = processSnapshot({
+    pid: 50,
+    env: { AGENT_RUNTIME_TERMINAL: "core-a/t2" },
+  });
+  const panes = tmuxRead(
+    new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
+    serverPart(tmux),
   );
-  const row = present(agentRows(sample)[0], "the tmux lane");
-  expect(laneRowKey(row)).toBe("agents.slice/a.scope");
-  expect(row).toMatchObject({ pane: "%1", address: "dev:0.1", window: "dev" });
-  expect(row.engine).toBeUndefined();
-  expect(sample.terminalRows).toBeUndefined();
+  for (const [main, member, pane] of [
+    [
+      tmuxWorker,
+      herdrWorker,
+      { pane: "%1", address: "dev:0.1", window: "dev" },
+    ],
+    [herdrWorker, tmuxWorker, { pane: "", address: "", window: "" }],
+  ] as const) {
+    const child = { ...member, ppid: main.pid };
+    for (const members of [
+      [child, main],
+      [main, child],
+    ]) {
+      const pids = members.map((member) => member.pid);
+      const scope = groupSnapshot({ pids, cpuPercent: 18 });
+      const sample = laneProjection([scope], members, defaults(), 1, panes);
+      const rows = agentRows(sample);
+      expect(rows).toEqual(sample.lanes);
+      expect(rows).toHaveLength(1);
+      const row = present(rows[0], "the physical scope row");
+      expect(laneRowKey(row)).toBe(scope.path);
+      expect(row).toMatchObject({
+        ...pane,
+        cgroup: scope.path,
+        mainPid: main.pid,
+        pids,
+        cpu: 18,
+        rss: main.rss + child.rss,
+      });
+      expect(row.engine).toBeUndefined();
+      expect(sample.terminalRows).toBeUndefined();
+    }
+  }
 });
 
 test("terminal rows share scope accounting and keep empty lanes out of the compact export", () => {

@@ -302,9 +302,7 @@ export function laneProjection(
     escaped(p, c, capabilities) || (!compared && p.tool !== null);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const engineClaim = (agent: Proc) =>
-    paneName(agent, c) || paneSocket(agent)
-      ? undefined
-      : managedTerminal(agent.env);
+    paneSocket(agent) === "" ? managedTerminal(agent.env) : undefined;
   const descendants = (group: Group) =>
     groups.filter(
       (g) =>
@@ -497,9 +495,6 @@ export function laneProjection(
       members.find((p) => p.tool) ??
       members[0];
     const source = accountSource(main, members);
-    const tool = source?.agent.tool ?? "";
-    const agent = tool ? source?.agent : undefined;
-    const terminal = agent && engineClaim(agent);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
       group?.cpuPercent ??
@@ -523,7 +518,6 @@ export function laneProjection(
     const memoryPressure = group?.pressure.memory?.some ?? null;
     const row: Lane = {
       id,
-      ...(terminal ? { engine: terminal } : {}),
       ...identity(id, main, source, group),
       cgroup,
       mainPid: main?.pid ?? 0,
@@ -587,15 +581,19 @@ export function laneProjection(
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
     };
-    return row;
+    return { row, agent: source?.agent };
   }
   for (const candidate of candidates) {
     const members = candidate.members.filter(
       (p) => owners.get(p.pid) === candidate,
     );
-    const base = lane(candidate.id, members, candidate.group);
-    if (!base) continue;
+    const physical = lane(candidate.id, members, candidate.group);
+    if (!physical) continue;
+    const { row: base, agent: primary } = physical;
     result.push(base);
+    if (members.some((member) => paneName(member, c) !== "")) continue;
+    const primaryTerminal = primary?.tool ? engineClaim(primary) : undefined;
+    if (primaryTerminal) base.engine = primaryTerminal;
     for (const agent of members) {
       if (!agent.tool) continue;
       const terminal = engineClaim(agent);
