@@ -45,13 +45,19 @@ test("managed rows with the same local address on different cores select indepen
     tty: 7,
     pgrp: 20,
     tpgid: 20,
-    env: { AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+    env: {
+      AGENT_RUNTIME_TERMINAL: "core-a/t1",
+      CLAUDE_CONFIG_DIR: "/home/test/local",
+    },
   });
   const remote = processSnapshot({
     pid: 50,
     ppid: 1,
     group: "/agents.slice/a.scope",
-    env: { AGENT_RUNTIME_TERMINAL: "core-b/t1" },
+    env: {
+      AGENT_RUNTIME_TERMINAL: "core-b/t1",
+      CLAUDE_CONFIG_DIR: "/home/test/remote",
+    },
   });
   for (const agents of [
     [local, remote],
@@ -66,6 +72,8 @@ test("managed rows with the same local address on different cores select indepen
     expect(sample.lanes.map((lane) => [lane.id, lane.pids])).toEqual([
       ["agents.slice/a.scope", pids],
     ]);
+    expect(sample.lanes.map(laneRowKey)).toEqual(["hc:core-a/t1"]);
+    expect(sample.lanes.map((lane) => lane.account)).toEqual(["local"]);
     const selected = agentRows(sample).map((lane) => ({
       key: laneRowKey(lane),
       pid: lane.mainPid,
@@ -85,10 +93,12 @@ test("managed rows with the same local address on different cores select indepen
   }
 });
 
-test("the physical row's pane takes precedence over Herdr in either member order", () => {
+test("Agents keeps each Herdr terminal and the scope's account follows its terminal in either member order", () => {
   const tmux = "/tmp/tmux/test,999,0";
+  const rootAccount = { CLAUDE_CONFIG_DIR: "/accounts/root" };
   const tmuxWorker = processSnapshot({
     env: {
+      ...rootAccount,
       TMUX: tmux,
       TMUX_PANE: "%1",
       AGENT_RUNTIME_TERMINAL: "core-a/t1",
@@ -96,20 +106,64 @@ test("the physical row's pane takes precedence over Herdr in either member order
   });
   const herdrWorker = processSnapshot({
     pid: 50,
-    env: { AGENT_RUNTIME_TERMINAL: "core-a/t2" },
+    env: {
+      CLAUDE_CONFIG_DIR: "/accounts/herdr",
+      AGENT_RUNTIME_TERMINAL: "core-a/t2",
+    },
   });
   const panes = tmuxRead(
     new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
     serverPart(tmux),
   );
-  for (const { main, member, pane, engine, key } of [
-    {
-      main: tmuxWorker,
-      member: herdrWorker,
-      pane: { pane: "%1", address: "dev:0.1", window: "dev" },
-      engine: undefined,
-      key: "agents.slice/a.scope",
+  const herdrRow = {
+    key: "hc:core-a/t2",
+    mainPid: herdrWorker.pid,
+    account: "herdr",
+    pane: "",
+    address: "",
+    window: "",
+    engine: { core: "core-a", address: "t2" },
+  };
+  const physicalRow = {
+    key: "agents.slice/a.scope",
+    mainPid: tmuxWorker.pid,
+    account: "root",
+    pane: "",
+    address: "",
+    window: "",
+    engine: undefined,
+  };
+  const launcher = processSnapshot({
+    pid: tmuxWorker.pid,
+    tool: null,
+    comm: "bash",
+    command: ["/bin/bash"],
+    env: rootAccount,
+  });
+  // agent-confine retains the inherited Herdr claim inside a capped scope.
+  const sharedRoot = processSnapshot({
+    pid: 9000,
+    env: {
+      ...rootAccount,
+      AGENT_RUNTIME_TERMINAL: "core-a/t2",
     },
+  });
+  const lowerPidClaimant = processSnapshot({
+    ...herdrWorker,
+    pid: 200,
+    start: 200,
+  });
+  const higherPidClaimant = processSnapshot({
+    ...sharedRoot,
+    start: 300,
+  });
+  const rootTerminal = {
+    ...herdrRow,
+    mainPid: sharedRoot.pid,
+    account: "root",
+  };
+  const lowerTerminal = { ...herdrRow, mainPid: lowerPidClaimant.pid };
+  for (const { main, member, other, expected, reversedExpected = expected } of [
     ...[
       tmuxWorker.env,
       { TMUX_PANE: "%1", AGENT_RUNTIME_TERMINAL: "core-a/t1" },
@@ -117,34 +171,90 @@ test("the physical row's pane takes precedence over Herdr in either member order
     ].map((env) => ({
       main: herdrWorker,
       member: { ...tmuxWorker, env },
-      pane: { pane: "", address: "", window: "" },
-      engine: { core: "core-a", address: "t2" },
-      key: "hc:core-a/t2",
+      expected: [herdrRow],
     })),
+    {
+      main: tmuxWorker,
+      member: herdrWorker,
+      expected: [
+        {
+          ...physicalRow,
+          pane: "%1",
+          address: "dev:0.1",
+          window: "dev",
+        },
+        herdrRow,
+      ],
+    },
+    {
+      main: { ...tmuxWorker, env: rootAccount },
+      member: herdrWorker,
+      expected: [physicalRow, herdrRow],
+    },
+    {
+      main: launcher,
+      member: herdrWorker,
+      expected: [herdrRow],
+    },
+    {
+      main: sharedRoot,
+      member: lowerPidClaimant,
+      expected: [rootTerminal],
+    },
+    {
+      main: launcher,
+      member: higherPidClaimant,
+      other: lowerPidClaimant,
+      expected: [rootTerminal],
+      reversedExpected: [lowerTerminal],
+    },
   ]) {
-    const child = { ...member, ppid: main.pid };
-    for (const members of [
-      [child, main],
-      [main, child],
+    const children = (other ? [member, other] : [member]).map((agent) => ({
+      ...agent,
+      ppid: main.pid,
+    }));
+    for (const { members, expectedRows } of [
+      { members: [...children, main], expectedRows: expected },
+      {
+        members: [main, ...children.toReversed()],
+        expectedRows: reversedExpected,
+      },
     ]) {
       const pids = members.map((member) => member.pid);
       const scope = groupSnapshot({ pids, cpuPercent: 18 });
       const sample = laneProjection([scope], members, defaults(), 1, panes);
-      const rows = agentRows(sample).filter(
-        (row) => row.pane !== "" || row.engine !== undefined,
+      const rows = agentRows(sample);
+      expect(
+        rows.map((row) => ({
+          key: laneRowKey(row),
+          mainPid: row.mainPid,
+          account: row.account,
+          pane: row.pane,
+          address: row.address,
+          window: row.window,
+          engine: row.engine,
+        })),
+      ).toEqual(expectedRows);
+      const { key, account, engine } = present(
+        expectedRows[0],
+        "the scope's selected row",
       );
-      expect(rows.map(laneRowKey)).toEqual([key]);
-      expect(sample.lanes).toHaveLength(1);
-      const row = present(rows[0], "the selectable agent row");
-      expect(row.engine).toEqual(engine);
-      expect(row).toMatchObject({
-        ...pane,
-        cgroup: scope.path,
-        mainPid: main.pid,
-        pids,
-        cpu: 18,
-        rss: main.rss + child.rss,
-      });
+      expect(
+        sample.lanes.map((row) => ({
+          key: laneRowKey(row),
+          mainPid: row.mainPid,
+          account: row.account,
+          engine: row.engine,
+        })),
+      ).toEqual([{ key, mainPid: main.pid, account, engine }]);
+      for (const row of [...sample.lanes, ...rows]) {
+        expect(row).toMatchObject({
+          cgroup: scope.path,
+          pids,
+          cpu: 18,
+          rss: members.reduce((rss, member) => rss + member.rss, 0),
+        });
+      }
     }
   }
 });

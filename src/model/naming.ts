@@ -34,7 +34,8 @@ export function accountSource(
   members: Proc[],
 ): { agent: Proc; environment: Proc | undefined } | undefined {
   const agent =
-    members.find((p) => p.tool) ?? members.find((p) => p.unconfirmedTool);
+    (main?.tool ? main : members.find((p) => p.tool)) ??
+    members.find((p) => p.unconfirmedTool);
   return agent
     ? { agent, environment: agent.envAvailable === true ? agent : main }
     : undefined;
