@@ -294,7 +294,7 @@ export function laneProjection(
   const socket = tmux?.socket ?? "";
   const own = tmux?.own ?? "";
   const result: Lane[] = [];
-  const projected = new Map<string, TerminalRow>();
+  const projected = new Map<string, { row: TerminalRow; home?: Lane }>();
   const compared = sliceCompared(capabilities);
   // An escaped agent is worth a lane, and so is every agent where there is no
   // slice to watch them in: each one is shown with its own group.
@@ -496,8 +496,6 @@ export function laneProjection(
       scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
       members.find((p) => p.tool) ??
       members[0];
-    // Home needs the same agent identity for the scope label and terminal.
-    const engine = main?.tool ? engineClaim(main) : undefined;
     const source = accountSource(main, members);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
@@ -585,8 +583,7 @@ export function laneProjection(
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
     };
-    if (engine) row.engine = engine;
-    return { row, fallbackAgent: main?.tool ? undefined : source?.agent };
+    return { row, accountAgent: source?.agent };
   }
   for (const candidate of candidates) {
     const members = candidate.members.filter(
@@ -594,47 +591,54 @@ export function laneProjection(
     );
     const physical = lane(candidate.id, members, candidate.group);
     if (!physical) continue;
-    const { row: base, fallbackAgent } = physical;
+    const { row: base, accountAgent } = physical;
     result.push(base);
     for (const agent of members) {
       if (!agent.tool) continue;
-      const terminal =
-        agent.pid === base.mainPid ? base.engine : engineClaim(agent);
+      const terminal = engineClaim(agent);
       if (!terminal) continue;
-      // A scope rooted at a launcher can still open the agent it names.
-      if (agent.pid === fallbackAgent?.pid && base.pane === "")
-        base.engine = terminal;
       const key = terminalKey(terminal);
-      const previous = projected.get(key);
+      const previous = projected.get(key)?.row;
+      const namedByHome = agent === accountAgent;
+      // Nested launches can inherit the same claim. In this scope keep the
+      // agent Home names ahead of any other claimant, regardless of PID.
       if (
-        !previous ||
-        candidate.id < previous.id ||
-        (candidate.id === previous.id && agent.pid < previous.mainPid)
-      ) {
-        const selected = identity(
-          candidate.id,
-          agent,
-          accountSource(agent, members),
-          candidate.group,
-        );
-        projected.set(key, {
-          id: candidate.id,
+        previous &&
+        (previous.id < base.id ||
+          (previous.id === base.id &&
+            !namedByHome &&
+            (previous.mainPid === accountAgent?.pid ||
+              previous.mainPid <= agent.pid)))
+      )
+        continue;
+      const selected = identity(
+        base.id,
+        agent,
+        accountSource(agent, members),
+        candidate.group,
+      );
+      projected.set(key, {
+        row: {
+          id: base.id,
           engine: terminal,
           rowKey: key,
           mainPid: agent.pid,
           identity: identityDifferences(base, selected),
-        });
-      }
+        },
+        home: namedByHome && base.pane === "" ? base : undefined,
+      });
     }
   }
-  for (const lane of result) {
-    if (!lane.engine) continue;
-    const key = terminalKey(lane.engine);
-    if (projected.get(key)?.id === lane.id) lane.rowKey = key;
-    else delete lane.engine;
+  const terminalRows: TerminalRow[] = [];
+  for (const { row, home } of projected.values()) {
+    terminalRows.push(row);
+    if (home) {
+      home.engine = row.engine;
+      home.rowKey = row.rowKey;
+    }
   }
-  return projected.size
-    ? { lanes: result, terminalRows: [...projected.values()] }
+  return terminalRows.length
+    ? { lanes: result, terminalRows }
     : { lanes: result };
 }
 

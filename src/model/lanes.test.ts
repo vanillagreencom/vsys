@@ -133,7 +133,37 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
     window: "",
     engine: undefined,
   };
-  for (const { main, member, expected } of [
+  const launcher = processSnapshot({
+    pid: tmuxWorker.pid,
+    tool: null,
+    comm: "bash",
+    command: ["/bin/bash"],
+    env: rootAccount,
+  });
+  // agent-confine retains the inherited Herdr claim inside a capped scope.
+  const sharedRoot = processSnapshot({
+    pid: 9000,
+    env: {
+      ...rootAccount,
+      AGENT_RUNTIME_TERMINAL: "core-a/t2",
+    },
+  });
+  const lowerPidClaimant = processSnapshot({
+    ...herdrWorker,
+    pid: 200,
+    start: 200,
+  });
+  const higherPidClaimant = processSnapshot({
+    ...sharedRoot,
+    start: 300,
+  });
+  const rootTerminal = {
+    ...herdrRow,
+    mainPid: sharedRoot.pid,
+    account: "root",
+  };
+  const lowerTerminal = { ...herdrRow, mainPid: lowerPidClaimant.pid };
+  for (const { main, member, other, expected, reversedExpected = expected } of [
     ...[
       tmuxWorker.env,
       { TMUX_PANE: "%1", AGENT_RUNTIME_TERMINAL: "core-a/t1" },
@@ -162,21 +192,33 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
       expected: [physicalRow, herdrRow],
     },
     {
-      main: processSnapshot({
-        pid: tmuxWorker.pid,
-        tool: null,
-        comm: "bash",
-        command: ["/bin/bash"],
-        env: rootAccount,
-      }),
+      main: launcher,
       member: herdrWorker,
       expected: [herdrRow],
     },
+    {
+      main: sharedRoot,
+      member: lowerPidClaimant,
+      expected: [rootTerminal],
+    },
+    {
+      main: launcher,
+      member: higherPidClaimant,
+      other: lowerPidClaimant,
+      expected: [rootTerminal],
+      reversedExpected: [lowerTerminal],
+    },
   ]) {
-    const child = { ...member, ppid: main.pid };
-    for (const members of [
-      [child, main],
-      [main, child],
+    const children = (other ? [member, other] : [member]).map((agent) => ({
+      ...agent,
+      ppid: main.pid,
+    }));
+    for (const { members, expectedRows } of [
+      { members: [...children, main], expectedRows: expected },
+      {
+        members: [main, ...children.toReversed()],
+        expectedRows: reversedExpected,
+      },
     ]) {
       const pids = members.map((member) => member.pid);
       const scope = groupSnapshot({ pids, cpuPercent: 18 });
@@ -192,21 +234,25 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
           window: row.window,
           engine: row.engine,
         })),
-      ).toEqual(expected);
-      const { key, account } = present(expected[0], "the scope's selected row");
+      ).toEqual(expectedRows);
+      const { key, account, engine } = present(
+        expectedRows[0],
+        "the scope's selected row",
+      );
       expect(
         sample.lanes.map((row) => ({
           key: laneRowKey(row),
           mainPid: row.mainPid,
           account: row.account,
+          engine: row.engine,
         })),
-      ).toEqual([{ key, mainPid: main.pid, account }]);
-      for (const row of rows) {
+      ).toEqual([{ key, mainPid: main.pid, account, engine }]);
+      for (const row of [...sample.lanes, ...rows]) {
         expect(row).toMatchObject({
           cgroup: scope.path,
           pids,
           cpu: 18,
-          rss: main.rss + child.rss,
+          rss: members.reduce((rss, member) => rss + member.rss, 0),
         });
       }
     }
