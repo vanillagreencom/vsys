@@ -88,34 +88,141 @@ test("the Herdr capability follows installation, a stopped core, a failed read a
   }
 });
 
-test("Herdr rotates local metadata under one declining budget and leaves screens out", async () => {
-  let now = 0;
-  const calls: [string[], number | undefined][] = [];
+function discoveryAgent(pid: number, address: string) {
+  return processSnapshot({
+    pid,
+    tty: pid,
+    pgrp: pid,
+    tpgid: pid,
+    env: { HC_TERMINAL_ID: address },
+  });
+}
+
+const daemon = processSnapshot({
+  pid: 200,
+  comm: "hc",
+  command: ["/bin/hc", "serve"],
+  tool: null,
+});
+const status = reply({ core: { id: "core-a" } });
+
+function discoveryReply(address: string, pid: number) {
+  return reply({
+    address,
+    name: address,
+    state: "live",
+    created_ms: 1,
+    foreground: { pid },
+    screen: "private screen fixture",
+  });
+}
+
+test("every eligible Herdr candidate gets a full query while a hung peer holds one slot", async () => {
+  const addresses = [..."0123456789bcdfghjkmnpqrs"].map(
+    (suffix) => `t1${suffix}`,
+  );
+  const hungAddress = present(addresses[0], "the held candidate");
+  const pids = new Map(
+    addresses.map((address, index) => [address, index + 400]),
+  );
+  const table = {
+    processRead: "complete" as const,
+    procs: [
+      daemon,
+      ...[...pids].map(([address, pid]) => discoveryAgent(pid, address)),
+      discoveryAgent(600, "t0"),
+      discoveryAgent(601, "t1a"),
+    ],
+  };
+  const hold = Promise.withResolvers<ReturnType<typeof reply>>();
+  const queries: string[] = [];
+  let active = 0;
+  let peak = 0;
   const reader = new EngineReader(
-    async (argv, remaining) => {
-      calls.push([argv.slice(1), remaining]);
-      switch (argv[1]) {
-        case "server":
-          now += 30;
-          return reply({ core: { id: "core-a" } });
-        case "get": {
-          if (remaining !== undefined && remaining < 120) {
-            now += remaining;
-            return { ...reply(null), timedOut: true };
-          }
-          now += 120;
-          return reply({
-            address: argv[3],
-            name: "fixture",
-            state: "live",
-            created_ms: 1,
-            foreground: { pid: 40 },
-            screen: "not retained",
-          });
-        }
-        default:
-          throw new Error("Unexpected Herdr request");
+    async (argv, timeout) => {
+      if (argv[1] === "server") return status;
+      expect(argv[1]).toBe("get");
+      expect(timeout).toBe(250);
+      const address = present(argv[3], "the command address");
+      const pid = present(pids.get(address), "a valid fixture candidate");
+      queries.push(address);
+      active++;
+      peak = Math.max(active, peak);
+      try {
+        return await (address === hungAddress
+          ? hold.promise
+          : discoveryReply(address, pid));
+      } finally {
+        active--;
       }
+    },
+    () => "/bin/hc",
+    {},
+    () => 0,
+  );
+  try {
+    const first = await reader.sample(table);
+    expect(first.terminals.size).toBe(0);
+    expect(queries.length).toBeGreaterThan(1);
+    expect(queries.length).toBeLessThan(addresses.length);
+    // No result callback can start an extra job beyond the admitting pass.
+    const launched = queries.length;
+    await Promise.resolve();
+    expect(queries.length).toBe(launched);
+    const stopped = await reader.sample({
+      ...table,
+      procs: table.procs.slice(1),
+    });
+    expect(stopped.capability.failure).toBe("incomplete");
+    expect(queries.length).toBe(launched);
+
+    // A new positive pass can discover again after the stopped pass cleared
+    // the cache. Hold one candidate while its peers finish independently.
+    queries.length = 0;
+    let reading = await reader.sample(table);
+    for (let pass = 0; pass < addresses.length; pass++)
+      reading = await reader.sample(table);
+    expect(reading.terminals.size).toBe(addresses.length - 1);
+    expect(reading.terminals.has(hungAddress)).toBe(false);
+    expect(new Set(queries)).toEqual(new Set(addresses));
+    expect(peak).toBeLessThanOrEqual(4);
+    hold.resolve(
+      discoveryReply(
+        hungAddress,
+        present(pids.get(hungAddress), "the held PID"),
+      ),
+    );
+    await hold.promise;
+    const complete = await reader.sample(table);
+    expect(complete.terminals.size).toBe(addresses.length);
+    expect(JSON.stringify([...complete.terminals])).not.toContain(
+      "private screen fixture",
+    );
+  } finally {
+    hold.resolve(reply(null));
+    reader.close();
+  }
+});
+
+test("Herdr discovery separates normal absence from failures and retries lost process proof", async () => {
+  let now = 0;
+  let foreground = 42;
+  const queries: string[] = [];
+  const agents = [
+    discoveryAgent(40, "t1g"),
+    discoveryAgent(41, "t2"),
+    discoveryAgent(42, "t3"),
+  ];
+  const reader = new EngineReader(
+    async (argv) => {
+      if (argv[1] === "server") return status;
+      const address = present(argv[3], "the candidate address");
+      queries.push(address);
+      if (address === "t1g")
+        return { ...reply(null, 3), error: '{"error":{"kind":"not_found"}}' };
+      if (address === "t2")
+        return { ...reply(null, 5), error: '{"error":{"kind":"unavailable"}}' };
+      return discoveryReply(address, foreground);
     },
     () => "/bin/hc",
     {},
@@ -123,37 +230,82 @@ test("Herdr rotates local metadata under one declining budget and leaves screens
   );
   const table = {
     processRead: "complete" as const,
-    procs: [
-      processSnapshot({
-        comm: "hc",
-        command: ["/bin/hc", "serve"],
-        tool: null,
-      }),
-      processSnapshot({ env: { AGENT_RUNTIME_TERMINAL: "core-a/t1g" } }),
-      processSnapshot({ env: { AGENT_RUNTIME_TERMINAL: "core-b/t4" } }),
-      processSnapshot({ env: { HC_TERMINAL_ID: "t1z" } }),
-      processSnapshot({ env: { HC_TERMINAL_ID: "t1a" } }),
-      processSnapshot({ env: { AGENT_RUNTIME_TERMINAL: "core-a/t0" } }),
-      processSnapshot({ env: { HC_TERMINAL_ID: "t2" } }),
-    ],
+    procs: [daemon, ...agents],
   };
-  for (const [first, second] of [
-    ["t1g", "t1z"],
-    ["t2", "t1g"],
-    ["t1z", "t2"],
-  ] as const) {
-    calls.length = 0;
-    const sample = await reader.sample(table);
-    expect(calls).toEqual([
-      [["server", "status", "--json"], 250],
-      [["get", "--json", first], 220],
-      [["get", "--json", second], 100],
+  try {
+    await reader.sample(table);
+    const initial = await reader.sample(table);
+    expect(initial.terminals.has("t1g")).toBe(false);
+    expect(initial.errors).toEqual([
+      { source: "hc get t2", message: expect.stringContaining("unavailable") },
     ]);
-    expect([...sample.terminals]).toEqual([
-      [first, { name: "fixture", foreground: 40, created: 1 }],
-    ]);
-    expect(sample.capability.failure).toBe("unreadable");
+    expect(initial.terminals.get("t3")).toMatchObject({
+      core: "core-a",
+      foreground: 42,
+    });
+    expect((await reader.sample(table)).errors).toEqual([]);
+    expect(queries).toEqual(["t1g", "t2", "t3"]);
+
+    const saved = present(agents[2], "the initially verified agent");
+    const stranger = processSnapshot({
+      pid: 50,
+      tty: 42,
+      pgrp: 50,
+      tpgid: 50,
+      tool: null,
+    });
+    const changed = {
+      ...table,
+      procs: [...table.procs.slice(0, -1), { ...saved, tpgid: 50 }, stranger],
+    };
+    foreground = stranger.pid;
+    expect((await reader.sample(changed)).terminals.has("t3")).toBe(false);
+    expect((await reader.sample(changed)).terminals.has("t3")).toBe(false);
+    expect((await reader.sample(changed)).errors).toEqual([]);
+    expect(queries).toEqual(["t1g", "t2", "t3", "t3", "t3"]);
+    now = 5000;
+    await reader.sample(changed);
+    await reader.sample(changed);
+    expect(queries.filter((address) => address === "t2")).toHaveLength(2);
+    expect(queries.filter((address) => address === "t1g")).toHaveLength(1);
+  } finally {
+    reader.close();
   }
+});
+
+test("closing Herdr discovery aborts its owned jobs", async () => {
+  const stopped = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const reader = new EngineReader(
+    async (argv, _ms, options) => {
+      if (argv[1] === "server") return status;
+      calls.push(present(argv[3], "the candidate address"));
+      return new Promise((_, reject) => {
+        const signal = present(options?.signal, "the metadata owner signal");
+        signal.addEventListener(
+          "abort",
+          () => {
+            stopped.resolve();
+            reject(signal.reason);
+          },
+          { once: true },
+        );
+      });
+    },
+    () => "/bin/hc",
+  );
+  const table = {
+    processRead: "complete" as const,
+    procs: [daemon, discoveryAgent(40, "t1")],
+  };
+  expect((await reader.sample(table)).terminals.size).toBe(0);
+  reader.close();
+  await stopped.promise;
+  await expect(reader.sample(table)).rejects.toHaveProperty(
+    "name",
+    "AbortError",
+  );
+  expect(calls).toEqual(["t1"]);
 });
 
 test("Herdr capture and jump each gate on a fresh process table instead of the last sample", async () => {
@@ -227,6 +379,7 @@ test("Herdr capture and jump each gate on a fresh process table instead of the l
     reader,
   );
   try {
+    await collector.sample();
     const sample = await collector.sample();
     const lane = present(agentRows(sample)[0], "the managed agent lane");
     expect(lane.engine).toMatchObject({ status: "ready", name: "worker" });
@@ -288,6 +441,8 @@ test("Herdr capture and jump each gate on a fresh process table instead of the l
       "fixture screen",
     ]);
     getFails = true;
+    stat(f, agent, 20, agent + 10);
+    await collector.sample();
     const failed = await collector.sample();
     expect(failed.errors).toEqual([
       { source: "hc get t1g", message: expect.stringContaining("unavailable") },

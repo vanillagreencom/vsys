@@ -146,6 +146,22 @@ export function isProcessParent(
   return parent.pid === child.ppid && parent.start <= child.start;
 }
 
+/** Parent IDs can disappear between samples or be reused by younger processes. */
+export function* processAncestors(
+  proc: Proc,
+  byPid: ReadonlyMap<number, Proc>,
+) {
+  const seen = new Set([proc.pid]);
+  let child = proc;
+  let parent = byPid.get(child.ppid);
+  while (parent && isProcessParent(parent, child) && !seen.has(parent.pid)) {
+    yield parent;
+    seen.add(parent.pid);
+    child = parent;
+    parent = byPid.get(child.ppid);
+  }
+}
+
 function commandLine(root: string): string[] {
   const raw = readFileSync(join(root, "cmdline"), "utf8");
   return raw ? raw.replace(/\0$/, "").split("\0") : [];

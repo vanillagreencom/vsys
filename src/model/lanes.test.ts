@@ -6,6 +6,7 @@ import { type EngineReading, engineAbsent } from "../collect/hc";
 import { type PaneAddress, serverPart } from "../collect/tmux";
 import { defaults } from "../config/config";
 import {
+  emptySnapshot,
   fixture,
   groupSnapshot,
   laneSnapshot,
@@ -13,6 +14,7 @@ import {
 } from "../test/fixture";
 import { present } from "../test/present";
 import { laneBuilds } from "./builds";
+import { exportedSnapshot } from "./export";
 import {
   agentRows,
   effectiveMax,
@@ -67,7 +69,15 @@ test("managed rows with the same local address on different cores select indepen
     core: "core-a",
     ownTty: 0,
     terminals: new Map([
-      ["t1", { foreground: 20, created: 100, name: "worker A" }],
+      [
+        "t1",
+        {
+          core: "core-a",
+          foreground: 20,
+          foregroundStart: 50,
+          name: "worker A",
+        },
+      ],
     ]),
   };
   const sample = laneProjection(
@@ -104,7 +114,60 @@ test("managed rows with the same local address on different cores select indepen
   expect(selected.get("hc:core-b/t1")?.engine?.name).toBeUndefined();
 });
 
-test("a hand-started agent only gets a terminal identity from its foreground ancestry", () => {
+test("terminal rows share scope accounting and keep empty lanes out of the compact export", () => {
+  let reads = 0;
+  const pids = Array.from({ length: 24 }, (_, index) => 40 + index);
+  const agents = pids.map((pid) => {
+    const agent = processSnapshot({
+      pid,
+      group: "/agents.slice/a.scope",
+      env: { AGENT_RUNTIME_TERMINAL: `core-${pid}/t1` },
+    });
+    return Object.defineProperty(agent, "rss", {
+      get: () => {
+        reads++;
+        return 4096;
+      },
+    });
+  });
+  const projection = laneProjection(
+    [
+      groupSnapshot({ pids }),
+      groupSnapshot({
+        path: "agents.slice/empty.scope",
+        name: "empty.scope",
+        pids: [],
+      }),
+    ],
+    agents,
+    defaults(),
+  );
+  expect(reads).toBe(24);
+  const rows = agentRows(projection);
+  expect(rows.map((row) => row.mainPid)).toEqual([...pids, 0]);
+  const physical = present(projection.lanes[0], "the accounting lane");
+  expect(present(rows[1], "a second terminal in the same scope").pids).toBe(
+    physical.pids,
+  );
+  expect(reads).toBe(24);
+
+  const printed = exportedSnapshot({ ...emptySnapshot(), ...projection });
+  expect(printed.lanes.map((lane) => lane.mainPid)).toEqual([40, null]);
+  expect(printed.agentRows).toBeUndefined();
+  expect(printed.terminalRows?.map((row) => row.mainPid)).toEqual(pids);
+  for (const row of printed.terminalRows ?? []) {
+    expect(Object.keys(row).sort()).toEqual([
+      "engine",
+      "id",
+      "identity",
+      "mainPid",
+      "rowKey",
+    ]);
+    expect(row.id).toBe(physical.id);
+  }
+});
+
+test("a hand-started address has no core or name without current foreground proof", () => {
   const agent = processSnapshot({
     pid: 40,
     ppid: 20,
@@ -122,18 +185,22 @@ test("a hand-started agent only gets a terminal identity from its foreground anc
     tty: 7,
     pgrp: 20,
   });
-  for (const [foreground, tpgid, ownTty, status] of [
-    [20, 20, 0, "ready"],
-    [20, 40, 0, undefined],
-    [20, 20, 7, "own"],
-    [99, 20, 0, undefined],
+  for (const [foreground, foregroundStart, tpgid, ownTty, status] of [
+    [20, 50, 20, 0, "ready"],
+    [20, 50, 40, 0, "unverified"],
+    [20, 50, 20, 7, "own"],
+    [20, 49, 20, 0, "unverified"],
+    [99, 50, 20, 0, "unverified"],
   ] as const) {
     const engine: EngineReading = {
       ...engineAbsent,
       core: "core-a",
       ownTty,
       terminals: new Map([
-        ["t1", { foreground, created: 100, name: "fixture" }],
+        [
+          "t1",
+          { core: "core-a", foreground, foregroundStart, name: "fixture" },
+        ],
       ]),
     };
     const sample = lanes(
@@ -146,9 +213,10 @@ test("a hand-started agent only gets a terminal identity from its foreground anc
       "complete",
       engine,
     );
-    expect(present(sample[0], "the watched agent lane").engine?.status).toBe(
-      status,
-    );
+    const terminal = present(sample[0], "the watched agent lane").engine;
+    expect(terminal?.status).toBe(status);
+    if (status === "unverified")
+      expect(terminal).toEqual({ address: "t1", core: "", status });
   }
 });
 

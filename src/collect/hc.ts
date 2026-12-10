@@ -8,6 +8,7 @@ import {
   isRunningHerdrCore,
   type ProcessReading,
   parseStat,
+  processAncestors,
 } from "./procs";
 import { paneLines } from "./tmux";
 
@@ -44,12 +45,19 @@ interface TerminalMetadata {
   name?: string;
 }
 
+interface SampledTerminal {
+  foreground: number;
+  foregroundStart?: number;
+  core?: string;
+  name?: string;
+}
+
 export interface EngineReading {
   capability: Capability;
   core?: string;
   own?: string;
   ownTty?: number;
-  terminals: ReadonlyMap<string, TerminalMetadata>;
+  terminals: ReadonlyMap<string, SampledTerminal>;
   errors?: SourceError[];
 }
 
@@ -132,6 +140,26 @@ export function terminalForeground(
     return tty;
 }
 
+export function sampledTerminalTty(
+  agent: Proc,
+  terminal: SampledTerminal,
+  core: string,
+  byPid: ReadonlyMap<number, Proc>,
+): number | undefined {
+  const foreground = byPid.get(terminal.foreground);
+  if (
+    !foreground ||
+    terminal.core !== core ||
+    foreground.start !== terminal.foregroundStart
+  )
+    return;
+  if (foreground.pid === agent.pid)
+    return terminalForeground(agent, foreground);
+  for (const parent of processAncestors(agent, byPid))
+    if (parent.pid === foreground.pid)
+      return terminalForeground(agent, foreground);
+}
+
 const reportedKinds = new Set([
   "forbidden",
   "internal",
@@ -140,27 +168,56 @@ const reportedKinds = new Set([
   "usage",
 ]);
 
-function commandFailure(result: Awaited<ReturnType<Query>>): string {
-  if (result.timedOut) return "exceeded the read budget";
+function commandKind(error: string): string | undefined {
   let kind: unknown;
   try {
-    kind = object(object(JSON.parse(result.error))?.error)?.kind;
+    kind = object(object(JSON.parse(error))?.error)?.kind;
   } catch {
     // A diagnostic can contain a terminal's screen. Keep only known kinds.
   }
-  return typeof kind === "string" && reportedKinds.has(kind)
-    ? `exited ${result.status} (${kind})`
-    : `exited ${result.status}`;
+  if (typeof kind === "string" && reportedKinds.has(kind)) return kind;
+}
+
+class CommandError extends Error {
+  readonly absent: boolean;
+  constructor(operation: string, result: Awaited<ReturnType<Query>>) {
+    const kind = commandKind(result.error);
+    const detail = result.timedOut
+      ? "exceeded the read budget"
+      : `exited ${result.status}${kind ? ` (${kind})` : ""}`;
+    super(`${operation} ${detail}`);
+    this.absent =
+      !result.timedOut && result.status === 3 && kind === "not_found";
+  }
 }
 
 /** Default refresh is one second; hc can use at most a quarter of it. */
 const readBudgetMs = 250;
+const concurrentMetadataReads = 4;
+/** A failed or still unbound discovery need not repeat at the refresh rate. */
+const discoveryRetryMs = 5_000;
 
 const coreStopped = "No Herdr core is running";
 
+type DiscoveryResult =
+  | { kind: "pending"; controller: AbortController }
+  | {
+      kind: "found";
+      terminal: SampledTerminal;
+      bound: boolean;
+      retryAt: number;
+    }
+  | { kind: "missing" }
+  | { kind: "failed"; error?: SourceError; retryAt: number };
+
+type Discovery = { claim: string; result: DiscoveryResult };
+
 /** One reader and endpoint selector for samples and on-demand operations. */
 export class EngineReader {
-  private nextCandidate?: string;
+  private selectedCore?: string;
+  private discoveries = new Map<string, Discovery>();
+  private jobs = new Set<AbortController>();
+  private closed = new AbortController();
   constructor(
     private query: Query = spawnText,
     private which: (name: string) => string | null = Bun.which,
@@ -188,7 +245,7 @@ export class EngineReader {
     });
     signal?.throwIfAborted();
     if (result.timedOut || result.status !== 0)
-      throw new Error(`${operation} ${commandFailure(result)}`);
+      throw new CommandError(operation, result);
     return result.out;
   }
 
@@ -214,15 +271,176 @@ export class EngineReader {
     return managed?.core === core ? managed.address : undefined;
   }
 
+  close(): void {
+    this.closed.abort();
+    this.clearDiscoveries();
+  }
+
+  private clearDiscoveries(): void {
+    for (const entry of this.discoveries.values()) {
+      if (entry.result.kind === "pending") entry.result.controller.abort();
+    }
+    this.discoveries.clear();
+    this.selectedCore = undefined;
+  }
+
+  private startDiscovery(
+    bin: string,
+    core: string,
+    address: string,
+    claim: string,
+    starts: ReadonlyMap<number, number>,
+    first: boolean,
+    signal: AbortSignal,
+  ): void {
+    const controller = new AbortController();
+    const entry: Discovery = { claim, result: { kind: "pending", controller } };
+    this.discoveries.set(address, entry);
+    this.jobs.add(controller);
+    const active = AbortSignal.any([signal, controller.signal]);
+    // Start only here, on the admitting pass. A completion never starts work.
+    void this.get(bin, address, this.now() + readBudgetMs, active)
+      .then(
+        (metadata) => {
+          if (active.aborted) return;
+          entry.result = {
+            kind: "found",
+            terminal: {
+              core,
+              foreground: metadata.foreground,
+              foregroundStart: starts.get(metadata.foreground),
+              name: metadata.name,
+            },
+            bound: false,
+            retryAt: this.now() + (first ? 0 : discoveryRetryMs),
+          };
+        },
+        (error: unknown) => {
+          if (active.aborted) return;
+          entry.result =
+            error instanceof CommandError && error.absent
+              ? { kind: "missing" }
+              : {
+                  kind: "failed",
+                  error: {
+                    source: `hc get ${address}`,
+                    message: diagnostic(error),
+                  },
+                  retryAt: this.now() + discoveryRetryMs,
+                };
+        },
+      )
+      .finally(() => {
+        this.jobs.delete(controller);
+        if (active.aborted && this.discoveries.get(address) === entry)
+          this.discoveries.delete(address);
+      });
+  }
+
+  private discover(
+    bin: string,
+    core: string,
+    procs: Proc[],
+    signal: AbortSignal,
+  ) {
+    if (core !== this.selectedCore) {
+      this.clearDiscoveries();
+      this.selectedCore = core;
+    }
+    const byPid = new Map(procs.map((proc) => [proc.pid, proc]));
+    const candidates = new Map<string, Proc[]>();
+    for (const proc of procs) {
+      if (!proc.tool) continue;
+      const managed = managedTerminal(proc.env);
+      if (managed && managed.core !== core) continue;
+      const address = managed?.address ?? localTerminal(proc.env);
+      if (!address) continue;
+      const agents = candidates.get(address);
+      if (agents) agents.push(proc);
+      else candidates.set(address, [proc]);
+    }
+    for (const [address, entry] of this.discoveries) {
+      if (candidates.has(address)) continue;
+      if (entry.result.kind === "pending") entry.result.controller.abort();
+      this.discoveries.delete(address);
+    }
+    const terminals = new Map<string, SampledTerminal>();
+    const errors: SourceError[] = [];
+    const fresh: { address: string; claim: string }[] = [];
+    const retries: typeof fresh = [];
+    const now = this.now();
+    for (const [address, agents] of candidates) {
+      const claim = agents
+        .map((p) => `${p.pid}/${p.start}/${p.tty}/${p.pgrp}/${p.tpgid}`)
+        .sort()
+        .join(" ");
+      const entry = this.discoveries.get(address);
+      if (entry?.claim !== claim) {
+        if (entry?.result.kind === "pending") entry.result.controller.abort();
+        this.discoveries.delete(address);
+        fresh.push({ address, claim });
+        continue;
+      }
+      const result = entry.result;
+      if (result.kind === "found") {
+        if (
+          agents.some(
+            (agent) =>
+              sampledTerminalTty(agent, result.terminal, core, byPid) !==
+              undefined,
+          )
+        ) {
+          terminals.set(address, result.terminal);
+          result.bound = true;
+        } else if (result.bound || now >= result.retryAt) {
+          // If the pool is full, retain the invalid result until a later pass
+          // can start its replacement. It is not offered as terminal metadata.
+          retries.push({ address, claim });
+        }
+      } else if (result.kind === "failed") {
+        if (result.error) {
+          errors.push(result.error);
+          delete result.error;
+        }
+        if (now >= result.retryAt) retries.push({ address, claim });
+      }
+    }
+    if (!fresh.length && !retries.length) return { terminals, errors };
+    const starts = new Map(procs.map((proc) => [proc.pid, proc.start]));
+    for (const batch of [fresh, retries]) {
+      for (const { address, claim } of batch) {
+        if (this.jobs.size >= concurrentMetadataReads) break;
+        this.startDiscovery(
+          bin,
+          core,
+          address,
+          claim,
+          starts,
+          batch === fresh,
+          signal,
+        );
+      }
+    }
+    return { terminals, errors };
+  }
+
   async sample(
     { procs, processRead }: Pick<ProcessReading, "procs" | "processRead">,
-    signal?: AbortSignal,
+    requested?: AbortSignal,
   ): Promise<EngineReading> {
+    const signal = requested
+      ? AbortSignal.any([requested, this.closed.signal])
+      : this.closed.signal;
+    signal.throwIfAborted();
     const bin = this.which("hc");
-    if (!bin) return engineAbsent;
-    // Even status may start a core. Only this sample can admit its commands.
+    if (!bin) {
+      this.clearDiscoveries();
+      return engineAbsent;
+    }
+    // Only this sample's positive process observation can admit new jobs.
     if (!procs.some(isRunningHerdrCore)) {
       const complete = processRead === "complete";
+      if (complete) this.clearDiscoveries();
       return {
         ...engineAbsent,
         capability: {
@@ -235,79 +453,36 @@ export class EngineReader {
       };
     }
     const until = this.now() + readBudgetMs;
-    const terminals = new Map<string, TerminalMetadata>();
-    let core: string | undefined;
-    let own: string | undefined;
+    let core: string;
     try {
       core = await this.core(bin, until, signal);
-      own = this.own(core);
-      const candidates = new Set<string>();
-      for (const proc of procs) {
-        if (!proc.tool) continue;
-        const managed = managedTerminal(proc.env);
-        const address = managed
-          ? managed.core === core
-            ? managed.address
-            : undefined
-          : localTerminal(proc.env);
-        if (address) candidates.add(address);
-      }
-      const ordered = [...candidates].sort();
-      const start = Math.max(0, ordered.indexOf(this.nextCandidate ?? ""));
-      const errors: SourceError[] = [];
-      // A bare canonical address targets the selected core directly. Fleet
-      // listing waits on remote peers and can leave no budget for this read.
-      for (let offset = 0; offset < ordered.length; offset++) {
-        const index = (start + offset) % ordered.length;
-        const address = ordered[index];
-        if (address === undefined) break;
-        this.nextCandidate = address;
-        if (this.now() >= until) {
-          errors.push({
-            source: `hc get ${address}`,
-            message: "Herdr metadata read budget exhausted",
-          });
-          break;
-        }
-        try {
-          terminals.set(address, await this.get(bin, address, until, signal));
-        } catch (error) {
-          signal?.throwIfAborted();
-          errors.push({
-            source: `hc get ${address}`,
-            message: diagnostic(error),
-          });
-        }
-        this.nextCandidate = ordered[(index + 1) % ordered.length];
-      }
-      const failed = errors[0];
-      return {
-        capability: {
-          ...engineAbsent.capability,
-          available: failed === undefined,
-          failure: failed ? "unreadable" : null,
-          detail: failed ? `${failed.source}: ${failed.message}` : "",
-        },
-        core,
-        own,
-        ownTty: procs.find((proc) => proc.pid === process.pid)?.tty,
-        terminals,
-        errors,
-      };
     } catch (error) {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       return {
+        ...engineAbsent,
         capability: {
           ...engineAbsent.capability,
           failure: "unreadable",
           detail: diagnostic(error),
         },
-        core,
-        own,
-        terminals,
         errors: [{ source: "hc server status", message: diagnostic(error) }],
       };
     }
+    const { terminals, errors } = this.discover(bin, core, procs, signal);
+    const failed = errors[0];
+    return {
+      capability: {
+        ...engineAbsent.capability,
+        available: failed === undefined,
+        failure: failed ? "unreadable" : null,
+        detail: failed?.message ?? "",
+      },
+      core,
+      own: this.own(core),
+      ownTty: procs.find((proc) => proc.pid === process.pid)?.tty,
+      terminals,
+      errors,
+    };
   }
 
   private async get(

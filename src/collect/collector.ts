@@ -364,6 +364,7 @@ export class Collector {
   }
   close(): void {
     this.controller.abort();
+    this.herdr?.close();
     this.processes.close();
     this.storage.close();
   }

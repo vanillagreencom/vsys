@@ -478,6 +478,36 @@ export interface Lane {
   unconfined: boolean;
   dangerous: boolean;
 }
+
+/** Fields derived from an agent's identity rather than the scope's readings. */
+export type LaneIdentity = Pick<
+  Lane,
+  | "name"
+  | "account"
+  | "pane"
+  | "address"
+  | "window"
+  | "elsewhere"
+  | "server"
+  | "self"
+  | "title"
+  | "cwd"
+  | "branch"
+  | "tool"
+  | "jobs"
+  | "jobserver"
+  | "jobsKnown"
+>;
+
+export interface TerminalRow {
+  /** The physical lane that supplies this row's scope readings. */
+  id: string;
+  rowKey: string;
+  mainPid: number;
+  engine: LaneEngineTerminal;
+  identity: Partial<LaneIdentity>;
+}
+
 export type Rule =
   | "unconfined"
   | "memory-cap"
@@ -587,8 +617,9 @@ export interface Snapshot {
   processRead: ProcessRead;
   storage: Storage;
   lanes: Lane[];
-  /** Selectable terminal rows, when a physical cgroup holds multiple agents. */
+  /** Full row copies in snapshots retained before compact terminal rows. */
   agentRows?: Lane[];
+  terminalRows?: TerminalRow[];
   alerts: Alert[];
   errors: SourceError[];
   /**
