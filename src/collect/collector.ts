@@ -297,13 +297,15 @@ export class Collector {
       );
     return this.processes.openFiles(pids, dirs, this.controller.signal);
   }
+  /** The last readable rows nominate terminals for fresh proof. */
+  private engineCandidates?: Pick<Snapshot, "terminalRows" | "procs">;
   private engineTarget(key: string, laneId?: string) {
-    const latest = this.previous;
-    const row = latest?.terminalRows?.find(
+    const candidates = this.engineCandidates;
+    const row = candidates?.terminalRows?.find(
       (row) =>
         row.rowKey === key && (laneId === undefined || row.id === laneId),
     );
-    const agent = latest?.procs.find((proc) => proc.pid === row?.mainPid);
+    const agent = candidates?.procs.find((proc) => proc.pid === row?.mainPid);
     if (!row || !agent) return;
     return {
       id: row.id,
@@ -324,23 +326,32 @@ export class Collector {
     const agent = before.request.agent;
     return after?.pid === agent.pid && after.start === agent.start;
   }
-  private pendingHerdrCore?: Promise<boolean>;
+  private pendingHerdrCore?: AbortSignal;
   private readHerdrCore = async (signal: AbortSignal) => {
-    if (this.lateRead)
-      throw new Error("A process read from an earlier sample has not finished");
-    if (this.pendingHerdrCore)
-      throw new Error("An earlier Herdr process read has not finished");
     signal.throwIfAborted();
+    if (!this.pendingHerdrCore && this.lateRead)
+      throw new Error("A process read from an earlier sample has not finished");
+    // Each caller waits for the slot, then takes its own process reading.
+    // A sample queued ahead of this proof can time out while waiting for it.
+    while (this.pendingHerdrCore) {
+      const wake = AbortSignal.any([this.pendingHerdrCore, signal]);
+      await new Promise<void>((resolve) => {
+        wake.addEventListener("abort", () => resolve(), { once: true });
+      });
+      signal.throwIfAborted();
+    }
     // Expiring the caller cannot cancel a kernel read or discard the process
     // worker's counters. Queued requests still check the deadline at startup.
     const read = this.processes.herdrCore(this.controller.signal, signal);
-    this.pendingHerdrCore = read;
+    const finished = new AbortController();
+    this.pendingHerdrCore = finished.signal;
     return new Promise<boolean>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       const release = () => {
         this.pendingHerdrCore = undefined;
         signal.removeEventListener("abort", abort);
+        finished.abort();
       };
       void read.then(
         (running) => {
@@ -540,6 +551,10 @@ export class Collector {
     s.alerts = this.engine.evaluate(s, c);
     mark("model");
     s.durationMs = performance.now() - start;
+    if (!processesUnread(s))
+      this.engineCandidates = s.terminalRows
+        ? { terminalRows: s.terminalRows, procs }
+        : undefined;
     this.previous = s;
     this.previousStart = start;
     return s;

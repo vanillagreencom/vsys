@@ -466,7 +466,7 @@ export function Agents({
   snapshot: Snapshot;
   history: History;
   config: Config;
-  opened: { lane: Lane | undefined } | null;
+  opened: { lane: Lane | undefined; retainedEngineStart?: number } | null;
   live: boolean;
   windowMs: number;
   width: number;
@@ -879,6 +879,7 @@ export function Agents({
       <Agent
         key={openKey}
         lane={open}
+        retainedEngineStart={opened.retainedEngineStart}
         snapshot={s}
         history={history}
         config={c}
