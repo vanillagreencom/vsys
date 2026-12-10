@@ -39,8 +39,8 @@ export async function mount(
     onCapture: (paneId: string) => Promise<string[]>;
     onSwitch: (paneId: string) => Promise<void>;
     onTerminal: TerminalOpen;
-    onEngineCapture: (rowKey: string) => Promise<string[]>;
-    onEngineJump: (rowKey: string) => Promise<void>;
+    onEngineCapture: (rowKey: string, laneId: string) => Promise<string[]>;
+    onEngineJump: (rowKey: string, laneId: string) => Promise<void>;
     onOpenFiles: (pids: number[], dirs: string[]) => Promise<OpenFiles>;
     onExport: (s: Snapshot, format: "json" | "markdown") => Promise<string>;
     history: History;

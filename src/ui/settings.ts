@@ -345,7 +345,7 @@ const absentReasons: Record<CapabilityId, string> = {
  * words beside this.
  */
 const unreadableReasons: Partial<Record<CapabilityId, string>> = {
-  hc: "the Herdr core could not be read",
+  hc: "some Herdr terminal data could not be read",
   "kernel-log": "journalctl refused the search",
 };
 /**
@@ -363,7 +363,7 @@ const incompleteReasons: Partial<
       ? "the io controller is not delegated to the groups below this session"
       : `${cap.detail} does not hand the io controller down to the groups below it`,
   tmux: "tmux is installed but no server is answering",
-  hc: "hc is installed but no Herdr core is answering",
+  hc: "hc is installed but no Herdr core is running",
   "kernel-log":
     "journalctl answered with no kernel message this user can read, which usually takes membership of the systemd-journal group",
 };
@@ -423,6 +423,8 @@ export function capabilityLoss(
   c: Pick<Config, "agentSlice">,
 ): string {
   if (cap.available) return "";
+  if (cap.id === "hc" && cap.failure === "unreadable")
+    return "Agents can still show names, screens and jumps for Herdr terminals it verified";
   if (
     cap.id === "io-stat" &&
     cap.failure === "incomplete" &&

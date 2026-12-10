@@ -1,10 +1,10 @@
 import { agentToolsPath } from "../config/agent-tools";
 import type { Config } from "../config/config";
-import { laneRowKey, sliceCompared } from "../model/lanes";
+import { sliceCompared } from "../model/lanes";
 import { launcherCopy, launcherKnown, launcherTally } from "../model/launcher";
 import { laneText, programName } from "../model/naming";
 import { shellLine } from "../model/shell";
-import type { CapabilityId, Snapshot } from "../model/types";
+import type { CapabilityId, Lane, Snapshot } from "../model/types";
 import {
   agentLanes,
   type Cause,
@@ -37,8 +37,7 @@ import { capabilityReason } from "./settings";
  * the naming.
  */
 export type Target =
-  /** Agents opens by row identity, not by the cgroup used for readings. */
-  | { kind: "lane"; id: string }
+  | { kind: "lane"; id: string; rowKey?: string }
   | { kind: "group"; path: string }
   | { kind: "path"; path: string }
   /** A system service, whose path sits under `cgroupTop`, not `cgroupRoot`. */
@@ -50,6 +49,9 @@ export type Target =
    * `id`.
    */
   | { kind: "time"; at: number; id: string };
+export function laneLink({ id, rowKey }: Lane): Target {
+  return { kind: "lane", id, ...(rowKey === undefined ? {} : { rowKey }) };
+}
 export interface Attention {
   /** One identifier per cause. Two lanes with one cause share one card. */
   id: string;
@@ -233,9 +235,7 @@ function copy(
   const mounts = list(cause.paths);
   const [firstLane] = cause.lanes;
   const lane: Target | undefined =
-    n === 1 && firstLane
-      ? { kind: "lane", id: laneRowKey(firstLane) }
-      : undefined;
+    n === 1 && firstLane ? laneLink(firstLane) : undefined;
   // Where a card whose row is a group lands. A cause states `at` when the row
   // to open is not one of the things it affects; otherwise the first affected
   // group is that row.
@@ -523,7 +523,7 @@ function copy(
             ])
           : undefined,
         view: writer ? "Agents" : "Resources",
-        target: writer ? { kind: "lane", id: laneRowKey(writer) } : group,
+        target: writer ? laneLink(writer) : group,
       };
     }
     case "desktop-swap": {

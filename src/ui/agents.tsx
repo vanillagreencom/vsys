@@ -4,7 +4,7 @@ import { type Config, columns, validate } from "../config/config";
 import type { TerminalOpen } from "../effect";
 import type { LaneAction, LaneIntent } from "../model/actions";
 import { safe } from "../model/export";
-import { laneRowKey, worstPressure } from "../model/lanes";
+import { agentRows, laneRowKey, worstPressure } from "../model/lanes";
 import type { Lane, Snapshot } from "../model/types";
 import type { Level } from "../model/verdict";
 import type { History } from "../store/history";
@@ -447,7 +447,7 @@ export function Agents({
   snapshot: s,
   history,
   config: c,
-  rowKey,
+  opened,
   live,
   windowMs,
   width,
@@ -468,14 +468,14 @@ export function Agents({
   snapshot: Snapshot;
   history: History;
   config: Config;
-  rowKey: string | null;
+  opened: { lane: Lane | undefined } | null;
   live: boolean;
   windowMs: number;
   width: number;
   height: number;
   onSave: (c: Config) => Promise<void>;
   onError: (error: unknown) => void;
-  onOpen: (key: string | null) => void;
+  onOpen: (lane: Lane | null) => void;
   onCopy: (command: string | undefined) => void;
   onAct: (intent: LaneIntent) => void;
   /** Reads an agent's tmux pane; the agent detail alone uses it. */
@@ -483,8 +483,8 @@ export function Agents({
   /** Moves the reader's tmux view; absent when vsys is outside that server. */
   onSwitch?: (paneId: string) => Promise<void>;
   onTerminal?: TerminalOpen;
-  onEngineCapture?: (rowKey: string) => Promise<string[]>;
-  onEngineJump?: (rowKey: string) => Promise<void>;
+  onEngineCapture?: (rowKey: string, laneId: string) => Promise<string[]>;
+  onEngineJump?: (rowKey: string, laneId: string) => Promise<void>;
   /** Reads a lane's open scratch files; the agent detail alone uses it. */
   onOpenFiles?: (pids: number[], dirs: string[]) => Promise<OpenFiles>;
   /** The action row the open agent's detail lands on; see `Agent`. */
@@ -506,17 +506,15 @@ export function Agents({
   // reader it is not running. The list and the table draw this one order.
   const hold = useHeldOrder();
   const lanes = heldOrder(
-    findLanes(s.lanes, query, c),
+    findLanes(agentRows(s), query, c),
     hold.kept("agents"),
     laneRowKey,
     "append",
   );
   const rowKeys = lanes.map(laneRowKey);
   hold.drew("agents", rowKeys);
-  const open =
-    rowKey === null
-      ? null
-      : s.lanes.find((lane) => laneRowKey(lane) === rowKey);
+  const open = opened?.lane;
+  const openKey = open && laneRowKey(open);
   // The list sorts by its readings, so an arrival can land on the very row a
   // departed lane left behind; the selection owner records what it resolves.
   // It must be called before the effect below, which moves the selection too.
@@ -532,8 +530,8 @@ export function Agents({
   // rows on every pass and never settle, which hangs the render rather than
   // merely picking the wrong row.
   useEffect(() => {
-    if (rowKey === null) return;
-    const at = rowKeys.indexOf(rowKey);
+    if (openKey === undefined) return;
+    const at = rowKeys.indexOf(openKey);
     // A lane missing from this list has exited; a filter cannot be hiding it,
     // because this screen unmounts when the reader leaves it and every route
     // that opens a lane from inside the list picks a row the list is already
@@ -545,11 +543,11 @@ export function Agents({
     // new state on each pass and would never settle.
     if (at >= 0)
       setSelection((current) =>
-        current.index === at && current.id === rowKey
+        current.index === at && current.id === openKey
           ? current
-          : { index: at, id: rowKey },
+          : { index: at, id: openKey },
       );
-  }, [rowKey, rowKeys]);
+  }, [openKey, rowKeys]);
   const save = (value: Config) => {
     try {
       void onSave(validate(value)).catch(onError);
@@ -564,7 +562,7 @@ export function Agents({
     if (next.length) save({ ...c, columns: next });
   };
   useScreenKeys((name, key) => {
-    if (rowKey !== null) {
+    if (opened !== null) {
       if (name === c.keys.back) {
         onOpen(null);
         return true;
@@ -601,8 +599,8 @@ export function Agents({
           );
         toggleColumn(toggled);
       } else {
-        const key = rowKeys[selected];
-        if (key !== undefined) onOpen(key);
+        const lane = lanes[selected];
+        if (lane !== undefined) onOpen(lane);
       }
       return true;
     }
@@ -666,17 +664,22 @@ export function Agents({
   const engineWidths = lanes.flatMap((lane) =>
     lane.engine ? [textWidth(safe(engineTerminalText(lane.engine)))] : [],
   );
-  const engineColumn: Column | undefined = engineWidths.length
-    ? {
-        label: terminalLabel,
-        width: Math.min(32, Math.max(terminalLabel.length, ...engineWidths)),
-      }
-    : undefined;
+  const terminalColumn = (room: number): Column | undefined =>
+    engineWidths.length && room >= terminalLabel.length
+      ? {
+          label: terminalLabel,
+          width: Math.min(
+            room,
+            32,
+            Math.max(terminalLabel.length, ...engineWidths),
+          ),
+        }
+      : undefined;
   const barColumn: Column = { label: "", width: 10 };
   // The two panel margins and the selection marker take five columns. The
   // readings are fixed, State keeps a floor so a lane's badge always has room,
   // and the name takes what is left up to a cap.
-  const margins = 5;
+  const margins = 2 * screenPad + 1;
   const stateFloor = 9;
   // What the name keeps before any optional column is drawn. Every optional
   // column is a column of the same spec, so its heading and its rows move
@@ -685,6 +688,18 @@ export function Agents({
   // by nothing at all. The order they are given up in is below.
   const nameFloor = 24;
   const minName = 12;
+  const cpuColumn: Column = { label: "CPU %/core", width: 12, align: "right" };
+  const engineColumn = terminalColumn(
+    listWidth -
+      margins -
+      columnsWidth([
+        { label: "Agent", width: minName },
+        pidColumn,
+        cpuColumn,
+        { label: "State", width: stateFloor },
+      ]) -
+      columnGap.length,
+  );
   // A narrowing list sheds in this order until the name has its floor back,
   // and identity outranks readings. The readings go first: the trend, whose own
   // number is already in the CPU column beside it; then the program, which
@@ -736,7 +751,7 @@ export function Agents({
     ...(engineColumn ? [engineColumn] : []),
     ...(shown.has("Program") ? [{ label: "Program", width: 9 }] : []),
     ...(shown.has("Bar") ? [barColumn] : []),
-    { label: "CPU %/core", width: 12, align: "right" as const },
+    cpuColumn,
     ...(shown.has("Trend") ? [{ label: "Trend", width: trendWidth }] : []),
     ...(shown.has("Memory")
       ? [{ label: "Memory", width: 10, align: "right" as const }]
@@ -794,26 +809,34 @@ export function Agents({
     ]),
   );
   const tableAccount = (lane: Lane) => accountText(lane, accountProcs);
-  const tableCells: { name: string | null; column: Column }[] = [
-    ...(c.columns.includes("name") ? ["name"] : []),
-    null,
-    ...(engineColumn ? ["engine"] : []),
-    "state",
-    ...c.columns.filter((name) => name !== "name" && name !== "state"),
-  ].map((name) => {
-    const column =
-      name === null
-        ? pidColumn
-        : name === "engine" && engineColumn
-          ? engineColumn
-          : tableColumn(name);
-    if (name === "account")
-      column.width = Math.max(
-        column.width,
-        ...lanes.map((lane) => textWidth(tableAccount(lane))),
-      );
-    return { name, column };
-  });
+  const tableIdentity = [
+    ...(c.columns.includes("name")
+      ? [{ name: "name", column: tableColumn("name") }]
+      : []),
+    { name: null, column: pidColumn },
+    { name: "state", column: tableColumn("state") },
+  ];
+  const tableTerminal = terminalColumn(
+    listWidth -
+      margins -
+      columnsWidth(tableIdentity.map(({ column }) => column)) -
+      columnGap.length,
+  );
+  const tableCells = [
+    ...tableIdentity,
+    ...(tableTerminal ? [{ name: "engine", column: tableTerminal }] : []),
+    ...c.columns
+      .filter((name) => name !== "name" && name !== "state")
+      .map((name) => {
+        const column = tableColumn(name);
+        if (name === "account")
+          column.width = Math.max(
+            column.width,
+            ...lanes.map((lane) => textWidth(tableAccount(lane))),
+          );
+        return { name, column };
+      }),
+  ];
   const laneColumn = (label: string): Column => {
     const found = laneColumns.find((x) => x.label === label);
     if (!found) throw new Error(`No lane column named ${label}`);
@@ -826,7 +849,7 @@ export function Agents({
   // Where the column is not drawn it is not read. The table view and the column
   // chooser draw something else, and an open agent draws its own detail, which
   // reads its series on the snapshot time rather than through this list.
-  const drawsTrend = showTrend && !table && !chooser && rowKey === null;
+  const drawsTrend = showTrend && !table && !chooser && opened === null;
   const visible = drawsTrend ? lanes.slice(shown.start, shown.end) : [];
   const trends = useLaneTrends(history, visible, s.time, windowMs);
   const trend = (id: string) =>
@@ -845,7 +868,7 @@ export function Agents({
   const laneRow = (lane: Lane, isSelected: boolean, line: ReactNode) => {
     const key = laneRowKey(lane);
     return (
-      <Row key={key} selected={isSelected} onOpen={() => onOpen(key)}>
+      <Row key={key} selected={isSelected} onOpen={() => onOpen(lane)}>
         {line}
       </Row>
     );
@@ -856,10 +879,10 @@ export function Agents({
     </span>
   );
 
-  if (rowKey !== null)
+  if (opened !== null)
     return open ? (
       <Agent
-        key={rowKey}
+        key={openKey}
         lane={open}
         snapshot={s}
         history={history}

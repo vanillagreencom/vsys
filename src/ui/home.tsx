@@ -2,13 +2,13 @@ import type { RGBA, ScrollBoxRenderable } from "@opentui/core";
 import { type ReactNode, useRef, useState } from "react";
 import type { Config } from "../config/config";
 import { safe } from "../model/export";
-import { laneRowKey } from "../model/lanes";
 import type { Lane, Leftovers, Snapshot } from "../model/types";
 import { type Meter, meters, processesComplete } from "../model/verdict";
 import type { TimelineEvent } from "../store/events";
 import {
   type Attention,
   cardDetail,
+  laneLink,
   meterTile,
   type Target,
   verdictItem,
@@ -124,7 +124,13 @@ export function homeItems(
     0,
     busiest,
   );
-  const lanes = heldOrder(ranked, held, laneRowKey, "leave out", s.lanes);
+  const lanes = heldOrder(
+    ranked,
+    held,
+    (lane) => lane.id,
+    "leave out",
+    s.lanes,
+  );
   return [
     ...items.map((item) => ({ kind: "concern", item }) as const),
     ...changes
@@ -142,11 +148,11 @@ export function homeItems(
 export function homeKey(row: HomeItem): string {
   if (row.kind === "concern") return `concern:${row.item.id}`;
   if (row.kind === "change") return `change:${eventKey(row.event)}`;
-  return `agent:${laneRowKey(row.lane)}`;
+  return `agent:${row.lane.id}`;
 }
 /** The row a Home item opens: an agent, a card's own row, or a moment. */
 export function homeTarget(row: HomeItem): Target | undefined {
-  if (row.kind === "agent") return { kind: "lane", id: laneRowKey(row.lane) };
+  if (row.kind === "agent") return laneLink(row.lane);
   if (row.kind === "change")
     return { kind: "time", at: row.event.time, id: eventKey(row.event) };
   return row.item.target;
@@ -417,7 +423,7 @@ export function Home({
   );
   hold.drew(
     "busiest",
-    rows.flatMap((row) => (row.kind === "agent" ? [laneRowKey(row.lane)] : [])),
+    rows.flatMap((row) => (row.kind === "agent" ? [row.lane.id] : [])),
   );
   const recent = rows.filter((r) => r.kind === "change");
   // The tile the reader moved to, null while they have chosen none.
