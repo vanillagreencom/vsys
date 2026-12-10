@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaults } from "./config/config";
-import { runEffect, switchToPane, terminalOpener } from "./effect";
+import {
+  engineJumper,
+  runEffect,
+  switchToPane,
+  terminalOpener,
+} from "./effect";
 import { laneIntent, laneTarget, resolveIntent } from "./model/actions";
 import { emptySnapshot, laneSnapshot, processSnapshot } from "./test/fixture";
 
@@ -99,6 +104,36 @@ test("the switch asks tmux for the target and reports what it refuses", async ()
   const before = asked.length;
   await expect(switchToPane("", fake(0, ""))).rejects.toThrow();
   expect(asked.length).toBe(before);
+});
+
+test("a Herdr jump gives the child the terminal and restores it on exit or failure", async () => {
+  for (const status of [0, 4]) {
+    const calls: unknown[] = [];
+    const jump = engineJumper(
+      {
+        isDestroyed: false,
+        suspend: () => calls.push("suspend"),
+        resume: () => calls.push("resume"),
+      },
+      async (key) => {
+        calls.push(key);
+        return ["/bin/hc", "attach", "t1"];
+      },
+      (argv) => {
+        calls.push(argv);
+        return { exited: Promise.resolve(status) };
+      },
+    );
+    const run = jump("hc:core-a/t1");
+    if (status === 0) await run;
+    else await expect(run).rejects.toThrow();
+    expect(calls).toEqual([
+      "hc:core-a/t1",
+      "suspend",
+      ["/bin/hc", "attach", "t1"],
+      "resume",
+    ]);
+  }
 });
 
 test("an opener exists only with xdg-terminal-exec and settles at executable launch, not window exit", async () => {

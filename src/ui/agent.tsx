@@ -12,7 +12,7 @@ import {
   laneTarget,
 } from "../model/actions";
 import { safe } from "../model/export";
-import { parentChain, processTree } from "../model/lanes";
+import { laneRowKey, parentChain, processTree } from "../model/lanes";
 import { paneSocket, programName } from "../model/naming";
 import type { Lane, Snapshot } from "../model/types";
 import type { History } from "../store/history";
@@ -28,6 +28,7 @@ import {
   bucketPeaks,
   bytes,
   capText,
+  engineTerminalText,
   gap,
   laneValue,
   percent,
@@ -61,6 +62,81 @@ import {
 /** The drill-down sections, closed until the reader opens one. */
 /** How many captured lines the section shows: the tail is what is happening. */
 const terminalLines = 12;
+type CapturedScreen = { lines: string[] } | { error: string };
+const engineReasons: Record<
+  Exclude<NonNullable<Lane["engine"]>["status"], "ready">,
+  string
+> = {
+  own: "This is the terminal you are reading in.",
+  unverified: "vsys could not verify that this terminal runs the agent.",
+  "other-core": "This terminal belongs to a different Herdr core.",
+  unavailable: "vsys could not read the Herdr core.",
+};
+
+function TerminalScreen({
+  screen,
+  kind,
+}: {
+  screen: CapturedScreen | null;
+  kind: "pane" | "terminal";
+}) {
+  if (!screen) return <Empty text={`Reading the ${kind}…`} />;
+  if ("error" in screen)
+    return (
+      <Empty text={`This ${kind} could not be read: ${safe(screen.error)}`} />
+    );
+  if (!screen.lines.length)
+    return <Empty text={`This ${kind} has drawn nothing.`} />;
+  return screen.lines.slice(-terminalLines).map((line, at) => (
+    <Line
+      // biome-ignore lint/suspicious/noArrayIndexKey: a captured line is its position
+      key={at}
+      height={1}
+      flexShrink={0}
+      truncate
+      attributes={ui.dim}
+    >
+      {safe(line)}
+    </Line>
+  ));
+}
+
+function EngineScreen({
+  rowKey,
+  time,
+  capture,
+}: {
+  rowKey: string;
+  time: number;
+  capture: (key: string) => Promise<string[]>;
+}) {
+  const [screen, setScreen] = useState<CapturedScreen | null>(null);
+  const pending = useRef<symbol | null>(null);
+  useEffect(
+    () => () => {
+      pending.current = null;
+    },
+    [],
+  );
+  // A new sample can refresh the screen, but must not replace a pending read.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: time is the refresh trigger
+  useEffect(() => {
+    if (pending.current !== null) return;
+    const request = Symbol();
+    pending.current = request;
+    const finish = (result: CapturedScreen) => {
+      if (pending.current !== request) return;
+      pending.current = null;
+      setScreen(result);
+    };
+    void capture(rowKey).then(
+      (lines) => finish({ lines }),
+      (error: unknown) => finish({ error: errorText(error) }),
+    );
+  }, [capture, rowKey, time]);
+  return <TerminalScreen screen={screen} kind="terminal" />;
+}
+
 const processColumns: Column[] = [
   { label: "PID", width: 8 },
   { label: "command", width: 14 },
@@ -157,6 +233,9 @@ export function AgentIdentity({
           `${lane.cwd || "no worktree"}${lane.branch ? `  ${lane.branch}` : ""}  ·  ${(proc?.group ?? lane.cgroup).split("/").filter(Boolean).at(-1) ?? lane.cgroup}  ·  PID ${lane.mainPid ? lane.mainPid : gap}  ·  up ${age(lane.age)}`,
         )}
       </Line>
+      {lane.engine && (
+        <Field label="Terminal" value={engineTerminalText(lane.engine)} wrap />
+      )}
     </>
   );
 }
@@ -264,6 +343,8 @@ export function Agent({
   onCapture,
   onSwitch,
   onTerminal,
+  onEngineCapture,
+  onEngineJump,
   onOpenFiles,
   landing,
 }: {
@@ -301,6 +382,8 @@ export function Agent({
    * when xdg-terminal-exec is not on PATH, and then the row copies instead.
    */
   onTerminal?: TerminalOpen;
+  onEngineCapture?: (rowKey: string) => Promise<string[]>;
+  onEngineJump?: (rowKey: string) => Promise<void>;
   /**
    * Reads the scratch files the lane's processes hold open. The read runs on
    * the process thread, so this view reads no process file itself.
@@ -325,15 +408,16 @@ export function Agent({
   const [open, setOpen] = useState<Set<SectionName>>(
     new Set(landing ? ["Actions"] : []),
   );
-  const [captured, setCaptured] = useState<
-    { lines: string[] } | { error: string } | null
-  >(null);
+  const [captured, setCaptured] = useState<CapturedScreen | null>(null);
   const [terminalError, setTerminalError] = useState<{
     command: string;
     reason: string;
   } | null>(null);
   const scroller = useRef<ScrollBoxRenderable | null>(null);
   const proc = snapshot.procs.find((p) => p.pid === lane.mainPid);
+  const engine = lane.engine;
+  const engineReady = engine?.status === "ready" && live;
+  const engineJump = engineReady ? onEngineJump : undefined;
   const switches = onSwitch !== undefined && !lane.elsewhere;
   const server = paneSocket(proc);
   // An attach goes by socket path, and a stopped server's path may be served
@@ -341,7 +425,7 @@ export function Agent({
   // the model found running is attached to. Null where the row offers nothing
   // to run: no Enter, and nothing to copy.
   const terminalCommand =
-    lane.self !== "no"
+    engine || lane.self !== "no"
       ? null
       : switches
         ? switchCommand(lane.pane)
@@ -398,13 +482,12 @@ export function Agent({
   // the read open. The text needs it because the effect clears it a commit
   // after the answer changes: raw, it draws under the refusal replacing it.
   const readable = Boolean(lane.pane) && !lane.elsewhere && lane.self === "no";
-  const pane = readable && live ? captured : null;
   // The sample time is in the dependency list because it is the reason this
   // reads again: a terminal that only draws what it drew when the reader
   // opened it is not a terminal. The body has no other use for it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the sample time is the clock
   useEffect(() => {
-    if (!terminalOpen || !onCapture || !readable) {
+    if (engine || !terminalOpen || !onCapture || !readable || !live) {
       setCaptured(null);
       return;
     }
@@ -424,7 +507,15 @@ export function Agent({
     return () => {
       current = false;
     };
-  }, [terminalOpen, onCapture, readable, lane.pane, snapshot.time]);
+  }, [
+    engine,
+    terminalOpen,
+    onCapture,
+    readable,
+    live,
+    lane.pane,
+    snapshot.time,
+  ]);
   useEffect(() => {
     let current = true;
     setSeriesError(null);
@@ -460,7 +551,9 @@ export function Agent({
   const target = laneTarget(lane, c, snapshot.procs);
   const rows: DetailRow[] = [
     ...sections.flatMap((name): DetailRow[] =>
-      name === "Terminal" && terminalOpen && lane.pane && live
+      name === "Terminal" &&
+      terminalOpen &&
+      (engine ? engineJump : lane.pane && live)
         ? [{ kind: "section", name }, { kind: "terminal" }]
         : [{ kind: "section", name }],
     ),
@@ -519,6 +612,10 @@ export function Agent({
    * xdg-terminal-exec the row says so and Enter copies the command.
    */
   const goToTerminal = () => {
+    if (engineJump) {
+      void engineJump(laneRowKey(lane)).catch(onError);
+      return;
+    }
     // tmux moves a client to the pane it is already in by doing nothing, so
     // the row states that instead of asking for a move that cannot happen.
     // A pane vsys could not decide about is left alone for the same reason:
@@ -705,22 +802,28 @@ export function Agent({
                 row,
                 i,
                 <>
-                  {fit("Go to terminal", 16)}
+                  {engine ? (
+                    <Ink color={ui.accent}>{fit("Go to terminal", 16)}</Ink>
+                  ) : (
+                    fit("Go to terminal", 16)
+                  )}
                   <span attributes={ui.dim}>
                     {safe(
-                      lane.self === "yes"
-                        ? "this is the terminal you are reading in"
-                        : lane.self === "unknown"
-                          ? "vsys cannot tell whether this is the terminal you are reading in"
-                          : switches
-                            ? `moves this terminal to ${lane.address || lane.pane}`
-                            : lane.server === "stopped"
-                              ? "the tmux server this agent ran in has stopped"
-                              : lane.server === "unknown"
-                                ? "vsys cannot confirm this pane's tmux server is running"
-                                : onTerminal
-                                  ? `opens a new terminal on ${lane.address || lane.pane}`
-                                  : "xdg-terminal-exec is not on PATH",
+                      engine
+                        ? `attaches this terminal to ${engine.address}`
+                        : lane.self === "yes"
+                          ? "this is the terminal you are reading in"
+                          : lane.self === "unknown"
+                            ? "vsys cannot tell whether this is the terminal you are reading in"
+                            : switches
+                              ? `moves this terminal to ${lane.address || lane.pane}`
+                              : lane.server === "stopped"
+                                ? "the tmux server this agent ran in has stopped"
+                                : lane.server === "unknown"
+                                  ? "vsys cannot confirm this pane's tmux server is running"
+                                  : onTerminal
+                                    ? `opens a new terminal on ${lane.address || lane.pane}`
+                                    : "xdg-terminal-exec is not on PATH",
                     )}
                   </span>
                 </>,
@@ -803,7 +906,30 @@ export function Agent({
                             )}
                           </>
                         )}
-                        {row.name === "Terminal" && (
+                        {row.name === "Terminal" && engine && (
+                          <>
+                            <Field
+                              label="Herdr core"
+                              value={engine.core}
+                              wrap
+                            />
+                            {engine.status !== "ready" ? (
+                              <Empty text={engineReasons[engine.status]} />
+                            ) : !live ? (
+                              <Empty text="A terminal is read live; this is a past sample." />
+                            ) : !onEngineCapture ? (
+                              <Empty text="Reading this terminal is unavailable." />
+                            ) : (
+                              <EngineScreen
+                                key={`${engine.core}/${engine.address}`}
+                                rowKey={laneRowKey(lane)}
+                                time={snapshot.time}
+                                capture={onEngineCapture}
+                              />
+                            )}
+                          </>
+                        )}
+                        {row.name === "Terminal" && !engine && (
                           <>
                             {!lane.pane && (
                               <Empty text="This agent exported no pane address, so vsys cannot find its terminal." />
@@ -847,34 +973,9 @@ export function Agent({
                             {readable && live && !onCapture && (
                               <Empty text="Reading a pane needs a tmux server this vsys can reach." />
                             )}
-                            {readable && live && onCapture && pane === null && (
-                              <Empty text="Reading the pane…" />
+                            {readable && live && onCapture && (
+                              <TerminalScreen screen={captured} kind="pane" />
                             )}
-                            {pane !== null && "error" in pane && (
-                              <Empty
-                                text={`This pane could not be read: ${safe(pane.error)}`}
-                              />
-                            )}
-                            {pane !== null &&
-                              "lines" in pane &&
-                              (pane.lines.length ? (
-                                pane.lines
-                                  .slice(-terminalLines)
-                                  .map((line, at) => (
-                                    <Line
-                                      // biome-ignore lint/suspicious/noArrayIndexKey: a captured line is its position
-                                      key={`pane-${at}`}
-                                      height={1}
-                                      flexShrink={0}
-                                      truncate
-                                      attributes={ui.dim}
-                                    >
-                                      {safe(line)}
-                                    </Line>
-                                  ))
-                              ) : (
-                                <Empty text="This pane has drawn nothing." />
-                              ))}
                           </>
                         )}
                         {row.name === "Launch" && (

@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Collector } from "../collect/collector";
+import { type EngineReading, engineAbsent } from "../collect/hc";
 import { type PaneAddress, serverPart } from "../collect/tmux";
 import { defaults } from "../config/config";
 import {
@@ -14,6 +15,7 @@ import { present } from "../test/present";
 import { laneBuilds } from "./builds";
 import {
   effectiveMax,
+  laneRowKey,
   lanes,
   ownPaneMark,
   parentChain,
@@ -30,6 +32,102 @@ const tmuxRead = (byId: Map<string, PaneAddress>, socket = "", own = "") => ({
   socket,
   own,
   byId,
+});
+
+test("managed rows with the same local address on different cores select independently", () => {
+  const local = processSnapshot({
+    pid: 40,
+    ppid: 20,
+    group: "/agents.slice/a.scope",
+    env: { AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+  });
+  const remote = processSnapshot({
+    pid: 50,
+    ppid: 1,
+    group: "/agents.slice/b.scope",
+    env: { AGENT_RUNTIME_TERMINAL: "core-b/t1" },
+  });
+  const holder = processSnapshot({
+    pid: 20,
+    ppid: 1,
+    start: 50,
+    group: "/",
+    tool: null,
+  });
+  const engine: EngineReading = {
+    ...engineAbsent,
+    core: "core-a",
+    terminals: new Map([
+      ["t1", { foreground: 20, created: 100, name: "worker A" }],
+    ]),
+  };
+  const sample = lanes(
+    [
+      groupSnapshot({ pids: [local.pid] }),
+      groupSnapshot({
+        path: "agents.slice/b.scope",
+        name: "b.scope",
+        pids: [remote.pid],
+      }),
+    ],
+    [local, remote, holder],
+    defaults(),
+    1,
+    undefined,
+    [],
+    "complete",
+    engine,
+  );
+  const selected = new Map(sample.map((lane) => [laneRowKey(lane), lane]));
+  expect(selected.get("hc:core-a/t1")).toMatchObject({
+    id: "agents.slice/a.scope",
+    engine: { status: "ready", address: "t1", name: "worker A" },
+  });
+  expect(selected.get("hc:core-b/t1")).toMatchObject({
+    id: "agents.slice/b.scope",
+    engine: { status: "other-core", address: "t1" },
+  });
+  expect(selected.get("hc:core-b/t1")?.engine?.name).toBeUndefined();
+});
+
+test("a hand-started agent only gets a terminal identity from its foreground ancestry", () => {
+  const agent = processSnapshot({
+    pid: 40,
+    ppid: 20,
+    env: { HC_TERMINAL_ID: "t1" },
+  });
+  const holder = processSnapshot({
+    pid: 20,
+    ppid: 1,
+    start: 50,
+    group: "/",
+    tool: null,
+  });
+  for (const [foreground, status] of [
+    [20, "ready"],
+    [99, undefined],
+  ] as const) {
+    const engine: EngineReading = {
+      ...engineAbsent,
+      core: "core-a",
+      terminals: new Map([
+        ["t1", { foreground, created: 100, name: "fixture" }],
+      ]),
+    };
+    const sample = lanes(
+      [groupSnapshot({ pids: [agent.pid] })],
+      [agent, holder],
+      defaults(),
+      1,
+      undefined,
+      [],
+      "complete",
+      engine,
+    );
+    expect(present(sample[0], "the watched agent lane").engine?.status).toBe(
+      status,
+    );
+  }
 });
 
 test("only an unconfirmed name with an absolute temporary path is a stand-in", () => {

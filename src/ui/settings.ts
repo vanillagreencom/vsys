@@ -310,6 +310,7 @@ export const capabilityLabels: Record<CapabilityId, string> = {
   "kernel-log": "Kernel log (journal)",
   smart: "Drive lifetime reports",
   tmux: "Terminal panes (tmux)",
+  hc: "Engine terminals (Herdr)",
   "agent-slice": "Agent slice",
 };
 /** The value each existing source supplies, before its raw probe detail. */
@@ -322,6 +323,7 @@ export const capabilityGives: Record<CapabilityId, string> = {
   "kernel-log": "Checksum read failures",
   smart: "Drive lifetime writes",
   tmux: "Pane addresses and titles",
+  hc: "Terminal names, screens and jumps for verified agents",
   "agent-slice": "The shared group for agent processes",
 };
 /** What the interface never existing means, per capability. */
@@ -334,6 +336,7 @@ const absentReasons: Record<CapabilityId, string> = {
   "kernel-log": "no journalctl on the path",
   smart: "no readable drive report directory",
   tmux: "no tmux on the path",
+  hc: "no hc on the path",
   "agent-slice": "no agent slice is defined or running on this machine",
 };
 /**
@@ -342,6 +345,7 @@ const absentReasons: Record<CapabilityId, string> = {
  * words beside this.
  */
 const unreadableReasons: Partial<Record<CapabilityId, string>> = {
+  hc: "the Herdr core could not be read",
   "kernel-log": "journalctl refused the search",
 };
 /**
@@ -359,6 +363,7 @@ const incompleteReasons: Partial<
       ? "the io controller is not delegated to the groups below this session"
       : `${cap.detail} does not hand the io controller down to the groups below it`,
   tmux: "tmux is installed but no server is answering",
+  hc: "hc is installed but no Herdr core is answering",
   "kernel-log":
     "journalctl answered with no kernel message this user can read, which usually takes membership of the systemd-journal group",
 };
@@ -382,7 +387,8 @@ const capabilityCost: Record<CapabilityId, string> = {
     "Storage dates a new error only by the counter vsys watched, and names no inode a failed read was in",
   smart:
     "Storage shows no drive lifetime writes, which is not the same as none written",
-  tmux: "a tmux pane id resolves to no address, and no agent's terminal can be read or switched to",
+  tmux: "a tmux pane id resolves to no address, and no agent's tmux pane can be read or switched to",
+  hc: "Agents cannot show Herdr terminal names, read their screens or jump to them",
   "agent-slice":
     "agents are shown, but not compared against a shared limit, so none is called escaped",
 };

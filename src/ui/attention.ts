@@ -1,6 +1,6 @@
 import { agentToolsPath } from "../config/agent-tools";
 import type { Config } from "../config/config";
-import { sliceCompared } from "../model/lanes";
+import { laneRowKey, sliceCompared } from "../model/lanes";
 import { launcherCopy, launcherKnown, launcherTally } from "../model/launcher";
 import { laneText, programName } from "../model/naming";
 import { shellLine } from "../model/shell";
@@ -37,6 +37,7 @@ import { capabilityReason } from "./settings";
  * the naming.
  */
 export type Target =
+  /** Agents opens by row identity, not by the cgroup used for readings. */
   | { kind: "lane"; id: string }
   | { kind: "group"; path: string }
   | { kind: "path"; path: string }
@@ -232,7 +233,9 @@ function copy(
   const mounts = list(cause.paths);
   const [firstLane] = cause.lanes;
   const lane: Target | undefined =
-    n === 1 && firstLane ? { kind: "lane", id: firstLane.id } : undefined;
+    n === 1 && firstLane
+      ? { kind: "lane", id: laneRowKey(firstLane) }
+      : undefined;
   // Where a card whose row is a group lands. A cause states `at` when the row
   // to open is not one of the things it affects; otherwise the first affected
   // group is that row.
@@ -520,7 +523,7 @@ function copy(
             ])
           : undefined,
         view: writer ? "Agents" : "Resources",
-        target: writer ? { kind: "lane", id: writer.id } : group,
+        target: writer ? { kind: "lane", id: laneRowKey(writer) } : group,
       };
     }
     case "desktop-swap": {

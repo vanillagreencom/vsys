@@ -1,5 +1,11 @@
 import { basename, isAbsolute, resolve } from "node:path";
 import { scriptArgument } from "../collect/builds";
+import {
+  type EngineReading,
+  localTerminal,
+  managedTerminal,
+} from "../collect/hc";
+import { isProcessParent } from "../collect/procs";
 import type { CollectionConfig } from "../collect/settings";
 import {
   isPaneId,
@@ -212,6 +218,8 @@ export function ownPaneMark(
     : "unknown";
 }
 /** Alarmed scopes stay visible even when their slice is not watched. */
+export const laneRowKey = (lane: Lane): string => lane.rowKey ?? lane.id;
+
 export function lanes(
   groups: Group[],
   procs: Proc[],
@@ -228,6 +236,7 @@ export function lanes(
   /** What the sample's probes found, which decides whether agents escape. */
   capabilities: Capability[] = [],
   processRead: ProcessRead = "complete",
+  engine?: EngineReading,
 ): Lane[] {
   /** Every pane the read gave. Empty when no read answered. */
   const panes = tmux?.byId ?? new Map<string, PaneAddress>();
@@ -238,6 +247,7 @@ export function lanes(
   const socket = tmux?.socket ?? "";
   const own = tmux?.own ?? "";
   const result: Lane[] = [];
+  const managedRows = new Map<string, Lane>();
   const compared = sliceCompared(capabilities);
   // An escaped agent is worth a lane, and so is every agent where there is no
   // slice to watch them in: each one is shown with its own group.
@@ -322,6 +332,39 @@ export function lanes(
       members[0];
     const source = accountSource(main, members);
     const tool = source?.agent.tool ?? "";
+    const agent = tool ? source?.agent : undefined;
+    const managed = agent && managedTerminal(agent.env);
+    const address = managed?.address ?? (agent && localTerminal(agent.env));
+    const core = managed?.core ?? engine?.core;
+    const info =
+      address && core === engine?.core
+        ? engine?.terminals.get(address)
+        : undefined;
+    const bound = Boolean(
+      agent &&
+        info?.foreground &&
+        (info.foreground === agent.pid ||
+          ancestors(agent, byPid).some((p) => p.pid === info.foreground)),
+    );
+    // A bare HC_TERMINAL_ID cannot identify a core until the process proves it.
+    const terminal: Lane["engine"] =
+      core && address && (managed || bound)
+        ? {
+            core,
+            address,
+            status:
+              engine?.core === undefined
+                ? "unavailable"
+                : engine.core !== core
+                  ? "other-core"
+                  : engine.own === address
+                    ? "own"
+                    : bound
+                      ? "ready"
+                      : "unverified",
+            ...(bound && info?.name !== undefined ? { name: info.name } : {}),
+          }
+        : undefined;
     const cwd = main?.cwd ?? "";
     const branch = main?.branch ?? "";
     const derived =
@@ -402,8 +445,9 @@ export function lanes(
       : { max: null, known: false };
     const ioPressure = group?.pressure.io?.some ?? null;
     const memoryPressure = group?.pressure.memory?.some ?? null;
-    result.push({
+    const row: Lane = {
       id,
+      ...(terminal ? { engine: terminal } : {}),
       // No pane part: `%9` is a server-global tmux handle, not a name, and a
       // reader cannot tell which window it belongs to. It stays on the lane as
       // the handle it is. Nothing is appended to make a name unique either:
@@ -510,7 +554,24 @@ export function lanes(
       dangerous: capsGroup
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
-    });
+    };
+    if (managed) {
+      // Other scopes can inherit the claim. Prefer the bound lane and leave
+      // every other cgroup visible under its own key.
+      const key = `hc:${managed.core}/${managed.address}`;
+      const previous = managedRows.get(key);
+      if (
+        !previous ||
+        (row.engine?.status === "ready" &&
+          previous.engine?.status !== "ready") ||
+        (row.engine?.status === previous.engine?.status && row.id < previous.id)
+      ) {
+        if (previous) delete previous.rowKey;
+        row.rowKey = key;
+        managedRows.set(key, row);
+      }
+    }
+    result.push(row);
   }
   for (const candidate of candidates)
     lane(
@@ -522,12 +583,15 @@ export function lanes(
 }
 /** Parent IDs can disappear between samples; cycles terminate explicitly. */
 export function parentChain(proc: Proc, all: Proc[]): Proc[] {
-  const byPid = new Map(all.map((p) => [p.pid, p]));
+  return ancestors(proc, new Map(all.map((p) => [p.pid, p])));
+}
+
+function ancestors(proc: Proc, byPid: ReadonlyMap<number, Proc>): Proc[] {
   const seen = new Set([proc.pid]);
   const result: Proc[] = [];
   let parent = byPid.get(proc.ppid);
   let child = proc;
-  while (parent && parent.start <= child.start && !seen.has(parent.pid)) {
+  while (parent && isProcessParent(parent, child) && !seen.has(parent.pid)) {
     result.push(parent);
     seen.add(parent.pid);
     child = parent;

@@ -50,6 +50,40 @@ export async function switchToPane(
     );
 }
 
+type AttachRenderer = {
+  readonly isDestroyed: boolean;
+  suspend(): void;
+  resume(): void;
+};
+const spawnAttach = (argv: string[]) =>
+  Bun.spawn(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+
+/** hc attach owns the dashboard's tty until it detaches. */
+export function engineJumper(
+  renderer: AttachRenderer,
+  resolve: (rowKey: string) => Promise<string[]>,
+  spawn: (argv: string[]) => { exited: Promise<number> } = spawnAttach,
+): (rowKey: string) => Promise<void> {
+  let active = false;
+  return async (rowKey) => {
+    if (active) return;
+    active = true;
+    try {
+      const argv = await resolve(rowKey);
+      if (renderer.isDestroyed) return;
+      renderer.suspend();
+      try {
+        const status = await spawn(argv).exited;
+        if (status !== 0) throw new Error(`hc attach exited ${status}`);
+      } finally {
+        if (!renderer.isDestroyed) renderer.resume();
+      }
+    } finally {
+      active = false;
+    }
+  };
+}
+
 export type TerminalOpen = (target: string, server: string) => Promise<void>;
 type TerminalSpawn = (
   command: string,

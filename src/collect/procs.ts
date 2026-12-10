@@ -107,7 +107,7 @@ export function parseStat(
 ): Pick<
   Proc,
   "pid" | "ppid" | "start" | "comm" | "state" | "threads" | "ticks"
-> & { rssPages: number } {
+> & { rssPages: number; tty: number } {
   const open = raw.indexOf("(");
   const close = raw.lastIndexOf(")");
   const fields = raw.slice(close + 2).split(/\s+/, 22);
@@ -116,6 +116,7 @@ export function parseStat(
     pid: Number(raw.slice(0, open).trim()),
     comm: raw.slice(open + 1, close),
     ppid: Number(fields[1]),
+    tty: Number(fields[4]),
     ticks: Number(fields[11]) + Number(fields[12]),
     threads: Number(fields[17]),
     start: Number(fields[19]),
@@ -132,6 +133,15 @@ export function parseStat(
   )
     throw new Error("Invalid /proc stat");
   return { ...result, state };
+}
+
+type ProcessPosition = Pick<Proc, "pid" | "ppid" | "start">;
+
+export function isProcessParent(
+  parent: ProcessPosition,
+  child: ProcessPosition,
+): boolean {
+  return parent.pid === child.ppid && parent.start <= child.start;
 }
 
 function branchAt(cwd: string): string | null {
@@ -393,6 +403,8 @@ export class ProcessCollector implements ProcessSource {
       // mark compares it against vsys's own handle, and paneEnv is a reader's
       // to narrow.
       "TMUX_PANE",
+      "AGENT_RUNTIME_TERMINAL",
+      "HC_TERMINAL_ID",
       c.laneEnv,
       ...c.capMarkers,
       ...c.jobserverEnv,

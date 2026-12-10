@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { agentToolsPath, loadAgentTools } from "../config/agent-tools";
 import { AlertEngine } from "../model/alerts";
-import { lanes } from "../model/lanes";
+import { laneRowKey, lanes } from "../model/lanes";
 import type { Capability, Snapshot } from "../model/types";
 import { processesUnread } from "../model/verdict";
 import { type FinishedScrubMemory, StorageCollector } from "./btrfs";
@@ -16,6 +16,7 @@ import {
   unitDirs,
 } from "./capabilities";
 import { collectDeviceWrites, collectGroups } from "./cgroups";
+import { EngineReader, engineAbsent } from "./hc";
 import { Reader } from "./io";
 import { KernelLog, probeKernelLog } from "./kernel-log";
 import {
@@ -174,6 +175,7 @@ export class Collector {
      * its sample carries no leftovers reading and no warden warning.
      */
     private wardenStatus?: string,
+    private herdr?: EngineReader,
   ) {
     this.processes =
       processes ?? new ProcessCollector(config, ticksPerSecond, pageSize);
@@ -290,6 +292,35 @@ export class Collector {
         new Error("A process read from an earlier sample has not finished"),
       );
     return this.processes.openFiles(pids, dirs, this.controller.signal);
+  }
+  private engineTarget(key: string) {
+    const latest = this.previous;
+    const lane = latest?.lanes.find((lane) => laneRowKey(lane) === key);
+    const terminal = lane?.engine;
+    const agent = lane?.pids
+      .map((pid) => latest?.procs.find((proc) => proc.pid === pid))
+      .find((proc) => proc?.tool);
+    if (!this.herdr || terminal?.status !== "ready" || !agent)
+      throw new Error("This lane has no verified live Herdr terminal");
+    return { reader: this.herdr, terminal, agent };
+  }
+  async captureEngine(key: string): Promise<string[]> {
+    const { reader, terminal, agent } = this.engineTarget(key);
+    return reader.capture(
+      terminal,
+      agent,
+      this.config.procRoot,
+      this.controller.signal,
+    );
+  }
+  async engineAttachCommand(key: string): Promise<string[]> {
+    const { reader, terminal, agent } = this.engineTarget(key);
+    return reader.attachCommand(
+      terminal,
+      agent,
+      this.config.procRoot,
+      this.controller.signal,
+    );
   }
   close(): void {
     this.controller.abort();
@@ -418,6 +449,9 @@ export class Collector {
         });
       }
     mark("tmux");
+    const herdr = this.herdr ? await this.herdr.sample(procs) : engineAbsent;
+    this.controller.signal.throwIfAborted();
+    mark("hc");
     const warden =
       this.wardenStatus === undefined
         ? undefined
@@ -428,6 +462,7 @@ export class Collector {
         cap.id === "io-stat" ? probeIoStat(c, groups, cap) : cap,
       ),
       probeAgentSlice(c, groups, this.units),
+      herdr.capability,
     ];
     const s: Snapshot = {
       capabilities,
@@ -446,6 +481,7 @@ export class Collector {
         panes,
         capabilities,
         processes.processRead,
+        herdr,
       ),
       alerts: [],
       errors: r.errors,
@@ -541,5 +577,6 @@ export async function createCollector(
     scrubUnits,
     previous?.serviceCpu,
     wardenStatus,
+    new EngineReader(),
   );
 }

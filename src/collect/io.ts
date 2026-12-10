@@ -178,11 +178,14 @@ export const killGraceMs = 2000;
 export async function spawnText(
   argv: string[],
   timeoutMs?: number,
+  options: { graceMs?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ out: string; error: string; status: number; timedOut: boolean }> {
+  const graceMs = options.graceMs ?? killGraceMs;
   const child = Bun.spawn(argv, {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    env: options.env,
   });
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let escalateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -190,8 +193,11 @@ export async function spawnText(
   if (timeoutMs !== undefined)
     killTimer = setTimeout(() => {
       timedOut = true;
-      child.kill();
-      escalateTimer = setTimeout(() => child.kill("SIGKILL"), killGraceMs);
+      if (graceMs === 0) child.kill("SIGKILL");
+      else {
+        child.kill();
+        escalateTimer = setTimeout(() => child.kill("SIGKILL"), graceMs);
+      }
     }, timeoutMs);
   try {
     const [out, error, status] = await Promise.all([

@@ -358,6 +358,7 @@ test("every missing capability says what it costs the reader, in its own words",
     "kernel-log": "names no inode a failed read was in",
     smart: "Storage shows no drive lifetime writes",
     tmux: "a tmux pane id resolves to no address",
+    hc: "Agents cannot show Herdr terminal names",
     "agent-slice": "agents are shown, but not compared against a shared limit",
   };
   const c = defaults();

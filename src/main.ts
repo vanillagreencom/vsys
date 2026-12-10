@@ -8,7 +8,12 @@ import { capturePane, insideTmux } from "./collect/tmux";
 import { wardenStatusPath } from "./collect/warden-status";
 import { agentToolsPath } from "./config/agent-tools";
 import { configPath, loadConfig } from "./config/config";
-import { runEffect, switchToPane, terminalOpener } from "./effect";
+import {
+  engineJumper,
+  runEffect,
+  switchToPane,
+  terminalOpener,
+} from "./effect";
 import { Session } from "./runtime";
 import { History } from "./store/history";
 import { exportSnapshot, exportSummary } from "./ui/export";
@@ -173,6 +178,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     // because outside one there is no view to move, and a new terminal only
     // where xdg-terminal-exec is on PATH to open one.
     onCapture: capturePane,
+    onEngineCapture: (rowKey) => session.captureEngine(rowKey),
+    onEngineJump: engineJumper(renderer, (rowKey) =>
+      session.engineAttachCommand(rowKey),
+    ),
     // Read on the process thread, which a keystroke never waits behind.
     onOpenFiles: (pids, dirs) => session.openFiles(pids, dirs),
     // Only the first view: a Stop it asks for opens the same confirmation a

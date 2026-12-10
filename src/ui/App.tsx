@@ -23,6 +23,7 @@ import {
   laneTarget,
   resolveIntent,
 } from "../model/actions";
+import { laneRowKey } from "../model/lanes";
 import { laneText } from "../model/naming";
 import type { Snapshot } from "../model/types";
 import { type Level, processesUnread } from "../model/verdict";
@@ -99,6 +100,8 @@ export interface AppProps {
   onCapture?: (paneId: string) => Promise<string[]>;
   onSwitch?: (paneId: string) => Promise<void>;
   onTerminal?: TerminalOpen;
+  onEngineCapture?: (rowKey: string) => Promise<string[]>;
+  onEngineJump?: (rowKey: string) => Promise<void>;
   /**
    * Reads the scratch files a lane's processes hold open, off the thread
    * that draws. The agent detail asks only on a live sample.
@@ -211,6 +214,8 @@ export function App({
   onCapture,
   onSwitch,
   onTerminal,
+  onEngineCapture,
+  onEngineJump,
   onOpenFiles,
   output,
   start,
@@ -227,7 +232,7 @@ export function App({
     index: number;
     id: string | null;
   }>({ index: 0, id: null });
-  const [laneId, setLaneId] = useState<string | null>(null);
+  const [rowKey, setRowKey] = useState<string | null>(null);
   const [cursor, setCursor] = useState<number | null>(null);
   const [pinned, setPinned] = useState<Snapshot | null>(null);
   const [windowIndex, setWindowIndex] = useState(0);
@@ -300,9 +305,9 @@ export function App({
     setView(next);
     setHelp(false);
   };
-  const openLane = (id: string) => {
+  const openLane = (key: string) => {
     setPinned(null);
-    setLaneId(id);
+    setRowKey(key);
     setView("Agents");
   };
   /**
@@ -318,7 +323,7 @@ export function App({
     // A card naming no lane points at the list. An agent left open earlier
     // would render its own detail instead, so the card would land on a screen
     // it never named.
-    if (view === "Agents") setLaneId(null);
+    if (view === "Agents") setRowKey(null);
     setTarget(at ?? null);
     navigate(view);
   };
@@ -386,7 +391,7 @@ export function App({
       notice(`No lane runs in ${start.scope}`, "warn");
       return;
     }
-    openLane(lane.id);
+    openLane(laneRowKey(lane));
     if (!start.stop) return;
     const target = laneTarget(lane, c, snapshot.procs);
     if (target === null || !target.actions.includes("Stop")) {
@@ -497,7 +502,7 @@ export function App({
         onSelect={setHomeSelection}
         onCopy={copy}
         onOpen={(row) => {
-          if (row.kind === "agent") openLane(row.lane.id);
+          if (row.kind === "agent") openLane(laneRowKey(row.lane));
           else if (row.kind === "change") openCard("Timeline", homeTarget(row));
           else openCard(row.item.view, row.item.target);
         }}
@@ -513,22 +518,24 @@ export function App({
         snapshot={shown}
         history={history}
         config={c}
-        laneId={laneId}
+        rowKey={rowKey}
         live={!pinned}
         windowMs={windowMs}
         width={width}
         height={contentHeight}
         onSave={onSave}
         onError={report}
-        onOpen={(id) => {
+        onOpen={(key) => {
           setLanding(null);
-          setLaneId(id);
+          setRowKey(key);
         }}
         onCopy={copy}
         onAct={act}
         onCapture={pinned ? undefined : onCapture}
         onSwitch={pinned ? undefined : onSwitch}
         onTerminal={pinned ? undefined : onTerminal}
+        onEngineCapture={onEngineCapture}
+        onEngineJump={onEngineJump}
         onOpenFiles={pinned ? undefined : onOpenFiles}
         landing={landing ?? undefined}
       />
@@ -604,9 +611,9 @@ export function App({
    * whole of what a hint set promises.
    */
   const hintView: keyof typeof hints =
-    view !== "Agents" || laneId === null
+    view !== "Agents" || rowKey === null
       ? view
-      : shown.lanes.some((lane) => lane.id === laneId)
+      : shown.lanes.some((lane) => laneRowKey(lane) === rowKey)
         ? "Agent"
         : "AgentGone";
   const lead = verdictItem(issues);

@@ -355,8 +355,19 @@ export interface System {
     used: number;
   }[];
 }
+export interface LaneEngineTerminal {
+  core: string;
+  address: string;
+  name?: string;
+  status: "ready" | "own" | "unverified" | "other-core" | "unavailable";
+}
+
 export interface Lane {
+  /** The cgroup key used for accounting, history and system actions. */
   id: string;
+  /** Only managed terminals have an identity independent of the cgroup. */
+  rowKey?: string;
+  engine?: LaneEngineTerminal;
   name: string;
   /** An unreadable environment leaves the account unknown, never "default". */
   account: string | null;
@@ -492,6 +503,7 @@ export type CapabilityId =
   | "kernel-log"
   | "smart"
   | "tmux"
+  | "hc"
   | "agent-slice";
 /**
  * Why a source could not be used. The kinds are distinct diagnoses: a kernel
