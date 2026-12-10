@@ -324,23 +324,31 @@ export class Collector {
     const agent = before.request.agent;
     return after?.pid === agent.pid && after.start === agent.start;
   }
-  private pendingHerdrCore?: Promise<boolean>;
+  private pendingHerdrCore?: AbortSignal;
   private readHerdrCore = async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    // Each caller waits for the slot, then takes its own process reading.
+    while (this.pendingHerdrCore && !this.lateRead) {
+      const wake = AbortSignal.any([this.pendingHerdrCore, signal]);
+      await new Promise<void>((resolve) => {
+        wake.addEventListener("abort", () => resolve(), { once: true });
+      });
+      signal.throwIfAborted();
+    }
     if (this.lateRead)
       throw new Error("A process read from an earlier sample has not finished");
-    if (this.pendingHerdrCore)
-      throw new Error("An earlier Herdr process read has not finished");
-    signal.throwIfAborted();
     // Expiring the caller cannot cancel a kernel read or discard the process
     // worker's counters. Queued requests still check the deadline at startup.
     const read = this.processes.herdrCore(this.controller.signal, signal);
-    this.pendingHerdrCore = read;
+    const finished = new AbortController();
+    this.pendingHerdrCore = finished.signal;
     return new Promise<boolean>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       const release = () => {
         this.pendingHerdrCore = undefined;
         signal.removeEventListener("abort", abort);
+        finished.abort();
       };
       void read.then(
         (running) => {

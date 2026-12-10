@@ -56,6 +56,28 @@ function terminal(address: string, pid: number, created = 40) {
   });
 }
 
+function herdrCollector(f: ReturnType<typeof fixture>, reader: EngineReader) {
+  const source = new ProcessThread(f.config, 100, 4096, shippedAgentTools);
+  const collector = new Collector(
+    f.config,
+    100,
+    4096,
+    false,
+    undefined,
+    undefined,
+    source,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    reader,
+  );
+  return { source, collector };
+}
+
 test("the passive Herdr capability reads PATH and processes without calling hc", () => {
   const f = fixture();
   const source = new ProcessCollector(f.config, 100, 4096);
@@ -131,24 +153,7 @@ test("Herdr detail and jump use fresh process gates and keep the last read failu
     () => (installed ? bin : null),
     { HC_TERMINAL_ID: "t1g", AGENT_RUNTIME_TERMINAL: "other-core/t1g" },
   );
-  const source = new ProcessThread(f.config, 100, 4096, shippedAgentTools);
-  const collector = new Collector(
-    f.config,
-    100,
-    4096,
-    false,
-    undefined,
-    undefined,
-    source,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    reader,
-  );
+  const { source, collector } = herdrCollector(f, reader);
   const capability = async () =>
     present(
       (await collector.sample()).capabilities.find((cap) => cap.id === "hc"),
@@ -228,7 +233,7 @@ test("Herdr detail and jump use fresh process gates and keep the last read failu
       );
       await expect(
         collector.engineAttachCommand(key, lane.id),
-      ).rejects.toThrow();
+      ).rejects.toHaveProperty("name", "TimeoutError");
       expect(slow).toHaveBeenCalledTimes(1);
       expect(calls).toEqual([]);
     } finally {
@@ -280,6 +285,79 @@ test("Herdr detail and jump use fresh process gates and keep the last read failu
     );
     expect(movedScope).toBe("/app.slice");
   } finally {
+    collector.close();
+    f.cleanup();
+  }
+});
+
+test("switching Herdr details while process proof is pending loads the new screen and jump", async () => {
+  const f = fixture();
+  const first = { pid: 40, scope: "agents.slice/first.scope", address: "t1" };
+  const next = { pid: 41, scope: "agents.slice/next.scope", address: "t2" };
+  const bin = "/bin/hc";
+  const reader = new EngineReader(
+    async (argv) => {
+      if (argv[1] === "server") return status;
+      if (argv[3] === next.address) {
+        if (argv[1] === "get") return terminal(next.address, next.pid);
+        if (argv[1] === "read") return reply({ text: "next agent screen" });
+      }
+      throw new Error("Unexpected Herdr request");
+    },
+    () => bin,
+    {},
+  );
+  const { source, collector } = herdrCollector(f, reader);
+  const started = Promise.withResolvers<void>();
+  const firstProof = Promise.withResolvers<boolean>();
+  const proof = spyOn(source, "herdrCore").mockImplementationOnce(() => {
+    started.resolve();
+    return firstProof.promise;
+  });
+  try {
+    for (const agent of [first, next]) {
+      f.group(agent.scope, [agent.pid]);
+      f.proc(agent.pid, agent.scope, {
+        env: `AGENT_RUNTIME_TERMINAL=core-a/${agent.address}\0`,
+      });
+      stat(f, agent.pid, agent.pid);
+    }
+    f.proc(42, "app.slice", {
+      comm: "herdr-core",
+      command: ["/bin/herdr-core", "serve"],
+    });
+    f.proc(process.pid, "app.slice", { comm: "vsys", command: ["/bin/vsys"] });
+    const { terminalRows } = await collector.sample();
+    const firstRow = present(
+      terminalRows?.find((row) => row.engine.address === first.address),
+      "first Herdr terminal",
+    );
+    const nextRow = present(
+      terminalRows?.find((row) => row.engine.address === next.address),
+      "next Herdr terminal",
+    );
+
+    const previous = collector.readEngineDetail(firstRow.rowKey, firstRow.id);
+    await started.promise;
+    const switched = collector.readEngineDetail(nextRow.rowKey, nextRow.id);
+    const checksWhileBlocked = proof.mock.calls.length;
+    firstProof.resolve(false);
+
+    const [earlierDetail, nextDetail] = await Promise.all([previous, switched]);
+    expect(checksWhileBlocked).toBe(1);
+    expect(nextDetail).toEqual({
+      kind: "proved",
+      name: "worker",
+      lines: ["next agent screen"],
+    });
+    expect(earlierDetail).toHaveProperty("kind", "identity");
+    expect(proof).toHaveBeenCalledTimes(2);
+    expect(
+      await collector.engineAttachCommand(nextRow.rowKey, nextRow.id),
+    ).toEqual([bin, "attach", next.address]);
+  } finally {
+    firstProof.resolve(false);
+    proof.mockRestore();
     collector.close();
     f.cleanup();
   }
