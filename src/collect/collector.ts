@@ -297,13 +297,15 @@ export class Collector {
       );
     return this.processes.openFiles(pids, dirs, this.controller.signal);
   }
+  /** The last readable rows nominate terminals for fresh proof. */
+  private engineCandidates?: Pick<Snapshot, "terminalRows" | "procs">;
   private engineTarget(key: string, laneId?: string) {
-    const latest = this.previous;
-    const row = latest?.terminalRows?.find(
+    const candidates = this.engineCandidates;
+    const row = candidates?.terminalRows?.find(
       (row) =>
         row.rowKey === key && (laneId === undefined || row.id === laneId),
     );
-    const agent = latest?.procs.find((proc) => proc.pid === row?.mainPid);
+    const agent = candidates?.procs.find((proc) => proc.pid === row?.mainPid);
     if (!row || !agent) return;
     return {
       id: row.id,
@@ -549,6 +551,10 @@ export class Collector {
     s.alerts = this.engine.evaluate(s, c);
     mark("model");
     s.durationMs = performance.now() - start;
+    if (!processesUnread(s))
+      this.engineCandidates = s.terminalRows
+        ? { terminalRows: s.terminalRows, procs }
+        : undefined;
     this.previous = s;
     this.previousStart = start;
     return s;

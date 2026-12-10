@@ -420,7 +420,7 @@ test("a reopened detail shows the latest identity-only answer without the previo
   }
 });
 
-test("engine detail and jump follow the live row and discard replies after a row change or pin", async () => {
+test("engine detail waits through an unread process sample and discards replies after a row change or pin", async () => {
   const s = sharedSnapshot();
   const requestA = Promise.withResolvers<EngineDetail>();
   const requestB = Promise.withResolvers<EngineDetail>();
@@ -449,7 +449,19 @@ test("engine detail and jump follow the live row and discard replies after a row
       ["detail", keyA, scope],
       ["detail", keyB, scope],
     ]);
-    await t.update({ ...s, time: 1500 });
+    const unread = project({
+      ...s,
+      time: 1500,
+      system: { ...s.system, host: "process-read-timeout" },
+      procs: [],
+      processRead: "unknown",
+      terminalRows: undefined,
+    });
+    expect(agentRows(unread).some((lane) => lane.engine)).toBe(false);
+    await t.update(unread);
+    expect(t.frame()).toContain("process-read-timeout");
+    expect(t.frame()).toContain("Reading the terminal");
+    expect(selectedRow(t.frame())).toContain("Terminal");
     expect(ops).toHaveLength(2);
     await act(async () =>
       requestA.resolve({
@@ -473,7 +485,11 @@ test("engine detail and jump follow the live row and discard replies after a row
     expect(t.frame()).toContain("LIVE SCREEN B");
     await t.press("j");
     await t.press("enter");
-    expect(ops[2]).toEqual(["jump", keyB, scope]);
+    expect(ops).toEqual([
+      ["detail", keyA, scope],
+      ["detail", keyB, scope],
+      ["jump", keyB, scope],
+    ]);
 
     await t.update({ ...s, time: 2000 });
     expect(ops).toHaveLength(3);

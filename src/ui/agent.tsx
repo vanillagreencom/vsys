@@ -138,6 +138,30 @@ function detailKey(row: DetailRow): string {
   }
 }
 
+type ProvedEngineDetail = Extract<EngineDetail, { kind: "proved" }>;
+
+function HerdrIdentity({
+  address,
+  detail,
+}: {
+  address: string;
+  detail?: ProvedEngineDetail;
+}) {
+  const name = detail?.name;
+  const title = name ? undefined : detail?.title;
+  return (
+    <>
+      <Field
+        label="Terminal"
+        value={name ? `${address} · ${name}` : address}
+        width={title ? 16 : undefined}
+        wrap
+      />
+      {title && <Field label="Terminal title" value={title} width={16} wrap />}
+    </>
+  );
+}
+
 /** Who an agent is: its name, its badge, its account and where it runs. */
 export function AgentIdentity({
   lane,
@@ -148,14 +172,12 @@ export function AgentIdentity({
   lane: Lane;
   snapshot: Snapshot;
   config: Config;
-  engineDetail?: Extract<EngineDetail, { kind: "proved" }>;
+  engineDetail?: ProvedEngineDetail;
 }) {
   const procs = new Map(snapshot.procs.map((p) => [p.pid, p]));
   const proc = procs.get(lane.mainPid);
   const account = accountText(lane, procs);
   const badge = laneBadge(lane, c);
-  const engineName = engineDetail?.name;
-  const engineTitle = engineName ? undefined : engineDetail?.title;
   return (
     <>
       <Line height={1} flexShrink={0} truncate>
@@ -195,21 +217,7 @@ export function AgentIdentity({
         )}
       </Line>
       {lane.engine && !lane.pane && (
-        <>
-          <Field
-            label="Terminal"
-            value={
-              engineName
-                ? `${lane.engine.address} · ${engineName}`
-                : lane.engine.address
-            }
-            width={engineTitle ? 16 : undefined}
-            wrap
-          />
-          {engineTitle && (
-            <Field label="Terminal title" value={engineTitle} width={16} wrap />
-          )}
-        </>
+        <HerdrIdentity address={lane.engine.address} detail={engineDetail} />
       )}
     </>
   );
@@ -306,6 +314,7 @@ export function AgentSummary({
 /** One agent: what it is, what it uses, its history, then its processes. */
 export function Agent({
   lane,
+  retainedEngineStart,
   snapshot,
   history,
   config: c,
@@ -324,6 +333,8 @@ export function Agent({
   landing,
 }: {
   lane: Lane;
+  /** A live Herdr request's process start across an unread process sample. */
+  retainedEngineStart?: number;
   snapshot: Snapshot;
   history: History;
   config: Config;
@@ -396,9 +407,11 @@ export function Agent({
   const engine = lane.pane ? undefined : lane.engine;
   const terminalKind = engine ? "herdr" : lane.pane ? "tmux" : null;
   const rowKey = laneRowKey(lane);
+  const retainingEngine = retainedEngineStart !== undefined;
+  const engineStart = proc?.start ?? retainedEngineStart;
   const engineTarget =
-    live && engine && proc
-      ? JSON.stringify([rowKey, lane.id, proc.pid, proc.start])
+    live && engine && engineStart !== undefined
+      ? JSON.stringify([rowKey, lane.id, lane.mainPid, engineStart])
       : null;
   const [engineReading, setEngineReading] = useState<{
     target: string;
@@ -450,7 +463,7 @@ export function Agent({
   const members = snapshot.procs.filter((p) => lane.pids.includes(p.pid));
   const filesOpen = open.has("Open files");
   useEffect(() => {
-    if (!live || !filesOpen || !onOpenFiles) {
+    if (!live || retainingEngine || !filesOpen || !onOpenFiles) {
       setFiles(null);
       return;
     }
@@ -477,7 +490,15 @@ export function Agent({
     return () => {
       current = false;
     };
-  }, [lane.pids, snapshot.procs, c.scratchDirs, live, filesOpen, onOpenFiles]);
+  }, [
+    lane.pids,
+    snapshot.procs,
+    c.scratchDirs,
+    live,
+    retainingEngine,
+    filesOpen,
+    onOpenFiles,
+  ]);
   const terminalOpen = open.has("Terminal");
   // A pane vsys could read: the lane has one, it belongs to the server vsys
   // talks to, and vsys settled it is not the pane it draws in, which is read
@@ -552,9 +573,12 @@ export function Agent({
     };
   }, [history, lane.id, snapshot.time, windowMs]);
   const owner = snapshot.lanes.find((row) => row.id === lane.id);
-  const target = owner && laneTarget(owner, c, snapshot.procs);
+  const target = retainingEngine
+    ? null
+    : owner && laneTarget(owner, c, snapshot.procs);
+  const detailSections = retainingEngine ? (["Terminal"] as const) : sections;
   const rows: DetailRow[] = [
-    ...sections.flatMap((name): DetailRow[] =>
+    ...detailSections.flatMap((name): DetailRow[] =>
       name === "Terminal" &&
       terminalOpen &&
       (terminalKind === "herdr" ? engineJump : terminalKind === "tmux" && live)
@@ -739,27 +763,41 @@ export function Agent({
       contentOptions={{ flexShrink: 0 }}
     >
       <box flexDirection="column" flexShrink={0} paddingX={screenPad}>
-        <AgentIdentity
-          lane={lane}
-          snapshot={snapshot}
-          config={c}
-          engineDetail={verifiedEngine}
-        />
+        {retainingEngine ? (
+          <>
+            <Line attributes={ui.bold}>{safe(lane.name)}</Line>
+            {engine && (
+              <HerdrIdentity address={engine.address} detail={verifiedEngine} />
+            )}
+            <Empty text="Process data is unavailable." />
+          </>
+        ) : (
+          <AgentIdentity
+            lane={lane}
+            snapshot={snapshot}
+            config={c}
+            engineDetail={verifiedEngine}
+          />
+        )}
         {!terminalOpen && engineDetail?.kind === "identity" && (
           <Empty text={safe(engineDetail.reason)} />
         )}
         <box height={1} flexShrink={0} />
-        <AgentTiles lane={lane} config={c} width={width - 4} />
-        <box height={1} flexShrink={0} />
-        <Field
-          label="Limits"
-          value={`memory ${capText(lane, c)} · CPU weight ${lane.cpuWeight ?? gap} · make jobs ${lane.jobsKnown ? (lane.jobs ?? "not set") : gap} · jobserver ${lane.jobsKnown ? (lane.jobserver ?? "not set") : gap}`}
-        />
-        <Field
-          label="Builds"
-          value={`${kinds || "none"} · ${lane.linkers ?? gap} linking · ${lane.sccache ?? gap} sccache clients`}
-        />
-        <box height={1} flexShrink={0} />
+        {!retainingEngine && (
+          <>
+            <AgentTiles lane={lane} config={c} width={width - 4} />
+            <box height={1} flexShrink={0} />
+            <Field
+              label="Limits"
+              value={`memory ${capText(lane, c)} · CPU weight ${lane.cpuWeight ?? gap} · make jobs ${lane.jobsKnown ? (lane.jobs ?? "not set") : gap} · jobserver ${lane.jobsKnown ? (lane.jobserver ?? "not set") : gap}`}
+            />
+            <Field
+              label="Builds"
+              value={`${kinds || "none"} · ${lane.linkers ?? gap} linking · ${lane.sccache ?? gap} sccache clients`}
+            />
+            <box height={1} flexShrink={0} />
+          </>
+        )}
         {seriesError && (
           <Line>
             <Ink color={statusColor("Error")}>Error</Ink>

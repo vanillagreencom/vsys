@@ -5,11 +5,10 @@ import { exportedSnapshot } from "../model/export";
 import { agentRows, laneRowKey } from "../model/lanes";
 import { fixture } from "../test/fixture";
 import { present } from "../test/present";
-import { Collector, type TmuxReader } from "./collector";
+import { Collector } from "./collector";
 import { EngineReader } from "./hc";
 import { type ProcessPort, ProcessThread } from "./process-thread";
 import { ProcessCollector, parseStat } from "./procs";
-import { ownPaneSet } from "./tmux";
 import { workerFile } from "./worker-file";
 
 function reply(value: unknown) {
@@ -61,14 +60,14 @@ function terminal(address: string, pid: number, created = 40) {
 function herdrCollector(
   f: ReturnType<typeof fixture>,
   reader: EngineReader,
-  options: { tmux?: TmuxReader; start?: () => ProcessPort } = {},
+  start?: () => ProcessPort,
 ) {
   const source = new ProcessThread(
     f.config,
     100,
     4096,
     shippedAgentTools,
-    options.start,
+    start,
   );
   const collector = new Collector(
     f.config,
@@ -76,7 +75,7 @@ function herdrCollector(
     4096,
     false,
     undefined,
-    options.tmux,
+    undefined,
     source,
     undefined,
     undefined,
@@ -303,20 +302,28 @@ test("Herdr detail and jump use fresh process gates and keep the last read failu
 });
 
 test.each([
-  { state: "without a competing sample", sampleTimesOut: false },
-  { state: "with a timed-out sample ahead", sampleTimesOut: true },
+  { state: "without a competing sample", overlap: "none" },
+  { state: "after a timed-out sample publishes", overlap: "timeout" },
+  {
+    state: "with a changed tty after a timed-out sample publishes",
+    overlap: "changed-tty",
+  },
 ])(
-  "switching Herdr details while proof is pending loads the new screen and jump $state",
-  async ({ sampleTimesOut }) => {
+  "switching Herdr details requires fresh screen and jump proof $state",
+  async ({ overlap }) => {
     const f = fixture();
     const first = { pid: 40, scope: "agents.slice/first.scope", address: "t1" };
     const next = { pid: 41, scope: "agents.slice/next.scope", address: "t2" };
     const bin = "/bin/hc";
+    const lookups: string[] = [];
     const reader = new EngineReader(
       async (argv) => {
         if (argv[1] === "server") return status;
         if (argv[3] === next.address) {
-          if (argv[1] === "get") return terminal(next.address, next.pid);
+          if (argv[1] === "get") {
+            lookups.push(argv[3]);
+            return terminal(next.address, next.pid);
+          }
           if (argv[1] === "read") return reply({ text: "next agent screen" });
         }
         throw new Error("Unexpected Herdr request");
@@ -324,27 +331,12 @@ test.each([
       () => bin,
       {},
     );
-    const publishing = Promise.withResolvers<void>();
-    const publish = Promise.withResolvers<void>();
-    let holdSample = false;
     let port: ProcessPort | undefined;
-    const { collector } = herdrCollector(f, reader, {
-      start: () => {
-        port = new Worker(workerFile("process-worker"), {
-          ref: false,
-        }) as Bun.Worker;
-        return port;
-      },
-      tmux: {
-        probe: () => null,
-        panes: async () => {
-          if (holdSample) {
-            publishing.resolve();
-            await publish.promise;
-          }
-          return ownPaneSet({});
-        },
-      },
+    const { collector } = herdrCollector(f, reader, () => {
+      port = new Worker(workerFile("process-worker"), {
+        ref: false,
+      }) as Bun.Worker;
+      return port;
     });
     const pending: Promise<unknown>[] = [];
     const setDaemon = (command: string) =>
@@ -394,8 +386,7 @@ test.each([
 
       let sample: ReturnType<Collector["sample"]> | undefined;
       let expireSample: (() => void) | undefined;
-      if (sampleTimesOut) {
-        holdSample = true;
+      if (overlap !== "none") {
         const timers = spyOn(globalThis, "setTimeout");
         try {
           sample = collector.sample();
@@ -407,40 +398,70 @@ test.each([
         }
       }
       const switched = collector.readEngineDetail(nextRow.rowKey, nextRow.id);
-      pending.push(switched);
-      if (expireSample) {
+      const jump = Promise.allSettled([
+        collector.engineAttachCommand(nextRow.rowKey, nextRow.id),
+      ]);
+      pending.push(switched, jump);
+      if (sample && expireSample) {
         expireSample();
-        // The sample gave up its read. Keep its incomplete snapshot from
-        // replacing the rows while the second detail checks its identity.
-        await publishing.promise;
+        const unread = await sample;
+        expect(unread.processRead).toBe("unknown");
+        expect(unread.procs).toEqual([]);
+        expect(unread.terminalRows).toBeUndefined();
       }
       expect(sent.mock.calls.map(([message]) => message.kind)).toEqual([
         "herdr-core",
       ]);
+      if (overlap === "changed-tty") stat(f, next.pid, 0);
       releaseFirst();
 
-      const [earlierDetail, nextDetail] = await Promise.all([
+      const [earlierDetail, nextDetail, [nextJump]] = await Promise.all([
         previous,
         switched,
+        jump,
       ]);
-      expect(nextDetail).toEqual({
-        kind: "proved",
-        name: "worker",
-        lines: ["next agent screen"],
-      });
       expect(earlierDetail).toHaveProperty("kind", "identity");
+      if (overlap === "changed-tty") {
+        expect(nextDetail).toHaveProperty("kind", "identity");
+        expect(nextJump).toEqual({
+          status: "rejected",
+          reason: expect.any(Error),
+        });
+        expect(lookups).toEqual([next.address, next.address]);
+      } else {
+        expect(nextDetail).toEqual({
+          kind: "proved",
+          name: "worker",
+          lines: ["next agent screen"],
+        });
+        expect(nextJump).toEqual({
+          status: "fulfilled",
+          value: [bin, "attach", next.address],
+        });
+      }
       expect(sent.mock.calls.map(([message]) => message.kind)).toEqual(
-        sampleTimesOut
-          ? ["herdr-core", "collect", "herdr-core"]
-          : ["herdr-core", "herdr-core"],
+        overlap === "none"
+          ? ["herdr-core", "herdr-core", "herdr-core"]
+          : ["herdr-core", "collect", "herdr-core", "herdr-core"],
       );
-      expect(
-        await collector.engineAttachCommand(nextRow.rowKey, nextRow.id),
-      ).toEqual([bin, "attach", next.address]);
-      publish.resolve();
-      if (sample) expect((await sample).processRead).toBe("unknown");
+
+      if (overlap === "timeout") {
+        // The tty still matches, but this readable sample drops the agent claim.
+        f.proc(next.pid, next.scope, { command: ["/bin/sleep"] });
+        stat(f, next.pid, next.pid);
+        const readable = await collector.sample();
+        expect(readable.processRead).toBe("complete");
+        expect(readable.terminalRows?.map((row) => row.rowKey)).toEqual([
+          firstRow.rowKey,
+        ]);
+        await expect(
+          collector.engineAttachCommand(nextRow.rowKey, nextRow.id),
+        ).rejects.toThrow();
+        expect(
+          await collector.readEngineDetail(nextRow.rowKey, nextRow.id),
+        ).toHaveProperty("kind", "identity");
+      }
     } finally {
-      publish.resolve();
       collector.close();
       await Promise.allSettled(pending);
       f.cleanup();

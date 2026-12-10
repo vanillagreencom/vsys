@@ -252,11 +252,40 @@ export function App({
   const handlers = useRef(new Set<KeyHandler>()).current;
   const { width, height } = useTerminalDimensions();
   const shown = pinned ?? snapshot;
+  const selectedLane = openAgent
+    ? agentRows(shown).find(
+        (lane) =>
+          lane.id === openAgent.laneId && laneRowKey(lane) === openAgent.rowKey,
+      )
+    : undefined;
+  const liveSelection = view === "Agents" && !pinned ? openAgent : null;
+  const processUnread = processesUnread(snapshot);
+  const lastEngine = useRef<{
+    selection: NonNullable<typeof openAgent>;
+    lane: Lane;
+    start: number;
+  } | null>(null);
+  const retainedEngine =
+    processUnread && lastEngine.current?.selection === liveSelection
+      ? lastEngine.current
+      : null;
+  // A total read failure cannot settle the selected Herdr process. Keep only
+  // the opened instance through that gap, and clear it when leaving live detail.
+  useEffect(() => {
+    if (liveSelection && processUnread) return;
+    const start =
+      selectedLane?.engine && !selectedLane.pane
+        ? snapshot.procs.find((proc) => proc.pid === selectedLane.mainPid)
+            ?.start
+        : undefined;
+    lastEngine.current =
+      liveSelection && selectedLane && start !== undefined
+        ? { selection: liveSelection, lane: selectedLane, start }
+        : null;
+  }, [liveSelection, processUnread, selectedLane, snapshot.procs]);
   const agentDetail = openAgent && {
-    lane: agentRows(shown).find(
-      (lane) =>
-        lane.id === openAgent.laneId && laneRowKey(lane) === openAgent.rowKey,
-    ),
+    lane: selectedLane ?? retainedEngine?.lane,
+    retainedEngineStart: selectedLane ? undefined : retainedEngine?.start,
   };
   const issues = attention(snapshot, c, { width: detailWidth(width) });
   const windowMs = windowAt(windowIndex);
