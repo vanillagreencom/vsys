@@ -77,8 +77,12 @@ export class ProcessThread implements ProcessSource {
   private send(
     build: (id: number) => ProcessMessage,
     signal: AbortSignal,
+    beforeStart = signal,
   ): Promise<ProcessAnswer> {
-    const ask = () => this.host.request(build, signal);
+    const ask = () => {
+      beforeStart.throwIfAborted();
+      return this.host.request(build, signal);
+    };
     const answer = this.queue ? this.queue.then(ask, ask) : ask();
     const settled = answer.then(
       () => {},
@@ -106,16 +110,19 @@ export class ProcessThread implements ProcessSource {
       },
     );
   }
-  herdrCore(signal: AbortSignal): Promise<boolean> {
-    return this.send((id) => ({ kind: "herdr-core", id }), signal).then(
-      (answer) => {
-        if (typeof answer !== "boolean")
-          throw new Error(
-            "Process thread did not answer with Herdr core status",
-          );
-        return answer;
-      },
-    );
+  async herdrCore(
+    signal: AbortSignal,
+    beforeStart?: AbortSignal,
+  ): Promise<boolean> {
+    return this.send(
+      (id) => ({ kind: "herdr-core", id }),
+      signal,
+      beforeStart,
+    ).then((answer) => {
+      if (typeof answer !== "boolean")
+        throw new Error("Process thread did not answer with Herdr core status");
+      return answer;
+    });
   }
   openFiles(
     pids: number[],

@@ -422,3 +422,24 @@ test("a request made while another is unanswered is sent once that one settles",
   port.reply({ kind: "answer", id: port.lastId(), value: opened });
   expect(await files).toEqual(opened);
 });
+
+test("an expired Herdr request never reaches the busy worker later", async () => {
+  const { ports, thread } = fakes();
+  const sample = thread.collect(request(1000), live());
+  const caller = new AbortController();
+  const queued = thread.herdrCore(live(), caller.signal);
+  const port = present(ports[0], "started thread");
+  caller.abort();
+  port.reply({ kind: "answer", id: port.lastId(), value: reading });
+  await sample;
+  await expect(queued).rejects.toThrow();
+  expect(port.calls).not.toContain("terminate");
+  expect(port.sent.map((message) => message.kind)).toEqual([
+    "setup",
+    "collect",
+  ]);
+  const next = thread.collect(request(2000), live());
+  expect(ports).toEqual([port]);
+  port.reply({ kind: "answer", id: port.lastId(), value: reading });
+  await next;
+});

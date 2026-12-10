@@ -107,7 +107,7 @@ export function parseStat(
 ): Pick<
   Proc,
   "pid" | "ppid" | "start" | "comm" | "state" | "threads" | "ticks"
-> & { rssPages: number; tty: number } {
+> & { rssPages: number; tty: number; pgrp: number; tpgid: number } {
   const open = raw.indexOf("(");
   const close = raw.lastIndexOf(")");
   const fields = raw.slice(close + 2).split(/\s+/, 22);
@@ -116,7 +116,9 @@ export function parseStat(
     pid: Number(raw.slice(0, open).trim()),
     comm: raw.slice(open + 1, close),
     ppid: Number(fields[1]),
+    pgrp: Number(fields[2]),
     tty: Number(fields[4]),
+    tpgid: Number(fields[5]),
     ticks: Number(fields[11]) + Number(fields[12]),
     threads: Number(fields[17]),
     start: Number(fields[19]),
@@ -153,7 +155,10 @@ function canBeHerdrCore({
   comm,
   state,
 }: Pick<Proc, "comm" | "state">): boolean {
-  return comm === "hc" && !["T", "t", "Z", "X", "x"].includes(state);
+  return (
+    (comm === "hc" || comm === "herdr-core") &&
+    !["T", "t", "Z", "X", "x"].includes(state)
+  );
 }
 
 /** Herdr's Unix launcher starts the core with the exact `serve` subcommand. */
@@ -164,7 +169,7 @@ export function isRunningHerdrCore(
   return (
     canBeHerdrCore(proc) &&
     program !== undefined &&
-    basename(program) === "hc" &&
+    basename(program) === proc.comm &&
     subcommand === "serve"
   );
 }
@@ -237,7 +242,7 @@ export interface ProcessSource {
     request: ProcessRequest,
     signal: AbortSignal,
   ): Promise<ProcessReading>;
-  herdrCore(signal: AbortSignal): Promise<boolean>;
+  herdrCore(signal: AbortSignal, beforeStart?: AbortSignal): Promise<boolean>;
   /** `dirs` are the scratch roots Storage measures, as `scratchFiles` takes. */
   openFiles(
     pids: number[],
@@ -405,6 +410,9 @@ export class ProcessCollector implements ProcessSource {
         result.push({
           pid: stat.pid,
           ppid: stat.ppid,
+          tty: stat.tty,
+          pgrp: stat.pgrp,
+          tpgid: stat.tpgid,
           start: stat.start,
           comm: stat.comm,
           state: stat.state,

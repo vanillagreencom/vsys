@@ -34,8 +34,8 @@ interface Source {
   sample(): Promise<Snapshot>;
   /** Absent from a source that reads no processes, as a test's own is. */
   openFiles?(pids: number[], dirs: string[]): Promise<OpenFiles>;
-  captureEngine?(rowKey: string): Promise<string[]>;
-  engineAttachCommand?(rowKey: string): Promise<string[]>;
+  captureEngine?(rowKey: string, laneId?: string): Promise<string[]>;
+  engineAttachCommand?(rowKey: string, laneId?: string): Promise<string[]>;
   close?(): void;
   /** Readings measured since vsys started, handed to the replacement source. */
   sccache?: SccacheCollector;
@@ -200,20 +200,23 @@ export class Session {
       return Promise.reject(new Error("This source reads no processes"));
     return this.source.openFiles(pids, dirs);
   }
-  async captureEngine(rowKey: string): Promise<string[]> {
+  async captureEngine(rowKey: string, laneId?: string): Promise<string[]> {
     const source = this.source;
     if (!source.captureEngine || this.stopped || this.applying)
       throw new Error("No live Herdr capture is available");
-    const lines = await source.captureEngine(rowKey);
+    const lines = await source.captureEngine(rowKey, laneId);
     if (source !== this.source || this.stopped || this.applying)
       throw new Error("The live source changed during Herdr capture");
     return lines;
   }
-  async engineAttachCommand(rowKey: string): Promise<string[]> {
+  async engineAttachCommand(
+    rowKey: string,
+    laneId?: string,
+  ): Promise<string[]> {
     const source = this.source;
     if (!source.engineAttachCommand || this.stopped || this.applying)
       throw new Error("No live Herdr jump is available");
-    const argv = await source.engineAttachCommand(rowKey);
+    const argv = await source.engineAttachCommand(rowKey, laneId);
     if (source !== this.source || this.stopped || this.applying)
       throw new Error("The live source changed before the Herdr jump");
     return argv;

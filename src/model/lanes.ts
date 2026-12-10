@@ -4,6 +4,7 @@ import {
   type EngineReading,
   localTerminal,
   managedTerminal,
+  terminalForeground,
 } from "../collect/hc";
 import { isProcessParent } from "../collect/procs";
 import type { CollectionConfig } from "../collect/settings";
@@ -28,7 +29,14 @@ import {
   windowTitle,
 } from "./naming";
 import { scopeMain } from "./scopes";
-import type { Capability, Group, Lane, Proc, ProcessRead } from "./types";
+import type {
+  Capability,
+  Group,
+  Lane,
+  Proc,
+  ProcessRead,
+  Snapshot,
+} from "./types";
 
 /**
  * Whether a lane held no member read on its sample. A lane takes its main
@@ -220,7 +228,13 @@ export function ownPaneMark(
 /** Alarmed scopes stay visible even when their slice is not watched. */
 export const laneRowKey = (lane: Lane): string => lane.rowKey ?? lane.id;
 
-export function lanes(
+export function agentRows(
+  snapshot: Pick<Snapshot, "lanes" | "agentRows">,
+): Lane[] {
+  return snapshot.agentRows ?? snapshot.lanes;
+}
+
+export function laneProjection(
   groups: Group[],
   procs: Proc[],
   c: CollectionConfig,
@@ -237,7 +251,7 @@ export function lanes(
   capabilities: Capability[] = [],
   processRead: ProcessRead = "complete",
   engine?: EngineReading,
-): Lane[] {
+): { lanes: Lane[]; agentRows?: Lane[] } {
   /** Every pane the read gave. Empty when no read answered. */
   const panes = tmux?.byId ?? new Map<string, PaneAddress>();
   /**
@@ -248,6 +262,8 @@ export function lanes(
   const own = tmux?.own ?? "";
   const result: Lane[] = [];
   const managedRows = new Map<string, Lane>();
+  const projected = new Map<string, Lane>();
+  const primary = new Map<string, string>();
   const compared = sliceCompared(capabilities);
   // An escaped agent is worth a lane, and so is every agent where there is no
   // slice to watch them in: each one is shown with its own group.
@@ -317,7 +333,45 @@ export function lanes(
       if (!previous || path.length > priorPath.length)
         owners.set(p.pid, candidate);
     }
-  function lane(id: string, members: Proc[], group?: Group) {
+  function terminalFor(agent: Proc): Lane["engine"] {
+    const managed = managedTerminal(agent.env);
+    const address = managed?.address ?? localTerminal(agent.env);
+    const core = managed?.core ?? engine?.core;
+    if (!core || !address) return;
+    const info =
+      core === engine?.core ? engine?.terminals.get(address) : undefined;
+    const foreground = info?.foreground
+      ? byPid.get(info.foreground)
+      : undefined;
+    const tty =
+      foreground &&
+      (foreground.pid === agent.pid ||
+        ancestors(agent, byPid).some((p) => p.pid === foreground.pid))
+        ? terminalForeground(agent, foreground)
+        : undefined;
+    if (!managed && tty === undefined) return;
+    const own =
+      core === engine?.core &&
+      (engine.own === address || (tty !== undefined && tty === engine.ownTty));
+    if (own) return { core, address, status: "own" };
+    if (!engine?.core) return { core, address, status: "unavailable" };
+    if (engine.core !== core) return { core, address, status: "other-core" };
+    if (tty === undefined || engine.ownTty === undefined)
+      return { core, address, status: "unverified" };
+    return {
+      core,
+      address,
+      status: "ready",
+      agent: { pid: agent.pid, start: agent.start },
+      ...(info?.name === undefined ? {} : { name: info.name }),
+    };
+  }
+  function lane(
+    id: string,
+    members: Proc[],
+    group?: Group,
+    selected?: { agent: Proc; terminal: NonNullable<Lane["engine"]> },
+  ) {
     if (!members.length && !group) return;
     const memberIndex = new Map(members.map((p) => [p.pid, p]));
     // A group whose every reported pid was read is whole, whatever else the
@@ -327,44 +381,15 @@ export function lanes(
       (group !== undefined &&
         descendants(group).every((g) => g.pids.every((pid) => byPid.has(pid))));
     const main =
+      selected?.agent ??
       scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
       members.find((p) => p.tool) ??
       members[0];
-    const source = accountSource(main, members);
+    const source = accountSource(main, selected ? [selected.agent] : members);
     const tool = source?.agent.tool ?? "";
     const agent = tool ? source?.agent : undefined;
     const managed = agent && managedTerminal(agent.env);
-    const address = managed?.address ?? (agent && localTerminal(agent.env));
-    const core = managed?.core ?? engine?.core;
-    const info =
-      address && core === engine?.core
-        ? engine?.terminals.get(address)
-        : undefined;
-    const bound = Boolean(
-      agent &&
-        info?.foreground &&
-        (info.foreground === agent.pid ||
-          ancestors(agent, byPid).some((p) => p.pid === info.foreground)),
-    );
-    // A bare HC_TERMINAL_ID cannot identify a core until the process proves it.
-    const terminal: Lane["engine"] =
-      core && address && (managed || bound)
-        ? {
-            core,
-            address,
-            status:
-              engine?.core === undefined
-                ? "unavailable"
-                : engine.core !== core
-                  ? "other-core"
-                  : engine.own === address
-                    ? "own"
-                    : bound
-                      ? "ready"
-                      : "unverified",
-            ...(bound && info?.name !== undefined ? { name: info.name } : {}),
-          }
-        : undefined;
+    const terminal = selected?.terminal ?? (agent && terminalFor(agent));
     const cwd = main?.cwd ?? "";
     const branch = main?.branch ?? "";
     const derived =
@@ -555,31 +580,79 @@ export function lanes(
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
     };
-    if (managed) {
-      // Other scopes can inherit the claim. Prefer the bound lane and leave
-      // every other cgroup visible under its own key.
-      const key = `hc:${managed.core}/${managed.address}`;
+    return { row, managed };
+  }
+  function takesKey(row: Lane, previous: Lane | undefined): boolean {
+    return (
+      !previous ||
+      (row.engine?.status === "ready" && previous.engine?.status !== "ready") ||
+      (row.engine?.status === previous.engine?.status && row.id < previous.id)
+    );
+  }
+  for (const candidate of candidates) {
+    const members = candidate.members.filter(
+      (p) => owners.get(p.pid) === candidate,
+    );
+    const base = lane(candidate.id, members, candidate.group);
+    if (!base) continue;
+    result.push(base.row);
+    if (base.managed) {
+      const key = `hc:${base.managed.core}/${base.managed.address}`;
+      primary.set(base.row.id, key);
       const previous = managedRows.get(key);
-      if (
-        !previous ||
-        (row.engine?.status === "ready" &&
-          previous.engine?.status !== "ready") ||
-        (row.engine?.status === previous.engine?.status && row.id < previous.id)
-      ) {
+      if (takesKey(base.row, previous)) {
         if (previous) delete previous.rowKey;
-        row.rowKey = key;
-        managedRows.set(key, row);
+        base.row.rowKey = key;
+        managedRows.set(key, base.row);
       }
     }
-    result.push(row);
+    for (const agent of members) {
+      if (!agent.tool) continue;
+      const terminal = terminalFor(agent);
+      // Bare addresses name a row only after live process evidence identifies
+      // their core. A managed claim provides that identity before proof.
+      if (
+        !terminal ||
+        (!managedTerminal(agent.env) && terminal.status !== "ready")
+      )
+        continue;
+      const key = `hc:${terminal.core}/${terminal.address}`;
+      const candidateRow = lane(candidate.id, members, candidate.group, {
+        agent,
+        terminal,
+      });
+      if (candidateRow && takesKey(candidateRow.row, projected.get(key)))
+        projected.set(key, { ...candidateRow.row, rowKey: key });
+    }
   }
-  for (const candidate of candidates)
-    lane(
-      candidate.id,
-      candidate.members.filter((p) => owners.get(p.pid) === candidate),
-      candidate.group,
-    );
-  return result;
+  const rowsByGroup = new Map<string, Lane[]>();
+  if (!projected.size) return { lanes: result };
+  for (const row of projected.values()) {
+    const rows = rowsByGroup.get(row.id);
+    if (rows) rows.push(row);
+    else rowsByGroup.set(row.id, [row]);
+  }
+  const agentRows = result.flatMap((row) => {
+    const rows = rowsByGroup.get(row.id) ?? [];
+    const primaryKey = primary.get(row.id);
+    if (
+      rows.some(
+        (candidate) =>
+          candidate.rowKey === primaryKey ||
+          candidate.mainPid === row.engine?.agent?.pid,
+      )
+    )
+      return rows;
+    // Keep an accounting row for cgroups whose inherited claim won elsewhere,
+    // or whose representative belongs to a different terminal.
+    const { rowKey: _, ...base } = row;
+    return [base, ...rows];
+  });
+  return { lanes: result, agentRows };
+}
+
+export function lanes(...args: Parameters<typeof laneProjection>): Lane[] {
+  return laneProjection(...args).lanes;
 }
 /** Parent IDs can disappear between samples; cycles terminate explicitly. */
 export function parentChain(proc: Proc, all: Proc[]): Proc[] {

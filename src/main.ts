@@ -10,6 +10,7 @@ import { agentToolsPath } from "./config/agent-tools";
 import { configPath, loadConfig } from "./config/config";
 import {
   engineJumper,
+  onTerminalExit,
   runEffect,
   switchToPane,
   terminalOpener,
@@ -122,11 +123,12 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   const [{ CliRenderEvents, createCliRenderer }, { mountScreen }] =
     await Promise.all([import("@opentui/core"), import("./ui/screen")]);
   const history = new History(config);
-  let stopped = false;
+  let stopping: Promise<void> | undefined;
   let renderer: Awaited<ReturnType<typeof createCliRenderer>>;
   try {
     renderer = await createCliRenderer({
       exitOnCtrlC: false,
+      exitSignals: [],
       useMouse: true,
       targetFps: Number.POSITIVE_INFINITY,
       maxFps: Number.POSITIVE_INFINITY,
@@ -135,21 +137,31 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     history.close();
     throw error;
   }
+  const engineJump = engineJumper(renderer, (rowKey, laneId) =>
+    session.engineAttachCommand(rowKey, laneId),
+  );
+  const onExitSignal = () => {
+    void stop();
+  };
   function stop() {
-    if (stopped) return;
-    stopped = true;
+    stopping ??= close();
+    return stopping;
+  }
+  async function close() {
     const errors: unknown[] = [];
     for (const cleanup of [
       () => session.stop(),
+      () => engineJump.stop(),
       () => screen.close(),
       () => renderer.destroy(),
     ]) {
       try {
-        cleanup();
+        await cleanup();
       } catch (error) {
         errors.push(error);
       }
     }
+    stopListening();
     if (errors.length) {
       console.error(`vsys shutdown: ${errors.map(String).join("; ")}`);
       process.exitCode = 1;
@@ -178,10 +190,9 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     // because outside one there is no view to move, and a new terminal only
     // where xdg-terminal-exec is on PATH to open one.
     onCapture: capturePane,
-    onEngineCapture: (rowKey) => session.captureEngine(rowKey),
-    onEngineJump: engineJumper(renderer, (rowKey) =>
-      session.engineAttachCommand(rowKey),
-    ),
+    onEngineCapture: (rowKey: string, laneId?: string) =>
+      session.captureEngine(rowKey, laneId),
+    onEngineJump: engineJump,
     // Read on the process thread, which a keystroke never waits behind.
     onOpenFiles: (pids, dirs) => session.openFiles(pids, dirs),
     // Only the first view: a Stop it asks for opens the same confirmation a
@@ -201,19 +212,16 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     {
       frame: screen.update,
       error: (error) => {
-        stop();
-        console.error(`vsys: ${errorText(error)}`);
-        process.exitCode = 1;
+        void stop().then(() => {
+          console.error(`vsys: ${errorText(error)}`);
+          process.exitCode = 1;
+        });
       },
     },
     { agentToolsPath },
   );
-  // The renderer listens for the exit signals, a hangup among them, and
-  // destroys itself on one. Its listener also keeps the process from dying, so
-  // every way the renderer ends must lead here, or sampling outlives the
-  // terminal. The event fires before the renderer gives the console and the
-  // terminal back, so shutdown waits for that or its failure report is lost.
-  renderer.once(CliRenderEvents.DESTROY, () => queueMicrotask(stop));
+  const stopListening = onTerminalExit(onExitSignal);
+  renderer.once(CliRenderEvents.DESTROY, () => queueMicrotask(onExitSignal));
   session.start();
 }
 

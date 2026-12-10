@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { agentToolsPath, loadAgentTools } from "../config/agent-tools";
 import { AlertEngine } from "../model/alerts";
-import { laneRowKey, lanes } from "../model/lanes";
+import { agentRows, laneProjection, laneRowKey } from "../model/lanes";
 import type { Capability, Snapshot } from "../model/types";
 import { processesUnread } from "../model/verdict";
 import { type FinishedScrubMemory, StorageCollector } from "./btrfs";
@@ -297,24 +297,53 @@ export class Collector {
       );
     return this.processes.openFiles(pids, dirs, this.controller.signal);
   }
-  private engineTarget(key: string) {
+  private engineTarget(key: string, laneId?: string) {
     const latest = this.previous;
-    const lane = latest?.lanes.find((lane) => laneRowKey(lane) === key);
+    const lane =
+      latest &&
+      (laneId === undefined ? latest.lanes : agentRows(latest)).find(
+        (lane) =>
+          laneRowKey(lane) === key &&
+          (laneId === undefined || lane.id === laneId),
+      );
     const terminal = lane?.engine;
-    const agent = lane?.pids
-      .map((pid) => latest?.procs.find((proc) => proc.pid === pid))
-      .find((proc) => proc?.tool);
+    const agent = terminal?.agent;
     if (!this.herdr || terminal?.status !== "ready" || !agent)
       throw new Error("This lane has no verified live Herdr terminal");
     return { reader: this.herdr, terminal, agent };
   }
+  private pendingHerdrCore?: Promise<boolean>;
   private readHerdrCore = async (signal: AbortSignal) => {
     if (this.lateRead)
       throw new Error("A process read from an earlier sample has not finished");
-    return this.processes.herdrCore(signal);
+    if (this.pendingHerdrCore)
+      throw new Error("An earlier Herdr process read has not finished");
+    signal.throwIfAborted();
+    // Expiring the caller cannot cancel a kernel read or discard the process
+    // worker's counters. Queued requests still check the deadline at startup.
+    const read = this.processes.herdrCore(this.controller.signal, signal);
+    this.pendingHerdrCore = read;
+    return new Promise<boolean>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      const release = () => {
+        this.pendingHerdrCore = undefined;
+        signal.removeEventListener("abort", abort);
+      };
+      void read.then(
+        (running) => {
+          release();
+          resolve(running);
+        },
+        (error) => {
+          release();
+          reject(error);
+        },
+      );
+    });
   };
-  async captureEngine(key: string): Promise<string[]> {
-    const { reader, terminal, agent } = this.engineTarget(key);
+  async captureEngine(key: string, laneId?: string): Promise<string[]> {
+    const { reader, terminal, agent } = this.engineTarget(key, laneId);
     return reader.capture(
       terminal,
       agent,
@@ -323,8 +352,8 @@ export class Collector {
       this.readHerdrCore,
     );
   }
-  async engineAttachCommand(key: string): Promise<string[]> {
-    const { reader, terminal, agent } = this.engineTarget(key);
+  async engineAttachCommand(key: string, laneId?: string): Promise<string[]> {
+    const { reader, terminal, agent } = this.engineTarget(key, laneId);
     return reader.attachCommand(
       terminal,
       agent,
@@ -394,8 +423,10 @@ export class Collector {
       this.agentScratch = agentScratchDirs(procs);
     mark("processes");
     const herdr = this.herdr
-      ? await this.herdr.sample(processes)
+      ? await this.herdr.sample(processes, this.controller.signal)
       : engineAbsent;
+    for (const error of herdr.errors ?? [])
+      r.error(error.source, error.message);
     this.controller.signal.throwIfAborted();
     mark("hc");
     const storage = await this.storage.collect(
@@ -487,7 +518,7 @@ export class Collector {
       procs,
       processRead: processes.processRead,
       storage,
-      lanes: lanes(
+      ...laneProjection(
         groups,
         procs,
         c,

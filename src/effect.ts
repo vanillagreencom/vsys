@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn as spawnProcess } from "node:child_process";
 import { writeFile } from "node:fs/promises";
+import { killGraceMs } from "./collect/io";
 import { attachArgv, switchClientArgv } from "./collect/tmux";
 import type { LaneEffect } from "./model/actions";
 
@@ -55,33 +56,91 @@ type AttachRenderer = {
   suspend(): void;
   resume(): void;
 };
-const spawnAttach = (argv: string[]) =>
-  Bun.spawn(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+const attachStdio = {
+  stdin: "inherit",
+  stdout: "inherit",
+  stderr: "inherit",
+} as const;
+type AttachChild = Pick<Bun.Subprocess, "exited" | "kill" | "unref">;
+const spawnAttach = (
+  argv: string[],
+  options: typeof attachStdio,
+): AttachChild => Bun.spawn(argv, options);
+
+/** OpenTUI removes its own exit listeners when the attach takes over. */
+export function onTerminalExit(stop: () => void): () => void {
+  const signals: NodeJS.Signals[] = [
+    "SIGINT",
+    "SIGTERM",
+    "SIGQUIT",
+    "SIGABRT",
+    "SIGHUP",
+    "SIGPIPE",
+    "SIGBREAK",
+    "SIGBUS",
+  ];
+  for (const signal of signals) process.on(signal, stop);
+  return () => {
+    for (const signal of signals) process.off(signal, stop);
+  };
+}
+
+async function waitForAttachExit(child: AttachChild): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), killGraceMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** hc attach owns the dashboard's tty until it detaches. */
 export function engineJumper(
   renderer: AttachRenderer,
-  resolve: (rowKey: string) => Promise<string[]>,
-  spawn: (argv: string[]) => { exited: Promise<number> } = spawnAttach,
-): (rowKey: string) => Promise<void> {
+  resolve: (rowKey: string, laneId?: string) => Promise<string[]>,
+  spawn = spawnAttach,
+) {
   let active = false;
-  return async (rowKey) => {
-    if (active) return;
+  let stopped = false;
+  let child: AttachChild | undefined;
+  const jump = async (rowKey: string, laneId?: string) => {
+    if (active || stopped) return;
     active = true;
     try {
-      const argv = await resolve(rowKey);
-      if (renderer.isDestroyed) return;
+      const argv = await resolve(rowKey, laneId);
+      if (stopped || renderer.isDestroyed) return;
       renderer.suspend();
       try {
-        const status = await spawn(argv).exited;
-        if (status !== 0) throw new Error(`hc attach exited ${status}`);
+        child = spawn(argv, attachStdio);
+        const status = await child.exited;
+        if (!stopped && status !== 0)
+          throw new Error(`hc attach exited ${status}`);
       } finally {
+        child = undefined;
         if (!renderer.isDestroyed) renderer.resume();
       }
     } finally {
       active = false;
     }
   };
+  return Object.assign(jump, {
+    async stop() {
+      stopped = true;
+      const attached = child;
+      if (!attached) return;
+      attached.kill("SIGTERM");
+      if (await waitForAttachExit(attached)) return;
+      attached.kill("SIGKILL");
+      if (await waitForAttachExit(attached)) return;
+      attached.unref();
+      throw new Error("hc attach did not exit during shutdown");
+    },
+  });
 }
 
 export type TerminalOpen = (target: string, server: string) => Promise<void>;

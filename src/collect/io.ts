@@ -178,9 +178,15 @@ export const killGraceMs = 2000;
 export async function spawnText(
   argv: string[],
   timeoutMs?: number,
-  options: { graceMs?: number; env?: NodeJS.ProcessEnv } = {},
+  options: {
+    graceMs?: number;
+    env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<{ out: string; error: string; status: number; timedOut: boolean }> {
   const graceMs = options.graceMs ?? killGraceMs;
+  const signal = options.signal;
+  signal?.throwIfAborted();
   const child = Bun.spawn(argv, {
     stdin: "ignore",
     stdout: "pipe",
@@ -190,6 +196,8 @@ export async function spawnText(
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let escalateTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  const abort = () => child.kill("SIGKILL");
+  signal?.addEventListener("abort", abort, { once: true });
   if (timeoutMs !== undefined)
     killTimer = setTimeout(() => {
       timedOut = true;
@@ -205,10 +213,12 @@ export async function spawnText(
       new Response(child.stderr).text(),
       child.exited,
     ]);
+    signal?.throwIfAborted();
     return { out, error, status, timedOut };
   } finally {
     clearTimeout(killTimer);
     clearTimeout(escalateTimer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 /** Kernel key/value files carry bytes, microseconds, or counters by source. */

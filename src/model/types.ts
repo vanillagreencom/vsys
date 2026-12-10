@@ -62,6 +62,9 @@ export interface FileStat {
 export interface Proc {
   pid: number;
   ppid: number;
+  tty?: number;
+  pgrp?: number;
+  tpgid?: number;
   start: number;
   comm: string;
   command: string[];
@@ -360,6 +363,8 @@ export interface LaneEngineTerminal {
   address: string;
   name?: string;
   status: "ready" | "own" | "unverified" | "other-core" | "unavailable";
+  /** The selected agent instance proved by the sample. */
+  agent?: { pid: number; start: number };
 }
 
 export interface Lane {
@@ -582,6 +587,8 @@ export interface Snapshot {
   processRead: ProcessRead;
   storage: Storage;
   lanes: Lane[];
+  /** Selectable terminal rows, when a physical cgroup holds multiple agents. */
+  agentRows?: Lane[];
   alerts: Alert[];
   errors: SourceError[];
   /**
