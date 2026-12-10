@@ -12,7 +12,7 @@ import { type OpenFiles, ProcessCollector } from "../collect/procs";
 import type { Config } from "../config/config";
 import type { TerminalOpen } from "../effect";
 import type { LaneCommand } from "../model/actions";
-import type { Snapshot } from "../model/types";
+import type { EngineDetail, Snapshot } from "../model/types";
 import { History } from "../store/history";
 import { App } from "../ui/App";
 
@@ -39,6 +39,8 @@ export async function mount(
     onCapture: (paneId: string) => Promise<string[]>;
     onSwitch: (paneId: string) => Promise<void>;
     onTerminal: TerminalOpen;
+    onEngineDetail: (rowKey: string, laneId: string) => Promise<EngineDetail>;
+    onEngineJump: (rowKey: string, laneId: string) => Promise<void>;
     onOpenFiles: (pids: number[], dirs: string[]) => Promise<OpenFiles>;
     onExport: (s: Snapshot, format: "json" | "markdown") => Promise<string>;
     history: History;
@@ -79,6 +81,8 @@ export async function mount(
         onCapture={hooks.onCapture}
         onSwitch={hooks.onSwitch}
         onTerminal={hooks.onTerminal}
+        onEngineDetail={hooks.onEngineDetail}
+        onEngineJump={hooks.onEngineJump}
         onOpenFiles={
           // The program reads on the process thread; a test reads the same
           // way in its own thread unless it supplies the answer.

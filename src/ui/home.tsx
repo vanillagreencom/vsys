@@ -8,6 +8,7 @@ import type { TimelineEvent } from "../store/events";
 import {
   type Attention,
   cardDetail,
+  laneLink,
   meterTile,
   type Target,
   verdictItem,
@@ -151,7 +152,7 @@ export function homeKey(row: HomeItem): string {
 }
 /** The row a Home item opens: an agent, a card's own row, or a moment. */
 export function homeTarget(row: HomeItem): Target | undefined {
-  if (row.kind === "agent") return { kind: "lane", id: row.lane.id };
+  if (row.kind === "agent") return laneLink(row.lane);
   if (row.kind === "change")
     return { kind: "time", at: row.event.time, id: eventKey(row.event) };
   return row.item.target;

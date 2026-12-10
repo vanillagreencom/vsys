@@ -5,6 +5,7 @@ import { Collector } from "../collect/collector";
 import { type PaneAddress, serverPart } from "../collect/tmux";
 import { defaults } from "../config/config";
 import {
+  emptySnapshot,
   fixture,
   groupSnapshot,
   laneSnapshot,
@@ -12,8 +13,12 @@ import {
 } from "../test/fixture";
 import { present } from "../test/present";
 import { laneBuilds } from "./builds";
+import { exportedSnapshot } from "./export";
 import {
+  agentRows,
   effectiveMax,
+  laneProjection,
+  laneRowKey,
   lanes,
   ownPaneMark,
   parentChain,
@@ -30,6 +35,171 @@ const tmuxRead = (byId: Map<string, PaneAddress>, socket = "", own = "") => ({
   socket,
   own,
   byId,
+});
+
+test("managed rows with the same local address on different cores select independently", () => {
+  const local = processSnapshot({
+    pid: 40,
+    ppid: 20,
+    group: "/agents.slice/a.scope",
+    tty: 7,
+    pgrp: 20,
+    tpgid: 20,
+    env: { AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+  });
+  const remote = processSnapshot({
+    pid: 50,
+    ppid: 1,
+    group: "/agents.slice/a.scope",
+    env: { AGENT_RUNTIME_TERMINAL: "core-b/t1" },
+  });
+  for (const agents of [
+    [local, remote],
+    [remote, local],
+  ]) {
+    const pids = agents.map((agent) => agent.pid);
+    const sample = laneProjection(
+      [groupSnapshot({ pids })],
+      agents,
+      defaults(),
+    );
+    expect(sample.lanes.map((lane) => [lane.id, lane.pids])).toEqual([
+      ["agents.slice/a.scope", pids],
+    ]);
+    const selected = agentRows(sample).map((lane) => ({
+      key: laneRowKey(lane),
+      pid: lane.mainPid,
+      engine: lane.engine,
+    }));
+    expect(selected).toHaveLength(2);
+    expect(selected).toContainEqual({
+      key: "hc:core-a/t1",
+      pid: local.pid,
+      engine: { core: "core-a", address: "t1" },
+    });
+    expect(selected).toContainEqual({
+      key: "hc:core-b/t1",
+      pid: remote.pid,
+      engine: { core: "core-b", address: "t1" },
+    });
+  }
+});
+
+test("the physical row's pane takes precedence over Herdr in either member order", () => {
+  const tmux = "/tmp/tmux/test,999,0";
+  const tmuxWorker = processSnapshot({
+    env: {
+      TMUX: tmux,
+      TMUX_PANE: "%1",
+      AGENT_RUNTIME_TERMINAL: "core-a/t1",
+    },
+  });
+  const herdrWorker = processSnapshot({
+    pid: 50,
+    env: { AGENT_RUNTIME_TERMINAL: "core-a/t2" },
+  });
+  const panes = tmuxRead(
+    new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
+    serverPart(tmux),
+  );
+  for (const { main, member, pane, engine, key } of [
+    {
+      main: tmuxWorker,
+      member: herdrWorker,
+      pane: { pane: "%1", address: "dev:0.1", window: "dev" },
+      engine: undefined,
+      key: "agents.slice/a.scope",
+    },
+    ...[
+      tmuxWorker.env,
+      { TMUX_PANE: "%1", AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+      { TMUX: tmux, AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+    ].map((env) => ({
+      main: herdrWorker,
+      member: { ...tmuxWorker, env },
+      pane: { pane: "", address: "", window: "" },
+      engine: { core: "core-a", address: "t2" },
+      key: "hc:core-a/t2",
+    })),
+  ]) {
+    const child = { ...member, ppid: main.pid };
+    for (const members of [
+      [child, main],
+      [main, child],
+    ]) {
+      const pids = members.map((member) => member.pid);
+      const scope = groupSnapshot({ pids, cpuPercent: 18 });
+      const sample = laneProjection([scope], members, defaults(), 1, panes);
+      const rows = agentRows(sample).filter(
+        (row) => row.pane !== "" || row.engine !== undefined,
+      );
+      expect(rows.map(laneRowKey)).toEqual([key]);
+      expect(sample.lanes).toHaveLength(1);
+      const row = present(rows[0], "the selectable agent row");
+      expect(row.engine).toEqual(engine);
+      expect(row).toMatchObject({
+        ...pane,
+        cgroup: scope.path,
+        mainPid: main.pid,
+        pids,
+        cpu: 18,
+        rss: main.rss + child.rss,
+      });
+    }
+  }
+});
+
+test("terminal rows share scope accounting and keep empty lanes out of the compact export", () => {
+  let reads = 0;
+  const pids = Array.from({ length: 24 }, (_, index) => 40 + index);
+  const agents = pids.map((pid) => {
+    const agent = processSnapshot({
+      pid,
+      group: "/agents.slice/a.scope",
+      env: { AGENT_RUNTIME_TERMINAL: `core-${pid}/t1` },
+    });
+    return Object.defineProperty(agent, "rss", {
+      get: () => {
+        reads++;
+        return 4096;
+      },
+    });
+  });
+  const projection = laneProjection(
+    [
+      groupSnapshot({ pids }),
+      groupSnapshot({
+        path: "agents.slice/empty.scope",
+        name: "empty.scope",
+        pids: [],
+      }),
+    ],
+    agents,
+    defaults(),
+  );
+  expect(reads).toBe(24);
+  const rows = agentRows(projection);
+  expect(rows.map((row) => row.mainPid)).toEqual([...pids, 0]);
+  const physical = present(projection.lanes[0], "the accounting lane");
+  expect(present(rows[1], "a second terminal in the same scope").pids).toBe(
+    physical.pids,
+  );
+  expect(reads).toBe(24);
+
+  const printed = exportedSnapshot({ ...emptySnapshot(), ...projection });
+  expect(printed.lanes.map((lane) => lane.mainPid)).toEqual([40, null]);
+  expect(printed.agentRows).toBeUndefined();
+  expect(printed.terminalRows?.map((row) => row.mainPid)).toEqual(pids);
+  for (const row of printed.terminalRows ?? []) {
+    expect(Object.keys(row).sort()).toEqual([
+      "engine",
+      "id",
+      "identity",
+      "mainPid",
+      "rowKey",
+    ]);
+    expect(row.id).toBe(physical.id);
+  }
 });
 
 test("only an unconfirmed name with an absolute temporary path is a stand-in", () => {

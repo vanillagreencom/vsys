@@ -4,12 +4,12 @@ import { type Config, columns, validate } from "../config/config";
 import type { TerminalOpen } from "../effect";
 import type { LaneAction, LaneIntent } from "../model/actions";
 import { safe } from "../model/export";
-import { worstPressure } from "../model/lanes";
+import { agentRows, laneRowKey, worstPressure } from "../model/lanes";
 import type { Lane, Snapshot } from "../model/types";
 import type { Level } from "../model/verdict";
 import type { History } from "../store/history";
 import type { LaneSample } from "../store/lane-series";
-import { Agent, AgentSummary } from "./agent";
+import { Agent, AgentSummary, type ReadEngineDetail } from "./agent";
 import { narrowWidth, screenPad, sideWidth } from "./chrome";
 import {
   type Column,
@@ -336,6 +336,8 @@ export function findLanes(lanes: Lane[], query: string, c: Config): Lane[] {
         lane.address,
         lane.window,
         lane.title,
+        lane.engine?.address ?? "",
+        lane.engine?.core ?? "",
         lane.cwd,
         lane.branch,
         lane.tool,
@@ -443,7 +445,7 @@ export function Agents({
   snapshot: s,
   history,
   config: c,
-  laneId,
+  opened,
   live,
   windowMs,
   width,
@@ -456,20 +458,22 @@ export function Agents({
   onCapture,
   onSwitch,
   onTerminal,
+  onEngineDetail,
+  onEngineJump,
   onOpenFiles,
   landing,
 }: {
   snapshot: Snapshot;
   history: History;
   config: Config;
-  laneId: string | null;
+  opened: { lane: Lane | undefined } | null;
   live: boolean;
   windowMs: number;
   width: number;
   height: number;
   onSave: (c: Config) => Promise<void>;
   onError: (error: unknown) => void;
-  onOpen: (id: string | null) => void;
+  onOpen: (lane: Lane | null) => void;
   onCopy: (command: string | undefined) => void;
   onAct: (intent: LaneIntent) => void;
   /** Reads an agent's tmux pane; the agent detail alone uses it. */
@@ -477,6 +481,8 @@ export function Agents({
   /** Moves the reader's tmux view; absent when vsys is outside that server. */
   onSwitch?: (paneId: string) => Promise<void>;
   onTerminal?: TerminalOpen;
+  onEngineDetail?: ReadEngineDetail;
+  onEngineJump?: (rowKey: string, laneId: string) => Promise<void>;
   /** Reads a lane's open scratch files; the agent detail alone uses it. */
   onOpenFiles?: (pids: number[], dirs: string[]) => Promise<OpenFiles>;
   /** The action row the open agent's detail lands on; see `Agent`. */
@@ -498,16 +504,15 @@ export function Agents({
   // reader it is not running. The list and the table draw this one order.
   const hold = useHeldOrder();
   const lanes = heldOrder(
-    findLanes(s.lanes, query, c),
+    findLanes(agentRows(s), query, c),
     hold.kept("agents"),
-    (lane) => lane.id,
+    laneRowKey,
     "append",
   );
-  hold.drew(
-    "agents",
-    lanes.map((lane) => lane.id),
-  );
-  const open = laneId === null ? null : s.lanes.find((l) => l.id === laneId);
+  const rowKeys = lanes.map(laneRowKey);
+  hold.drew("agents", rowKeys);
+  const open = opened?.lane;
+  const openKey = open && laneRowKey(open);
   // The list sorts by its readings, so an arrival can land on the very row a
   // departed lane left behind; the selection owner records what it resolves.
   // It must be called before the effect below, which moves the selection too.
@@ -515,11 +520,7 @@ export function Agents({
     selected,
     choose,
     move: step,
-  } = useSelection(
-    lanes.map((lane) => lane.id),
-    selection,
-    setSelection,
-  );
+  } = useSelection(rowKeys, selection, setSelection);
   // A lane opened from Home or from a card was never selected in this list,
   // so going back would land on the first row. Follow the open lane instead.
   // Declared after the selection owner, so that a lane opened from elsewhere
@@ -527,24 +528,24 @@ export function Agents({
   // rows on every pass and never settle, which hangs the render rather than
   // merely picking the wrong row.
   useEffect(() => {
-    if (laneId === null) return;
-    const at = lanes.findIndex((lane) => lane.id === laneId);
+    if (openKey === undefined) return;
+    const at = rowKeys.indexOf(openKey);
     // A lane missing from this list has exited; a filter cannot be hiding it,
     // because this screen unmounts when the reader leaves it and every route
     // that opens a lane from inside the list picks a row the list is already
     // showing. The resolution above holds a row that exists for that case, so
     // nothing is needed here for it.
     //
-    // `lanes` is rebuilt every render, so this runs every render. Returning
+    // `rowKeys` is rebuilt every render, so this runs every render. Returning
     // the same object is how it stops: a fresh one of equal value would be a
     // new state on each pass and would never settle.
     if (at >= 0)
       setSelection((current) =>
-        current.index === at && current.id === laneId
+        current.index === at && current.id === openKey
           ? current
-          : { index: at, id: laneId },
+          : { index: at, id: openKey },
       );
-  }, [laneId, lanes]);
+  }, [openKey, rowKeys]);
   const save = (value: Config) => {
     try {
       void onSave(validate(value)).catch(onError);
@@ -559,7 +560,7 @@ export function Agents({
     if (next.length) save({ ...c, columns: next });
   };
   useScreenKeys((name, key) => {
-    if (laneId !== null) {
+    if (opened !== null) {
       if (name === c.keys.back) {
         onOpen(null);
         return true;
@@ -595,7 +596,10 @@ export function Agents({
             `Column chooser row ${column} is outside the ${columns.length} columns`,
           );
         toggleColumn(toggled);
-      } else if (lanes[selected]) onOpen(lanes[selected].id);
+      } else {
+        const lane = lanes[selected];
+        if (lane !== undefined) onOpen(lane);
+      }
       return true;
     }
     if (name === c.keys.search) {
@@ -654,10 +658,28 @@ export function Agents({
   // The program and the wait share leave a narrow list; the name takes
   // whatever the fixed columns leave, and the heading reads the same spec.
   const narrow = listWidth < narrowWidth;
+  const terminalLabel = "Terminal";
+  const engineWidths = lanes.flatMap((lane) =>
+    lane.engine ? [textWidth(safe(lane.engine.address))] : [],
+  );
+  const terminalColumn = (
+    room = Number.POSITIVE_INFINITY,
+  ): Column | undefined =>
+    engineWidths.length && room >= terminalLabel.length
+      ? {
+          label: terminalLabel,
+          width: Math.min(
+            room,
+            32,
+            Math.max(terminalLabel.length, ...engineWidths),
+          ),
+        }
+      : undefined;
+  const barColumn: Column = { label: "", width: 10 };
   // The two panel margins and the selection marker take five columns. The
   // readings are fixed, State keeps a floor so a lane's badge always has room,
   // and the name takes what is left up to a cap.
-  const margins = 5;
+  const margins = 2 * screenPad + 1;
   const stateFloor = 9;
   // What the name keeps before any optional column is drawn. Every optional
   // column is a column of the same spec, so its heading and its rows move
@@ -665,6 +687,19 @@ export function Agents({
   // width, because a name cut back to its account tells one row from the next
   // by nothing at all. The order they are given up in is below.
   const nameFloor = 24;
+  const minName = 12;
+  const cpuColumn: Column = { label: "CPU %/core", width: 12, align: "right" };
+  const engineColumn = terminalColumn(
+    listWidth -
+      margins -
+      columnsWidth([
+        { label: "Agent", width: minName },
+        pidColumn,
+        cpuColumn,
+        { label: "State", width: stateFloor },
+      ]) -
+      columnGap.length,
+  );
   // A narrowing list sheds in this order until the name has its floor back,
   // and identity outranks readings. The readings go first: the trend, whose own
   // number is already in the CPU column beside it; then the program, which
@@ -676,11 +711,19 @@ export function Agents({
   // The process id is not in this set at all. It is on every row and it is the
   // only thing that tells two lanes with one name apart, so a width at which it
   // is gone is a width at which a reader cannot pick the lane they came for.
-  const optional = ["Trend", "Program", "Wait", "Pane"] as const;
+  const optional = [
+    "Trend",
+    "Program",
+    "Wait",
+    "Bar",
+    "Pane",
+    "Memory",
+  ] as const;
   const wanted: Record<(typeof optional)[number], boolean> = {
     Trend: !narrow,
     Program: !narrow,
     Wait: !narrow,
+    Bar: true,
     // `laneNameParts` listing `pane` composes nothing into the name: `%9` is a
     // server handle a reader cannot place. It selects this column instead, so
     // a stored config keeps loading and the setting keeps its meaning.
@@ -688,6 +731,7 @@ export function Agents({
       !narrow &&
       c.laneNameParts.includes("pane") &&
       lanes.some((lane) => lane.address !== ""),
+    Memory: true,
   };
   // The pane column is as wide as the longest address the list holds, and
   // never narrower than its heading. The readings are measured against the
@@ -704,11 +748,14 @@ export function Agents({
   const readingsWith = (shown: Set<string>, pane: number): Column[] => [
     ...(shown.has("Pane") ? [{ label: "Pane", width: pane }] : []),
     pidColumn,
+    ...(engineColumn ? [engineColumn] : []),
     ...(shown.has("Program") ? [{ label: "Program", width: 9 }] : []),
-    { label: "", width: 10 },
-    { label: "CPU %/core", width: 12, align: "right" as const },
+    ...(shown.has("Bar") ? [barColumn] : []),
+    cpuColumn,
     ...(shown.has("Trend") ? [{ label: "Trend", width: trendWidth }] : []),
-    { label: "Memory", width: 10, align: "right" as const },
+    ...(shown.has("Memory")
+      ? [{ label: "Memory", width: 10, align: "right" as const }]
+      : []),
     ...(shown.has("Wait")
       ? [{ label: "Wait", width: 11, align: "right" as const }]
       : []),
@@ -721,8 +768,12 @@ export function Agents({
     stateFloor;
   const showing = new Set(optional.filter((label) => wanted[label]));
   for (const label of optional) {
+    // An engine column gets room from the CPU bar first. Keep Memory unless
+    // it would cut the PID, terminal, CPU number, State or the minimum name.
+    if (!engineColumn && (label === "Bar" || label === "Memory")) continue;
     const pane = label === "Pane" ? paneHeading : paneLongest;
-    if (roomWith(showing, pane) >= nameFloor) break;
+    if (roomWith(showing, pane) >= (label === "Memory" ? minName : nameFloor))
+      break;
     showing.delete(label);
   }
   const paneWidth = Math.min(
@@ -734,7 +785,7 @@ export function Agents({
   const spare = roomWith(showing, paneWidth);
   const nameColumn: Column = {
     label: "Agent",
-    width: Math.max(12, Math.min(36, spare)),
+    width: Math.max(minName, Math.min(36, spare)),
   };
   const measured: Column[] = [nameColumn, ...readings];
   // A lane's badge is a sentence, so State takes every column the rest leave.
@@ -758,26 +809,34 @@ export function Agents({
     ]),
   );
   const tableAccount = (lane: Lane) => accountText(lane, accountProcs);
-  const tableCells: { name: string | null; column: Column }[] = [
-    ...(c.columns.includes("name") ? ["name"] : []),
-    null,
-    "state",
-    ...c.columns.filter((name) => name !== "name" && name !== "state"),
-  ].map((name) => {
-    const column = name === null ? pidColumn : tableColumn(name);
-    if (name === "account")
-      column.width = Math.max(
-        column.width,
-        ...lanes.map((lane) => textWidth(tableAccount(lane))),
-      );
-    return { name, column };
-  });
+  const tableIdentity = [
+    ...(c.columns.includes("name")
+      ? [{ name: "name", column: tableColumn("name") }]
+      : []),
+    { name: null, column: pidColumn },
+    { name: "state", column: tableColumn("state") },
+  ];
+  const tableTerminal = terminalColumn();
+  const tableCells = [
+    ...tableIdentity,
+    ...(tableTerminal ? [{ name: "engine", column: tableTerminal }] : []),
+    ...c.columns
+      .filter((name) => name !== "name" && name !== "state")
+      .map((name) => {
+        const column = tableColumn(name);
+        if (name === "account")
+          column.width = Math.max(
+            column.width,
+            ...lanes.map((lane) => textWidth(tableAccount(lane))),
+          );
+        return { name, column };
+      }),
+  ];
   const laneColumn = (label: string): Column => {
     const found = laneColumns.find((x) => x.label === label);
     if (!found) throw new Error(`No lane column named ${label}`);
     return found;
   };
-  const barColumn = laneColumn("");
   const listHeight = height - 3 - (searching ? 3 : 0);
   // Only the rows the list draws: the window the list computes is the window
   // the store is asked for, so the two cannot disagree.
@@ -785,7 +844,7 @@ export function Agents({
   // Where the column is not drawn it is not read. The table view and the column
   // chooser draw something else, and an open agent draws its own detail, which
   // reads its series on the snapshot time rather than through this list.
-  const drawsTrend = showTrend && !table && !chooser && laneId === null;
+  const drawsTrend = showTrend && !table && !chooser && opened === null;
   const visible = drawsTrend ? lanes.slice(shown.start, shown.end) : [];
   const trends = useLaneTrends(history, visible, s.time, windowMs);
   const trend = (id: string) =>
@@ -801,15 +860,24 @@ export function Agents({
    * colour and what opening it does are decided here once, so neither view
    * can draw a lane by a rule the other has dropped.
    */
-  const laneRow = (lane: Lane, isSelected: boolean, line: ReactNode) => (
-    <Row key={lane.id} selected={isSelected} onOpen={() => onOpen(lane.id)}>
-      {line}
-    </Row>
+  const laneRow = (lane: Lane, isSelected: boolean, line: ReactNode) => {
+    const key = laneRowKey(lane);
+    return (
+      <Row key={key} selected={isSelected} onOpen={() => onOpen(lane)}>
+        {line}
+      </Row>
+    );
+  };
+  const engineCell = (lane: Lane, column: Column) => (
+    <span attributes={ui.dim}>
+      {cell(column, safe(lane.engine?.address ?? ""))}
+    </span>
   );
 
-  if (laneId !== null)
+  if (opened !== null)
     return open ? (
       <Agent
+        key={openKey}
         lane={open}
         snapshot={s}
         history={history}
@@ -823,6 +891,8 @@ export function Agents({
         onCapture={onCapture}
         onSwitch={onSwitch}
         onTerminal={onTerminal}
+        onEngineDetail={onEngineDetail}
+        onEngineJump={onEngineJump}
         onOpenFiles={onOpenFiles}
         landing={landing}
       />
@@ -862,7 +932,7 @@ export function Agents({
     <box flexDirection="column" flexGrow={1} minHeight={0} paddingX={screenPad}>
       <SplitPane
         side={side}
-        item={selectedLane?.id}
+        item={selectedLane && laneRowKey(selectedLane)}
         detail={
           selectedLane && (
             <AgentSummary
@@ -897,7 +967,7 @@ export function Agents({
               {...textInput}
               focused
               value={query}
-              placeholder="name, process id, account, pane, branch or worktree"
+              placeholder="name, process id, account, terminal, branch or worktree"
               onInput={setQuery}
               onSubmit={() => setSearching(false)}
             />
@@ -943,7 +1013,7 @@ export function Agents({
                         truncate
                         attributes={sorted ? ui.bold : ui.dim}
                         onMouseDown={
-                          name === null
+                          name === null || name === "engine"
                             ? undefined
                             : () => {
                                 hold.release();
@@ -987,6 +1057,8 @@ export function Agents({
                           </Ink>
                         ) : name === null ? (
                           pidCell(lane.mainPid)
+                        ) : name === "engine" ? (
+                          engineCell(lane, column)
                         ) : (
                           cell(
                             column,
@@ -1051,18 +1123,28 @@ export function Agents({
                     <span attributes={ui.dim}>
                       {`${columnGap}${pidCell(lane.mainPid)}`}
                     </span>
+                    {engineColumn && (
+                      <>
+                        {columnGap}
+                        {engineCell(lane, engineColumn)}
+                      </>
+                    )}
                     {showing.has("Program") && (
                       <span attributes={ui.dim}>
                         {`${columnGap}${safe(cell(laneColumn("Program"), lane.tool))}`}
                       </span>
                     )}
-                    {columnGap}
-                    <Bar
-                      value={lane.cpu}
-                      max={topCpu}
-                      width={barColumn.width}
-                      color={metric.cpu}
-                    />
+                    {showing.has("Bar") && (
+                      <>
+                        {columnGap}
+                        <Bar
+                          value={lane.cpu}
+                          max={topCpu}
+                          width={barColumn.width}
+                          color={metric.cpu}
+                        />
+                      </>
+                    )}
                     {columnGap}
                     <Reading
                       value={lane.cpu}
@@ -1074,11 +1156,15 @@ export function Agents({
                       // a chart column is read as a measurement.
                       <Sparkline marks={trend(lane.id)} color={metric.cpu} />
                     )}
-                    {columnGap}
-                    <Reading
-                      value={lane.rss}
-                      text={cell(laneColumn("Memory"), amount(lane.rss, c))}
-                    />
+                    {showing.has("Memory") && (
+                      <>
+                        {columnGap}
+                        <Reading
+                          value={lane.rss}
+                          text={cell(laneColumn("Memory"), amount(lane.rss, c))}
+                        />
+                      </>
+                    )}
                     {showing.has("Wait") && columnGap}
                     {showing.has("Wait") && (
                       <Reading

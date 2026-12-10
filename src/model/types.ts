@@ -62,6 +62,9 @@ export interface FileStat {
 export interface Proc {
   pid: number;
   ppid: number;
+  tty?: number;
+  pgrp?: number;
+  tpgid?: number;
   start: number;
   comm: string;
   command: string[];
@@ -355,8 +358,22 @@ export interface System {
     used: number;
   }[];
 }
+export interface LaneEngineTerminal {
+  core: string;
+  address: string;
+}
+
+/** An on-demand terminal reading, kept out of snapshots and exports. */
+export type EngineDetail =
+  | { kind: "proved"; name: string; lines: string[] }
+  | { kind: "identity"; reason: string };
+
 export interface Lane {
+  /** The cgroup key used for accounting, history and system actions. */
   id: string;
+  /** Only managed terminals have an identity independent of the cgroup. */
+  rowKey?: string;
+  engine?: LaneEngineTerminal;
   name: string;
   /** An unreadable environment leaves the account unknown, never "default". */
   account: string | null;
@@ -462,6 +479,36 @@ export interface Lane {
   unconfined: boolean;
   dangerous: boolean;
 }
+
+/** Fields derived from an agent's identity rather than the scope's readings. */
+export type LaneIdentity = Pick<
+  Lane,
+  | "name"
+  | "account"
+  | "pane"
+  | "address"
+  | "window"
+  | "elsewhere"
+  | "server"
+  | "self"
+  | "title"
+  | "cwd"
+  | "branch"
+  | "tool"
+  | "jobs"
+  | "jobserver"
+  | "jobsKnown"
+>;
+
+export interface TerminalRow {
+  /** The physical lane that supplies this row's scope readings. */
+  id: string;
+  rowKey: string;
+  mainPid: number;
+  engine: LaneEngineTerminal;
+  identity: Partial<LaneIdentity>;
+}
+
 export type Rule =
   | "unconfined"
   | "memory-cap"
@@ -492,6 +539,7 @@ export type CapabilityId =
   | "kernel-log"
   | "smart"
   | "tmux"
+  | "hc"
   | "agent-slice";
 /**
  * Why a source could not be used. The kinds are distinct diagnoses: a kernel
@@ -570,6 +618,9 @@ export interface Snapshot {
   processRead: ProcessRead;
   storage: Storage;
   lanes: Lane[];
+  /** Full row copies in snapshots retained before compact terminal rows. */
+  agentRows?: Lane[];
+  terminalRows?: TerminalRow[];
   alerts: Alert[];
   errors: SourceError[];
   /**

@@ -9,6 +9,21 @@ declare const self: Worker;
  * only after the last one settled, and stops this thread by ending it.
  */
 let collector: ProcessCollector | undefined;
+
+function read(
+  source: ProcessCollector,
+  message: Exclude<ProcessMessage, { kind: "setup" }>,
+) {
+  switch (message.kind) {
+    case "collect":
+      return source.read(message.request);
+    case "herdr-core":
+      return source.readHerdrCore();
+    case "files":
+      return source.files(message.pids, message.dirs);
+  }
+}
+
 self.onmessage = (event: MessageEvent<ProcessMessage>) => {
   const message = event.data;
   switch (message.kind) {
@@ -21,6 +36,7 @@ self.onmessage = (event: MessageEvent<ProcessMessage>) => {
       );
       return;
     case "collect":
+    case "herdr-core":
     case "files": {
       let reply: ProcessReply;
       try {
@@ -29,10 +45,7 @@ self.onmessage = (event: MessageEvent<ProcessMessage>) => {
         reply = {
           kind: "answer",
           id: message.id,
-          value:
-            message.kind === "collect"
-              ? collector.read(message.request)
-              : collector.files(message.pids, message.dirs),
+          value: read(collector, message),
         };
       } catch (error) {
         reply = {

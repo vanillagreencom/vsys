@@ -2,8 +2,8 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { agentToolsPath, loadAgentTools } from "../config/agent-tools";
 import { AlertEngine } from "../model/alerts";
-import { lanes } from "../model/lanes";
-import type { Capability, Snapshot } from "../model/types";
+import { laneProjection } from "../model/lanes";
+import type { Capability, EngineDetail, Snapshot } from "../model/types";
 import { processesUnread } from "../model/verdict";
 import { type FinishedScrubMemory, StorageCollector } from "./btrfs";
 import {
@@ -16,6 +16,7 @@ import {
   unitDirs,
 } from "./capabilities";
 import { collectDeviceWrites, collectGroups } from "./cgroups";
+import { EngineReader, engineAbsent } from "./hc";
 import { Reader } from "./io";
 import { KernelLog, probeKernelLog } from "./kernel-log";
 import {
@@ -174,6 +175,7 @@ export class Collector {
      * its sample carries no leftovers reading and no warden warning.
      */
     private wardenStatus?: string,
+    private herdr?: EngineReader,
   ) {
     this.processes =
       processes ?? new ProcessCollector(config, ticksPerSecond, pageSize);
@@ -266,6 +268,10 @@ export class Collector {
     try {
       const reading = await Promise.race([read, late]);
       if (reading) return reading;
+    } catch (error) {
+      this.controller.signal.throwIfAborted();
+      r.error(this.config.procRoot, error);
+      return unknown;
     } finally {
       clearTimeout(timer);
     }
@@ -290,6 +296,81 @@ export class Collector {
         new Error("A process read from an earlier sample has not finished"),
       );
     return this.processes.openFiles(pids, dirs, this.controller.signal);
+  }
+  private engineTarget(key: string, laneId?: string) {
+    const latest = this.previous;
+    const row = latest?.terminalRows?.find(
+      (row) =>
+        row.rowKey === key && (laneId === undefined || row.id === laneId),
+    );
+    const agent = latest?.procs.find((proc) => proc.pid === row?.mainPid);
+    if (!row || !agent) return;
+    return {
+      id: row.id,
+      request: {
+        target: row.engine,
+        agent,
+        procRoot: this.config.procRoot,
+        closed: this.controller.signal,
+        readCore: this.readHerdrCore,
+      },
+    };
+  }
+  private sameEngineAgent(
+    key: string,
+    before: NonNullable<ReturnType<Collector["engineTarget"]>>,
+  ): boolean {
+    const after = this.engineTarget(key, before.id)?.request.agent;
+    const agent = before.request.agent;
+    return after?.pid === agent.pid && after.start === agent.start;
+  }
+  private pendingHerdrCore?: Promise<boolean>;
+  private readHerdrCore = async (signal: AbortSignal) => {
+    if (this.lateRead)
+      throw new Error("A process read from an earlier sample has not finished");
+    if (this.pendingHerdrCore)
+      throw new Error("An earlier Herdr process read has not finished");
+    signal.throwIfAborted();
+    // Expiring the caller cannot cancel a kernel read or discard the process
+    // worker's counters. Queued requests still check the deadline at startup.
+    const read = this.processes.herdrCore(this.controller.signal, signal);
+    this.pendingHerdrCore = read;
+    return new Promise<boolean>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      const release = () => {
+        this.pendingHerdrCore = undefined;
+        signal.removeEventListener("abort", abort);
+      };
+      void read.then(
+        (running) => {
+          release();
+          resolve(running);
+        },
+        (error) => {
+          release();
+          reject(error);
+        },
+      );
+    });
+  };
+  async readEngineDetail(key: string, laneId?: string): Promise<EngineDetail> {
+    const target = this.engineTarget(key, laneId);
+    if (!target || !this.herdr)
+      return { kind: "identity", reason: "This lane has no live Herdr claim" };
+    const detail = await this.herdr.detail(target.request);
+    return this.sameEngineAgent(key, target)
+      ? detail
+      : { kind: "identity", reason: "The agent changed during the Herdr read" };
+  }
+  async engineAttachCommand(key: string, laneId?: string): Promise<string[]> {
+    const target = this.engineTarget(key, laneId);
+    if (!target || !this.herdr)
+      throw new Error("This lane has no live Herdr claim");
+    const command = await this.herdr.attachCommand(target.request);
+    if (!this.sameEngineAgent(key, target))
+      throw new Error("The agent changed before the Herdr jump");
+    return command;
   }
   close(): void {
     this.controller.abort();
@@ -418,6 +499,7 @@ export class Collector {
         });
       }
     mark("tmux");
+    this.controller.signal.throwIfAborted();
     const warden =
       this.wardenStatus === undefined
         ? undefined
@@ -428,6 +510,7 @@ export class Collector {
         cap.id === "io-stat" ? probeIoStat(c, groups, cap) : cap,
       ),
       probeAgentSlice(c, groups, this.units),
+      this.herdr?.capability(processes) ?? engineAbsent,
     ];
     const s: Snapshot = {
       capabilities,
@@ -438,7 +521,7 @@ export class Collector {
       procs,
       processRead: processes.processRead,
       storage,
-      lanes: lanes(
+      ...laneProjection(
         groups,
         procs,
         c,
@@ -541,5 +624,6 @@ export async function createCollector(
     scrubUnits,
     previous?.serviceCpu,
     wardenStatus,
+    new EngineReader(),
   );
 }

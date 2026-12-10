@@ -41,12 +41,6 @@ test("a delegated cgroup v2 session probes every capability available", () => {
   mkdirSync(f.config.scrubDir, { recursive: true });
   mkdirSync(f.config.smartDir, { recursive: true });
   const caps = probeCapabilities(f.config, answering, answering);
-  // With the agent slice, which each sample probes against its own groups,
-  // these are every id the capability type declares, once each: the label
-  // table is keyed by that type, so the compiler holds it to the full set.
-  const ids = [...caps, probeAgentSlice(f.config, [])].map((cap) => cap.id);
-  expect(new Set(ids).size).toBe(ids.length);
-  expect(Object.keys(capabilityLabels).sort()).toEqual([...ids].sort());
   expect(caps.filter((cap) => !cap.available)).toEqual([]);
   expect(caps.every((cap) => cap.failure === null && cap.detail === "")).toBe(
     true,
@@ -520,6 +514,10 @@ test("every sample carries the capabilities probed when vsys started", async () 
   const f = setup();
   const collector = new Collector(f.config, 100, 4096);
   const first = await collector.sample(1000);
+  // The sample also includes agent-slice and Herdr, which are read per sample.
+  expect(Object.keys(capabilityLabels).sort()).toEqual(
+    first.capabilities.map((cap) => cap.id).sort(),
+  );
   expect(byId(first.capabilities).get("cgroup2")?.available).toBe(false);
   // Probing once means a later file cannot change a running dashboard's report.
   writeFileSync(

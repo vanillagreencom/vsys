@@ -19,6 +19,7 @@ export type ProcessMessage =
       tools: AgentToolsDocument;
     }
   | { kind: "collect"; id: number; request: ProcessRequest }
+  | { kind: "herdr-core"; id: number }
   | { kind: "files"; id: number; pids: number[]; dirs: string[] };
 /**
  * A thread's answer to one request. It crosses as JSON text: Bun hands a
@@ -26,7 +27,8 @@ export type ProcessMessage =
  * less than reading a structured clone of it. Every value in a reading is a
  * string, a finite number, a boolean or null, so the text carries it exactly.
  */
-export type ProcessReply = WorkerReply<ProcessReading | OpenFiles>;
+type ProcessAnswer = ProcessReading | OpenFiles | boolean;
+export type ProcessReply = WorkerReply<ProcessAnswer>;
 
 /** What this host calls on a process thread. */
 export type ProcessPort = WorkerPort<ProcessMessage, string>;
@@ -46,7 +48,7 @@ export type ProcessPort = WorkerPort<ProcessMessage, string>;
  * so a request that arrives while another is unanswered waits its turn here.
  */
 export class ProcessThread implements ProcessSource {
-  private host: WorkerHost<ProcessMessage, string, ProcessReading | OpenFiles>;
+  private host: WorkerHost<ProcessMessage, string, ProcessAnswer>;
   /** Settles once the last request sent or queued has. */
   private queue?: Promise<void>;
   constructor(
@@ -75,8 +77,12 @@ export class ProcessThread implements ProcessSource {
   private send(
     build: (id: number) => ProcessMessage,
     signal: AbortSignal,
-  ): Promise<ProcessReading | OpenFiles> {
-    const ask = () => this.host.request(build, signal);
+    beforeStart = signal,
+  ): Promise<ProcessAnswer> {
+    const ask = () => {
+      beforeStart.throwIfAborted();
+      return this.host.request(build, signal);
+    };
     const answer = this.queue ? this.queue.then(ask, ask) : ask();
     const settled = answer.then(
       () => {},
@@ -96,11 +102,27 @@ export class ProcessThread implements ProcessSource {
   ): Promise<ProcessReading> {
     return this.send((id) => ({ kind: "collect", id, request }), signal).then(
       (answer) => {
-        if ("files" in answer)
-          throw new Error("Process thread answered a sample with open files");
+        if (typeof answer === "boolean" || !("procs" in answer))
+          throw new Error(
+            "Process thread did not answer with a process sample",
+          );
         return answer;
       },
     );
+  }
+  async herdrCore(
+    signal: AbortSignal,
+    beforeStart?: AbortSignal,
+  ): Promise<boolean> {
+    return this.send(
+      (id) => ({ kind: "herdr-core", id }),
+      signal,
+      beforeStart,
+    ).then((answer) => {
+      if (typeof answer !== "boolean")
+        throw new Error("Process thread did not answer with Herdr core status");
+      return answer;
+    });
   }
   openFiles(
     pids: number[],
@@ -109,8 +131,8 @@ export class ProcessThread implements ProcessSource {
   ): Promise<OpenFiles> {
     return this.send((id) => ({ kind: "files", id, pids, dirs }), signal).then(
       (answer) => {
-        if (!("files" in answer))
-          throw new Error("Process thread answered open files with a sample");
+        if (typeof answer === "boolean" || !("files" in answer))
+          throw new Error("Process thread did not answer with open files");
         return answer;
       },
     );

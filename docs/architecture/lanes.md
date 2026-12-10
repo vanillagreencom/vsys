@@ -1,10 +1,10 @@
 # Lane identity
 
-Read before changing how a lane is found, named, judged against the agent slice, traced to its launcher or matched to a tmux pane, or changing shared agent-tool data.
+Read before changing how a lane is found, named, judged against the agent slice, traced to its launcher or matched to a tmux pane or Herdr terminal, or changing shared agent-tool data.
 
 ## The approach
 
-Derive lanes through `src/model/lanes.ts`. Use `escaped()` for confinement, `unitLabel()` and `laneText()` in `src/model/naming.ts` for names, and `ownPaneMark()` for terminal ownership. Shared tool data follows [D005](../decisions/D005-shared-agent-tool-data.md), install confirmation [D010](../decisions/D010-agent-names-confirmed-by-install-location.md), and inactive-slice discovery [D009](../decisions/D009-agent-slice-unit-file.md).
+Derive lanes through `src/model/lanes.ts`. Use `escaped()` for confinement, `unitLabel()` and `laneText()` in `src/model/naming.ts` for names, and `ownPaneMark()` for tmux pane ownership. Verify Herdr ownership through the terminal binding in `src/collect/hc.ts`. Shared tool data follows [D005](../decisions/D005-shared-agent-tool-data.md), install confirmation [D010](../decisions/D010-agent-names-confirmed-by-install-location.md), and inactive-slice discovery [D009](../decisions/D009-agent-slice-unit-file.md).
 
 ## Why
 
@@ -29,6 +29,10 @@ Review holds boundaries without a named check.
 - Bound tmux subprocesses through `spawnText()` in `src/collect/io.ts` and `tmuxTimeoutMs`. `src/collect/io.test.ts` checks termination of an unresponsive child.
 - Capture, switch or copy a lane's pane command only when `ownPaneMark()` is `no`. `yes` identifies this screen; `unknown` cannot exclude it. Each needs its own explanation and no terminal operation. `src/model/lanes.test.ts` and `src/ui/agent.test.tsx` check this boundary.
 - Resolve handles only against their own server. A known server mismatch resolves nothing, and so does a lane whose server `lanes()` judges stopped: its `TMUX` path under another pid than vsys's server, or its server pid held by a process other than a tmux server started no later than the lane, or absent from a complete process read. Attach a terminal only to a server judged running. Keep the raw action handle apart from the displayed `session:window.pane` address. `src/model/lanes.test.ts` and `src/ui/agent.test.tsx` check this boundary.
+- When agent-runtime launches an agent into a Herdr terminal, it sets `AGENT_RUNTIME_TERMINAL` with the core ID and local address. Use that pair for Agents row selection. An agent inside tmux keeps its tmux row even when Herdr hosts the pane. Keep one set of readings per cgroup for accounting, history and system actions. Terminal rows carry only identity differences and use their cgroup as a separate anchor.
+- Let the collector alone read Herdr through `src/collect/hc.ts`, on the endpoint `hc` selects. Samples and full JSON exports carry the core ID and local address. Markdown exports omit them. Read the Herdr name and screen only when a live detail opens or its bound process changes. On each detail read and jump, use `hc get` to check the claimed address and its foreground process against the current core ID, the agent instance and the tty's foreground group. Refuse the terminal in which vsys is drawing. The detail reads the name and uses `hc read` for the screen text, then checks the terminal and its binding again before showing either. If the address is absent or proof fails, keep the claim visible with the reason.
+- Gate each detail read and jump on a fresh process table that shows a live Herdr core. `hc server status` can start the selected core on Linux. The periodic sample reads availability passively from PATH and the process table. Keep a missing binary, a stopped core and an unreadable process table distinct. When a core is running, report the latest gated read result until a later read resolves it. `src/collect/hc.test.ts` checks the process gate and capability.
+- If the selected core stops between the process read and an `hc` call, the call can start it again. If another local session runs while the selected session is stopped, that other process admits the call and `hc` can start the selected session. In either case, quit vsys and use [`hc server stop`](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md#hc-server-stop) with the same session selection to return that core to stopped. Stopping the selected core can end its running terminal programs.
 - Name a launcher only when `launcherKnown()` in `src/model/launcher.ts` establishes the slice and configured confinement markers. Otherwise a missing marker establishes nothing about the launch.
 
 ## The canonical example

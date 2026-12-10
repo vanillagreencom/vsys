@@ -107,7 +107,7 @@ export function parseStat(
 ): Pick<
   Proc,
   "pid" | "ppid" | "start" | "comm" | "state" | "threads" | "ticks"
-> & { rssPages: number } {
+> & { rssPages: number; tty: number; pgrp: number; tpgid: number } {
   const open = raw.indexOf("(");
   const close = raw.lastIndexOf(")");
   const fields = raw.slice(close + 2).split(/\s+/, 22);
@@ -116,6 +116,9 @@ export function parseStat(
     pid: Number(raw.slice(0, open).trim()),
     comm: raw.slice(open + 1, close),
     ppid: Number(fields[1]),
+    pgrp: Number(fields[2]),
+    tty: Number(fields[4]),
+    tpgid: Number(fields[5]),
     ticks: Number(fields[11]) + Number(fields[12]),
     threads: Number(fields[17]),
     start: Number(fields[19]),
@@ -132,6 +135,59 @@ export function parseStat(
   )
     throw new Error("Invalid /proc stat");
   return { ...result, state };
+}
+
+type ProcessPosition = Pick<Proc, "pid" | "ppid" | "start">;
+
+export function isProcessParent(
+  parent: ProcessPosition,
+  child: ProcessPosition,
+): boolean {
+  return parent.pid === child.ppid && parent.start <= child.start;
+}
+
+/** Parent IDs can disappear between samples or be reused by younger processes. */
+export function* processAncestors(
+  proc: Proc,
+  byPid: ReadonlyMap<number, Proc>,
+) {
+  const seen = new Set([proc.pid]);
+  let child = proc;
+  let parent = byPid.get(child.ppid);
+  while (parent && isProcessParent(parent, child) && !seen.has(parent.pid)) {
+    yield parent;
+    seen.add(parent.pid);
+    child = parent;
+    parent = byPid.get(child.ppid);
+  }
+}
+
+function commandLine(root: string): string[] {
+  const raw = readFileSync(join(root, "cmdline"), "utf8");
+  return raw ? raw.replace(/\0$/, "").split("\0") : [];
+}
+
+function canBeHerdrCore({
+  comm,
+  state,
+}: Pick<Proc, "comm" | "state">): boolean {
+  return (
+    (comm === "hc" || comm === "herdr-core") &&
+    !["T", "t", "Z", "X", "x"].includes(state)
+  );
+}
+
+/** Herdr's Unix launcher starts the core with the exact `serve` subcommand. */
+export function isRunningHerdrCore(
+  proc: Pick<Proc, "comm" | "state" | "command">,
+): boolean {
+  const [program, subcommand] = proc.command;
+  return (
+    canBeHerdrCore(proc) &&
+    program !== undefined &&
+    basename(program) === proc.comm &&
+    subcommand === "serve"
+  );
 }
 
 function branchAt(cwd: string): string | null {
@@ -202,6 +258,7 @@ export interface ProcessSource {
     request: ProcessRequest,
     signal: AbortSignal,
   ): Promise<ProcessReading>;
+  herdrCore(signal: AbortSignal, beforeStart?: AbortSignal): Promise<boolean>;
   /** `dirs` are the scratch roots Storage measures, as `scratchFiles` takes. */
   openFiles(
     pids: number[],
@@ -246,6 +303,44 @@ export class ProcessCollector implements ProcessSource {
   ): Promise<ProcessReading> {
     signal.throwIfAborted();
     return this.read(request);
+  }
+  async herdrCore(signal: AbortSignal): Promise<boolean> {
+    signal.throwIfAborted();
+    return this.readHerdrCore();
+  }
+  /** Capture and jump need fresh identities without advancing sample counters. */
+  readHerdrCore(): boolean {
+    const r = new Reader();
+    const root = this.c.procRoot;
+    for (const id of r.dirs(root).filter((name) => /^\d+$/.test(name))) {
+      const path = join(root, id);
+      try {
+        const stat = parseStat(readFileSync(join(path, "stat"), "utf8"));
+        if (
+          canBeHerdrCore(stat) &&
+          isRunningHerdrCore({ ...stat, command: commandLine(path) })
+        )
+          return true;
+      } catch (error) {
+        if (
+          !["ENOENT", "ESRCH"].includes(
+            (error as NodeJS.ErrnoException).code ?? "",
+          )
+        )
+          r.error(path, error);
+      }
+    }
+    const hidden = hiddenProcesses(r, root);
+    const error = r.errors[0];
+    if (error)
+      throw new Error(
+        `Cannot check for a Herdr core at ${error.source}: ${error.message}`,
+      );
+    if (hidden)
+      throw new Error(
+        `Cannot check for a Herdr core in the incomplete ${root} process table`,
+      );
+    return false;
   }
   async openFiles(
     pids: number[],
@@ -297,10 +392,7 @@ export class ProcessCollector implements ProcessSource {
       try {
         const stat = parseStat(readFileSync(`${root}/stat`, "utf8"));
         identities.add(stat.pid);
-        const rawCommand = readFileSync(`${root}/cmdline`, "utf8");
-        const command = rawCommand.length
-          ? rawCommand.replace(/\0$/, "").split("\0")
-          : [];
+        const command = commandLine(root);
         const group =
           membership.get(stat.pid) ??
           readFileSync(`${root}/cgroup`, "utf8")
@@ -334,6 +426,9 @@ export class ProcessCollector implements ProcessSource {
         result.push({
           pid: stat.pid,
           ppid: stat.ppid,
+          tty: stat.tty,
+          pgrp: stat.pgrp,
+          tpgid: stat.tpgid,
           start: stat.start,
           comm: stat.comm,
           state: stat.state,
@@ -393,6 +488,7 @@ export class ProcessCollector implements ProcessSource {
       // mark compares it against vsys's own handle, and paneEnv is a reader's
       // to narrow.
       "TMUX_PANE",
+      "AGENT_RUNTIME_TERMINAL",
       c.laneEnv,
       ...c.capMarkers,
       ...c.jobserverEnv,

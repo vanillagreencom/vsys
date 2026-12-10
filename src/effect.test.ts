@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaults } from "./config/config";
-import { runEffect, switchToPane, terminalOpener } from "./effect";
+import {
+  engineJumper,
+  runEffect,
+  switchToPane,
+  terminalOpener,
+} from "./effect";
 import { laneIntent, laneTarget, resolveIntent } from "./model/actions";
 import { emptySnapshot, laneSnapshot, processSnapshot } from "./test/fixture";
 
@@ -100,6 +105,144 @@ test("the switch asks tmux for the target and reports what it refuses", async ()
   await expect(switchToPane("", fake(0, ""))).rejects.toThrow();
   expect(asked.length).toBe(before);
 });
+
+test("a Herdr jump gives the child the terminal and restores it on exit or failure", async () => {
+  for (const status of [0, 4]) {
+    const calls: unknown[] = [];
+    const spawned = Promise.withResolvers<void>();
+    const exit = Promise.withResolvers<number>();
+    const jump = engineJumper(
+      {
+        isDestroyed: false,
+        suspend: () => calls.push("suspend"),
+        resume: () => calls.push("resume"),
+      },
+      async (key) => {
+        calls.push(key);
+        return ["/bin/hc", "attach", "t1"];
+      },
+      (argv, options) => {
+        calls.push({ argv, options });
+        spawned.resolve();
+        return { exited: exit.promise, kill() {}, unref() {} };
+      },
+    );
+    const run = jump("hc:core-a/t1");
+    await spawned.promise;
+    expect(calls).toEqual([
+      "hc:core-a/t1",
+      "suspend",
+      {
+        argv: ["/bin/hc", "attach", "t1"],
+        options: { stdin: "inherit", stdout: "inherit", stderr: "inherit" },
+      },
+    ]);
+    exit.resolve(status);
+    if (status === 0) await run;
+    else await expect(run).rejects.toThrow();
+    expect(calls.at(-1)).toBe("resume");
+  }
+});
+
+test("dashboard shutdown terminates and reaps the pending Herdr attachment before restoring the TTY", async () => {
+  const spawned = Promise.withResolvers<void>();
+  const exit = Promise.withResolvers<number>();
+  const events: string[] = [];
+  const jump = engineJumper(
+    {
+      isDestroyed: false,
+      suspend: () => events.push("suspend"),
+      resume: () => events.push("resume"),
+    },
+    async () => ["/bin/hc", "attach", "t1"],
+    () => {
+      spawned.resolve();
+      return {
+        exited: exit.promise,
+        kill: (signal) => {
+          events.push(String(signal));
+        },
+        unref: () => events.push("unref"),
+      };
+    },
+  );
+  const run = jump("hc:core-a/t1");
+  await spawned.promise;
+  const stopping = jump.stop().then(() => events.push("stopped"));
+  expect(events).toEqual(["suspend", "SIGTERM"]);
+  exit.resolve(143);
+  await Promise.all([run, stopping]);
+  expect(events).toEqual(["suspend", "SIGTERM", "resume", "stopped"]);
+});
+
+test("a parent-only signal during Herdr attachment restores the real TTY", async () => {
+  const program = `
+    import { createCliRenderer } from "@opentui/core";
+    import { engineJumper, onTerminalExit } from "./src/effect";
+    const renderer = await createCliRenderer({ exitSignals: [] });
+    const attach = engineJumper(renderer, async () => [process.argv.at(-1), "-c", ${JSON.stringify(
+      [
+        "import os, signal, time, tty",
+        "def stop(*_):",
+        "    os.write(1, b'attachment ended\\n')",
+        "    os._exit(0)",
+        "signal.signal(signal.SIGTERM, stop)",
+        "tty.setraw(0)",
+        "os.write(1, b'attachment ready\\n')",
+        "time.sleep(6)",
+      ].join("\n"),
+    )}]);
+    const unlisten = onTerminalExit(async () => {
+      await attach.stop();
+      renderer.destroy();
+      unlisten();
+    });
+    await attach("hc:fixture/t1");
+  `;
+  const monitor = `
+import os, pty, select, signal, subprocess, sys, termios, time
+master, slave = pty.openpty()
+before = termios.tcgetattr(slave)
+parent = subprocess.Popen(
+    [sys.argv[1], "-e", sys.argv[2], sys.executable],
+    stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+    env={"TERM": "xterm-256color", "PATH": "/usr/bin:/bin"},
+)
+output = b""
+def await_marker(marker):
+    global output
+    until = time.monotonic() + 4
+    while marker not in output and time.monotonic() < until:
+        if select.select([master], [], [], 0.05)[0]:
+            output += os.read(master, 4096)
+    assert marker in output, (marker, output)
+try:
+    await_marker(b"attachment ready")
+    assert not termios.tcgetattr(slave)[3] & termios.ICANON
+    parent.send_signal(signal.SIGTERM)
+    await_marker(b"attachment ended")
+    assert parent.wait(timeout=4) == 0, parent.stderr.read()
+    assert termios.tcgetattr(slave) == before
+finally:
+    if parent.poll() is None:
+        parent.kill()
+        parent.wait(timeout=4)
+    os.close(master)
+    os.close(slave)
+  `;
+  const child = Bun.spawn(
+    ["python3", "-c", monitor, process.execPath, program],
+    {
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [exit, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stderr).text(),
+  ]);
+  expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+}, 12000);
 
 test("an opener exists only with xdg-terminal-exec and settles at executable launch, not window exit", async () => {
   const rows = [

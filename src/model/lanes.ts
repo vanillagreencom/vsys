@@ -1,5 +1,7 @@
 import { basename, isAbsolute, resolve } from "node:path";
 import { scriptArgument } from "../collect/builds";
+import { managedTerminal } from "../collect/hc";
+import { processAncestors } from "../collect/procs";
 import type { CollectionConfig } from "../collect/settings";
 import {
   isPaneId,
@@ -22,7 +24,17 @@ import {
   windowTitle,
 } from "./naming";
 import { scopeMain } from "./scopes";
-import type { Capability, Group, Lane, Proc, ProcessRead } from "./types";
+import type {
+  Capability,
+  Group,
+  Lane,
+  LaneEngineTerminal,
+  LaneIdentity,
+  Proc,
+  ProcessRead,
+  Snapshot,
+  TerminalRow,
+} from "./types";
 
 /**
  * Whether a lane held no member read on its sample. A lane takes its main
@@ -212,7 +224,51 @@ export function ownPaneMark(
     : "unknown";
 }
 /** Alarmed scopes stay visible even when their slice is not watched. */
-export function lanes(
+export const laneRowKey = (lane: Lane): string => lane.rowKey ?? lane.id;
+
+function terminalKey(terminal: LaneEngineTerminal): string {
+  return `hc:${terminal.core}/${terminal.address}`;
+}
+
+export function agentRows(
+  snapshot: Pick<Snapshot, "lanes" | "agentRows" | "terminalRows">,
+): Lane[] {
+  if (!snapshot.terminalRows) return snapshot.agentRows ?? snapshot.lanes;
+  const rowsByGroup = new Map<string, TerminalRow[]>();
+  for (const terminal of snapshot.terminalRows) {
+    const rows = rowsByGroup.get(terminal.id);
+    if (rows) rows.push(terminal);
+    else rowsByGroup.set(terminal.id, [terminal]);
+  }
+  return snapshot.lanes.flatMap((lane) => {
+    const entries = rowsByGroup.get(lane.id) ?? [];
+    const rows = entries.map(({ identity, ...terminal }) => ({
+      ...lane,
+      ...identity,
+      ...terminal,
+    }));
+    const primary = lane.engine && terminalKey(lane.engine);
+    if (entries.some((row) => row.rowKey === primary)) return rows;
+    // An inherited claim can win elsewhere. Keep the physical scope under
+    // its own key without making an empty fallback a retained terminal row.
+    if (lane.rowKey === undefined) return [lane, ...rows];
+    const { rowKey: _, ...base } = lane;
+    return [base, ...rows];
+  });
+}
+
+function identityDifferences<T extends LaneIdentity>(
+  base: T,
+  next: T,
+): Partial<T> {
+  const differences: Partial<T> = {};
+  for (const key in next) {
+    if (next[key] !== base[key]) differences[key] = next[key];
+  }
+  return differences;
+}
+
+export function laneProjection(
   groups: Group[],
   procs: Proc[],
   c: CollectionConfig,
@@ -228,7 +284,7 @@ export function lanes(
   /** What the sample's probes found, which decides whether agents escape. */
   capabilities: Capability[] = [],
   processRead: ProcessRead = "complete",
-): Lane[] {
+): { lanes: Lane[]; terminalRows?: TerminalRow[] } {
   /** Every pane the read gave. Empty when no read answered. */
   const panes = tmux?.byId ?? new Map<string, PaneAddress>();
   /**
@@ -238,12 +294,17 @@ export function lanes(
   const socket = tmux?.socket ?? "";
   const own = tmux?.own ?? "";
   const result: Lane[] = [];
+  const projected = new Map<string, TerminalRow>();
   const compared = sliceCompared(capabilities);
   // An escaped agent is worth a lane, and so is every agent where there is no
   // slice to watch them in: each one is shown with its own group.
   const agentLane = (p: Proc) =>
     escaped(p, c, capabilities) || (!compared && p.tool !== null);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const engineClaim = (agent: Proc) =>
+    paneName(agent, c) === "" && paneSocket(agent) === ""
+      ? managedTerminal(agent.env)
+      : undefined;
   const descendants = (group: Group) =>
     groups.filter(
       (g) =>
@@ -307,20 +368,12 @@ export function lanes(
       if (!previous || path.length > priorPath.length)
         owners.set(p.pid, candidate);
     }
-  function lane(id: string, members: Proc[], group?: Group) {
-    if (!members.length && !group) return;
-    const memberIndex = new Map(members.map((p) => [p.pid, p]));
-    // A group whose every reported pid was read is whole, whatever else the
-    // walk missed. A pid missing from a complete walk exited between the reads.
-    const complete =
-      processRead === "complete" ||
-      (group !== undefined &&
-        descendants(group).every((g) => g.pids.every((pid) => byPid.has(pid))));
-    const main =
-      scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
-      members.find((p) => p.tool) ??
-      members[0];
-    const source = accountSource(main, members);
+  function identity(
+    id: string,
+    main: Proc | undefined,
+    source: ReturnType<typeof accountSource>,
+    group?: Group,
+  ): LaneIdentity {
     const tool = source?.agent.tool ?? "";
     const cwd = main?.cwd ?? "";
     const branch = main?.branch ?? "";
@@ -381,29 +434,7 @@ export function lanes(
     const handle = firstEnv(main, ["TMUX_PANE"]);
     const self = ownPaneMark(pane, own, elsewhere, panes, handle);
     const title = windowTitle(main, c);
-    const cgroup = group?.path ?? main?.group ?? id;
-    const cpu =
-      group?.cpuPercent ??
-      (complete &&
-      members.length > 0 &&
-      members.every((p) => p.cpuPercent !== null)
-        ? members.reduce((n, p) => n + (p.cpuPercent ?? 0), 0)
-        : null);
-    const builds: Record<string, number> = {};
-    for (const p of members)
-      if (p.build) builds[p.build] = (builds[p.build] ?? 0) + 1;
-    // A group-less lane's `cgroup` is the process's absolute kernel path, not
-    // one of vsys's own root-relative group paths, so effectiveMax() needs
-    // the group that absolute path resolves to first.
-    const capsGroup =
-      group ?? (main ? coveringGroup(groups, main.group) : null);
-    const caps = capsGroup
-      ? effectiveMax(groups, capsGroup.path)
-      : { max: null, known: false };
-    const ioPressure = group?.pressure.io?.some ?? null;
-    const memoryPressure = group?.pressure.memory?.some ?? null;
-    result.push({
-      id,
+    return {
       // No pane part: `%9` is a server-global tmux handle, not a name, and a
       // reader cannot tell which window it belongs to. It stays on the lane as
       // the handle it is. Nothing is appended to make a name unique either:
@@ -448,6 +479,48 @@ export function lanes(
       cwd,
       branch,
       tool,
+      ...jobserver(main, c.jobserverEnv),
+    };
+  }
+
+  function lane(id: string, members: Proc[], group?: Group) {
+    if (!members.length && !group) return;
+    const memberIndex = new Map(members.map((p) => [p.pid, p]));
+    // A group whose every reported pid was read is whole, whatever else the
+    // walk missed. A pid missing from a complete walk exited between the reads.
+    const complete =
+      processRead === "complete" ||
+      (group !== undefined &&
+        descendants(group).every((g) => g.pids.every((pid) => byPid.has(pid))));
+    const main =
+      scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
+      members.find((p) => p.tool) ??
+      members[0];
+    const source = accountSource(main, members);
+    const cgroup = group?.path ?? main?.group ?? id;
+    const cpu =
+      group?.cpuPercent ??
+      (complete &&
+      members.length > 0 &&
+      members.every((p) => p.cpuPercent !== null)
+        ? members.reduce((n, p) => n + (p.cpuPercent ?? 0), 0)
+        : null);
+    const builds: Record<string, number> = {};
+    for (const p of members)
+      if (p.build) builds[p.build] = (builds[p.build] ?? 0) + 1;
+    // A group-less lane's `cgroup` is the process's absolute kernel path, not
+    // one of vsys's own root-relative group paths, so effectiveMax() needs
+    // the group that absolute path resolves to first.
+    const capsGroup =
+      group ?? (main ? coveringGroup(groups, main.group) : null);
+    const caps = capsGroup
+      ? effectiveMax(groups, capsGroup.path)
+      : { max: null, known: false };
+    const ioPressure = group?.pressure.io?.some ?? null;
+    const memoryPressure = group?.pressure.memory?.some ?? null;
+    const row: Lane = {
+      id,
+      ...identity(id, main, source, group),
       cgroup,
       mainPid: main?.pid ?? 0,
       pids: members.map((p) => p.pid),
@@ -488,7 +561,6 @@ export function lanes(
       memoryMax: caps.max,
       memoryMaxKnown: caps.known,
       cpuWeight: group?.weight ?? null,
-      ...jobserver(main, c.jobserverEnv),
       age:
         complete && members.length
           ? Math.max(0, ...members.map((p) => p.age))
@@ -510,30 +582,64 @@ export function lanes(
       dangerous: capsGroup
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
-    });
+    };
+    return { row, agent: source?.agent };
   }
-  for (const candidate of candidates)
-    lane(
-      candidate.id,
-      candidate.members.filter((p) => owners.get(p.pid) === candidate),
-      candidate.group,
+  for (const candidate of candidates) {
+    const members = candidate.members.filter(
+      (p) => owners.get(p.pid) === candidate,
     );
-  return result;
+    const physical = lane(candidate.id, members, candidate.group);
+    if (!physical) continue;
+    const { row: base, agent: primary } = physical;
+    result.push(base);
+    if (base.pane !== "") continue;
+    const primaryTerminal = primary?.tool ? engineClaim(primary) : undefined;
+    if (primaryTerminal) base.engine = primaryTerminal;
+    for (const agent of members) {
+      if (!agent.tool) continue;
+      const terminal = engineClaim(agent);
+      if (!terminal) continue;
+      const key = terminalKey(terminal);
+      const previous = projected.get(key);
+      if (
+        !previous ||
+        candidate.id < previous.id ||
+        (candidate.id === previous.id && agent.pid < previous.mainPid)
+      ) {
+        const selected = identity(
+          candidate.id,
+          agent,
+          accountSource(agent, [agent]),
+          candidate.group,
+        );
+        projected.set(key, {
+          id: candidate.id,
+          engine: terminal,
+          rowKey: key,
+          mainPid: agent.pid,
+          identity: identityDifferences(base, selected),
+        });
+      }
+    }
+  }
+  for (const lane of result) {
+    if (!lane.engine) continue;
+    const key = terminalKey(lane.engine);
+    if (projected.get(key)?.id === lane.id) lane.rowKey = key;
+    else delete lane.engine;
+  }
+  return projected.size
+    ? { lanes: result, terminalRows: [...projected.values()] }
+    : { lanes: result };
+}
+
+export function lanes(...args: Parameters<typeof laneProjection>): Lane[] {
+  return laneProjection(...args).lanes;
 }
 /** Parent IDs can disappear between samples; cycles terminate explicitly. */
 export function parentChain(proc: Proc, all: Proc[]): Proc[] {
-  const byPid = new Map(all.map((p) => [p.pid, p]));
-  const seen = new Set([proc.pid]);
-  const result: Proc[] = [];
-  let parent = byPid.get(proc.ppid);
-  let child = proc;
-  while (parent && parent.start <= child.start && !seen.has(parent.pid)) {
-    result.push(parent);
-    seen.add(parent.pid);
-    child = parent;
-    parent = byPid.get(parent.ppid);
-  }
-  return result;
+  return [...processAncestors(proc, new Map(all.map((p) => [p.pid, p])))];
 }
 /** Ancestor paths keep each subtree contiguous even after PID reuse. */
 export function processTree(procs: Proc[]): { proc: Proc; depth: number }[] {

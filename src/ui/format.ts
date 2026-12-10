@@ -1,4 +1,5 @@
 import type { Config } from "../config/config";
+import { laneRowKey } from "../model/lanes";
 import { accountSource } from "../model/naming";
 import type { Lane, Proc } from "../model/types";
 
@@ -124,13 +125,14 @@ export function sortLanes(
   return [...lanes].sort((a, b) => {
     const x = value(a);
     const y = value(b);
-    if (x === null) return y === null ? 0 : 1;
+    const tie = () => laneRowKey(a).localeCompare(laneRowKey(b));
+    if (x === null) return y === null ? tie() : 1;
     if (y === null) return -1;
     const compare =
       typeof x === "number" && typeof y === "number"
         ? x - y
         : String(x).localeCompare(String(y));
-    return (descending ? -compare : compare) || a.id.localeCompare(b.id);
+    return (descending ? -compare : compare) || tie();
   });
 }
 /** Place samples by elapsed time, leaving collection gaps visible. */
