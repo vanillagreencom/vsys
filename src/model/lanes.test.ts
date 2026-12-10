@@ -85,7 +85,7 @@ test("managed rows with the same local address on different cores select indepen
   }
 });
 
-test("a tmux member keeps the physical scope row in either member order", () => {
+test("the physical row's pane takes precedence over Herdr in either member order", () => {
   const tmux = "/tmp/tmux/test,999,0";
   const tmuxWorker = processSnapshot({
     env: {
@@ -102,14 +102,26 @@ test("a tmux member keeps the physical scope row in either member order", () => 
     new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
     serverPart(tmux),
   );
-  for (const [main, member, pane] of [
-    [
-      tmuxWorker,
-      herdrWorker,
-      { pane: "%1", address: "dev:0.1", window: "dev" },
-    ],
-    [herdrWorker, tmuxWorker, { pane: "", address: "", window: "" }],
-  ] as const) {
+  for (const { main, member, pane, engine, key } of [
+    {
+      main: tmuxWorker,
+      member: herdrWorker,
+      pane: { pane: "%1", address: "dev:0.1", window: "dev" },
+      engine: undefined,
+      key: "agents.slice/a.scope",
+    },
+    ...[
+      tmuxWorker.env,
+      { TMUX_PANE: "%1", AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+      { TMUX: tmux, AGENT_RUNTIME_TERMINAL: "core-a/t1" },
+    ].map((env) => ({
+      main: herdrWorker,
+      member: { ...tmuxWorker, env },
+      pane: { pane: "", address: "", window: "" },
+      engine: { core: "core-a", address: "t2" },
+      key: "hc:core-a/t2",
+    })),
+  ]) {
     const child = { ...member, ppid: main.pid };
     for (const members of [
       [child, main],
@@ -118,11 +130,13 @@ test("a tmux member keeps the physical scope row in either member order", () => 
       const pids = members.map((member) => member.pid);
       const scope = groupSnapshot({ pids, cpuPercent: 18 });
       const sample = laneProjection([scope], members, defaults(), 1, panes);
-      const rows = agentRows(sample);
-      expect(rows).toEqual(sample.lanes);
-      expect(rows).toHaveLength(1);
-      const row = present(rows[0], "the physical scope row");
-      expect(laneRowKey(row)).toBe(scope.path);
+      const rows = agentRows(sample).filter(
+        (row) => row.pane !== "" || row.engine !== undefined,
+      );
+      expect(rows.map(laneRowKey)).toEqual([key]);
+      expect(sample.lanes).toHaveLength(1);
+      const row = present(rows[0], "the selectable agent row");
+      expect(row.engine).toEqual(engine);
       expect(row).toMatchObject({
         ...pane,
         cgroup: scope.path,
@@ -131,8 +145,6 @@ test("a tmux member keeps the physical scope row in either member order", () => 
         cpu: 18,
         rss: main.rss + child.rss,
       });
-      expect(row.engine).toBeUndefined();
-      expect(sample.terminalRows).toBeUndefined();
     }
   }
 });

@@ -302,7 +302,9 @@ export function laneProjection(
     escaped(p, c, capabilities) || (!compared && p.tool !== null);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const engineClaim = (agent: Proc) =>
-    paneSocket(agent) === "" ? managedTerminal(agent.env) : undefined;
+    paneName(agent, c) === "" && paneSocket(agent) === ""
+      ? managedTerminal(agent.env)
+      : undefined;
   const descendants = (group: Group) =>
     groups.filter(
       (g) =>
@@ -591,7 +593,7 @@ export function laneProjection(
     if (!physical) continue;
     const { row: base, agent: primary } = physical;
     result.push(base);
-    if (members.some((member) => paneName(member, c) !== "")) continue;
+    if (base.pane !== "") continue;
     const primaryTerminal = primary?.tool ? engineClaim(primary) : undefined;
     if (primaryTerminal) base.engine = primaryTerminal;
     for (const agent of members) {
