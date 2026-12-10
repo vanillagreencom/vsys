@@ -365,7 +365,7 @@ export interface LaneEngineTerminal {
 
 /** An on-demand terminal reading, kept out of snapshots and exports. */
 export type EngineDetail =
-  | { kind: "proved"; name: string; lines: string[] }
+  | { kind: "proved"; name: string; title?: string; lines: string[] }
   | { kind: "identity"; reason: string };
 
 export interface Lane {
