@@ -396,38 +396,24 @@ export function Agent({
     target: string;
     detail: EngineDetail;
   } | null>(null);
-  const engineRequest = useRef<symbol | null>(null);
   const engineDetail =
     engineReading?.target === engineTarget ? engineReading.detail : null;
   const engineJump = engineDetail?.kind === "proved" ? onEngineJump : undefined;
-  // Closing detail, pinning or replacing the process ends the read's lifetime.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the target and reader delimit the read's lifetime
+  // The reply belongs to this live detail and process instance.
   useEffect(() => {
     setEngineReading(null);
-    return () => {
-      engineRequest.current = null;
-    };
-  }, [engineTarget, onEngineDetail]);
-  // A sample refreshes the open detail without replacing a pending read.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: sample time is the refresh trigger
-  useEffect(() => {
-    if (
-      engineTarget === null ||
-      !onEngineDetail ||
-      engineRequest.current !== null
-    )
-      return;
-    const request = Symbol();
-    engineRequest.current = request;
+    if (engineTarget === null || !onEngineDetail) return;
+    let current = true;
     const finish = (detail: EngineDetail) => {
-      if (engineRequest.current !== request) return;
-      engineRequest.current = null;
-      setEngineReading({ target: engineTarget, detail });
+      if (current) setEngineReading({ target: engineTarget, detail });
     };
     void onEngineDetail(rowKey, lane.id).then(finish, (error: unknown) =>
       finish({ kind: "identity", reason: errorText(error) }),
     );
-  }, [engineTarget, onEngineDetail, rowKey, lane.id, snapshot.time]);
+    return () => {
+      current = false;
+    };
+  }, [engineTarget, onEngineDetail, rowKey, lane.id]);
   const switches = onSwitch !== undefined && !lane.elsewhere;
   const server = paneSocket(proc);
   // An attach goes by socket path, and a stopped server's path may be served

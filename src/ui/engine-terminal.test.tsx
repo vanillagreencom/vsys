@@ -265,20 +265,19 @@ test("an agent in tmux keeps its pane capture and switch when its launcher expor
       "moves this terminal to review:1.1",
     );
     await t.press("enter");
-    expect(calls).toEqual(["capture %9", "switch %9"]);
+    await t.update({ ...s, time: 2000 });
+    expect(calls).toEqual(["capture %9", "switch %9", "capture %9"]);
   } finally {
     await t.close();
   }
 });
 
-test("an identity-only answer clears the terminal name and screen until a later refresh succeeds", async () => {
+test("a reopened detail shows the latest identity-only answer without the previous name and screen", async () => {
   const s = sharedSnapshot();
   const reason = "Herdr does not have terminal t89d";
   const replies: EngineDetail[] = [
-    { kind: "identity", reason },
     { kind: "proved", name: terminalName, lines: ["FIRST TERMINAL SCREEN"] },
     { kind: "identity", reason },
-    { kind: "proved", name: "New name", lines: ["LATEST TERMINAL SCREEN"] },
   ];
   let reads = 0;
   const t = await mount(s, defaults(), viewport, {
@@ -292,28 +291,31 @@ test("an identity-only answer clears the terminal name and screen until a later 
     expect(reads).toBe(0);
     await t.press("enter");
     expect(reads).toBe(1);
-    expect(t.frame()).toContain(reason);
+    expect(t.frame()).toContain(terminalName);
     await openTerminal(t);
     expect(reads).toBe(1);
     expect(t.frame()).toContain(coreA);
     expect(t.frame()).toContain(address);
-    expect(t.frame()).not.toContain("Go to terminal");
-    await t.update({ ...s, time: 2000 });
-    expect(t.frame()).toContain(terminalName);
     expect(t.frame()).toContain("FIRST TERMINAL SCREEN");
     expect(t.frame()).toContain("Go to terminal");
-    await t.update({ ...s, time: 3000 });
+    await t.update({ ...s, time: 2000 });
+    expect(reads).toBe(1);
+    expect(t.frame()).toContain("FIRST TERMINAL SCREEN");
+
+    await t.press("escape");
+    expect(selectedRow(t.frame())).toContain("4201");
+    await t.press("enter");
+    expect(reads).toBe(2);
     expect(t.frame()).toContain(reason);
+    await openTerminal(t);
+    await t.update({ ...s, time: 3000 });
+    expect(reads).toBe(2);
+    expect(t.frame()).toContain(reason);
+    expect(t.frame()).toContain(coreA);
+    expect(t.frame()).toContain(address);
     expect(t.frame()).not.toContain(terminalName);
     expect(t.frame()).not.toContain("FIRST TERMINAL SCREEN");
     expect(t.frame()).not.toContain("Go to terminal");
-    await t.update({ ...s, time: 4000 });
-    expect(t.frame()).toContain("New name");
-    expect(t.frame()).toContain("LATEST TERMINAL SCREEN");
-    expect(t.frame()).not.toContain(reason);
-    await t.press("escape");
-    expect(selectedRow(t.frame())).toContain("4201");
-    expect(t.frame()).not.toContain("New name");
   } finally {
     await t.close();
   }
@@ -375,12 +377,15 @@ test("engine detail and jump follow the live row and discard replies after a row
     expect(ops[2]).toEqual(["jump", keyB, scope]);
 
     await t.update({ ...s, time: 2000 });
-    expect(ops[3]).toEqual(["detail", keyB, scope]);
+    expect(ops).toHaveLength(3);
     await t.press("p");
     expect(t.frame()).toContain("◆");
     expect(t.frame()).not.toContain("B worker");
     expect(t.frame()).not.toContain("LIVE SCREEN B");
     expect(t.frame()).not.toContain("Go to terminal");
+    await t.press("p");
+    expect(ops[3]).toEqual(["detail", keyB, scope]);
+    await t.press("p");
     await act(async () =>
       pendingAtPin.resolve({
         kind: "proved",
