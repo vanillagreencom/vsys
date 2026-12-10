@@ -87,6 +87,7 @@ function metadata(text: string, address: string) {
         : undefined,
     created,
     name: typeof row.name === "string" ? safe(row.name) : "",
+    title: typeof row.title === "string" ? row.title : "",
   };
 }
 
@@ -319,7 +320,13 @@ export class EngineReader {
           throw new TerminalRefusal(
             "Herdr replaced this terminal during capture",
           );
-        return { kind: "proved", name: after.name, lines: paneLines(screen) };
+        const title = safe(after.title).trim();
+        return {
+          kind: "proved",
+          name: after.name,
+          ...(title ? { title } : {}),
+          lines: paneLines(screen),
+        };
       });
     } catch (error) {
       request.closed.throwIfAborted();

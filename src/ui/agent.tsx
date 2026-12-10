@@ -143,17 +143,19 @@ export function AgentIdentity({
   lane,
   snapshot,
   config: c,
-  engineName,
+  engineDetail,
 }: {
   lane: Lane;
   snapshot: Snapshot;
   config: Config;
-  engineName?: string;
+  engineDetail?: Extract<EngineDetail, { kind: "proved" }>;
 }) {
   const procs = new Map(snapshot.procs.map((p) => [p.pid, p]));
   const proc = procs.get(lane.mainPid);
   const account = accountText(lane, procs);
   const badge = laneBadge(lane, c);
+  const engineName = engineDetail?.name;
+  const engineTitle = engineName ? undefined : engineDetail?.title;
   return (
     <>
       <Line height={1} flexShrink={0} truncate>
@@ -193,15 +195,21 @@ export function AgentIdentity({
         )}
       </Line>
       {lane.engine && !lane.pane && (
-        <Field
-          label="Terminal"
-          value={
-            engineName
-              ? `${lane.engine.address} · ${engineName}`
-              : lane.engine.address
-          }
-          wrap
-        />
+        <>
+          <Field
+            label="Terminal"
+            value={
+              engineName
+                ? `${lane.engine.address} · ${engineName}`
+                : lane.engine.address
+            }
+            width={engineTitle ? 16 : undefined}
+            wrap
+          />
+          {engineTitle && (
+            <Field label="Terminal title" value={engineTitle} width={16} wrap />
+          )}
+        </>
       )}
     </>
   );
@@ -398,7 +406,9 @@ export function Agent({
   } | null>(null);
   const engineDetail =
     engineReading?.target === engineTarget ? engineReading.detail : null;
-  const engineJump = engineDetail?.kind === "proved" ? onEngineJump : undefined;
+  const verifiedEngine =
+    engineDetail?.kind === "proved" ? engineDetail : undefined;
+  const engineJump = verifiedEngine ? onEngineJump : undefined;
   // The reply belongs to this live detail and process instance.
   useEffect(() => {
     setEngineReading(null);
@@ -733,9 +743,7 @@ export function Agent({
           lane={lane}
           snapshot={snapshot}
           config={c}
-          engineName={
-            engineDetail?.kind === "proved" ? engineDetail.name : undefined
-          }
+          engineDetail={verifiedEngine}
         />
         {!terminalOpen && engineDetail?.kind === "identity" && (
           <Empty text={safe(engineDetail.reason)} />

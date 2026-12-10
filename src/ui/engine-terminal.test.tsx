@@ -1,11 +1,17 @@
 import { expect, test } from "bun:test";
+import { join } from "node:path";
 import { act } from "react";
-import { engineAbsent } from "../collect/hc";
+import { EngineReader, engineAbsent } from "../collect/hc";
 import { defaults } from "../config/config";
 import type { LaneCommand } from "../model/actions";
 import { agentRows, laneProjection } from "../model/lanes";
 import type { Capability, EngineDetail, Snapshot } from "../model/types";
-import { emptySnapshot, groupSnapshot, processSnapshot } from "../test/fixture";
+import {
+  emptySnapshot,
+  fixture,
+  groupSnapshot,
+  processSnapshot,
+} from "../test/fixture";
 import { mount, selectedRow } from "../test/harness";
 import { present } from "../test/present";
 import { findLanes } from "./agents";
@@ -271,6 +277,99 @@ test("an agent in tmux keeps its pane capture and switch when its launcher expor
     await t.close();
   }
 });
+
+test.each([
+  ["default launch title", null, address, true],
+  [
+    "explicit terminal name",
+    terminalName,
+    `${address} · ${terminalName}`,
+    false,
+  ],
+] as const)(
+  "Agents shows the verified Herdr %s",
+  async (_, name, terminal, showsTitle) => {
+    // A default agent-runtime Codex launch on Herdr 0.1.23 set the worktree
+    // title, while hc get returned null for its explicit name.
+    const title = "review-worker";
+    const snapshot = sharedSnapshot();
+    const agent = present(snapshot.procs[0], "review worker");
+    const kernel = fixture();
+    try {
+      kernel.proc(process.pid, "app.slice", {
+        comm: "vsys",
+        command: ["/bin/vsys"],
+      });
+      const stat = Array.from({ length: 22 }, () => "0");
+      stat[0] = "S";
+      stat[1] = String(agent.ppid);
+      stat[2] = String(agent.pid);
+      stat[4] = String(agent.tty);
+      stat[5] = String(agent.pid);
+      stat[17] = "1";
+      stat[19] = String(agent.start);
+      kernel.write(
+        join(kernel.config.procRoot, String(agent.pid), "stat"),
+        `${agent.pid} (worker) ${stat.join(" ")}`,
+      );
+
+      const replies = {
+        server: { core: { id: coreA } },
+        get: {
+          address,
+          created_ms: 40,
+          foreground: { pid: agent.pid },
+          name,
+          screen: "exact",
+          state: "live",
+          title,
+        },
+        read: { text: "Review worker ready." },
+      };
+      const reader = new EngineReader(
+        async ([, command]) => {
+          if (command !== "server" && command !== "get" && command !== "read")
+            throw new Error("Unexpected Herdr request");
+          return {
+            out: JSON.stringify(replies[command]),
+            status: 0,
+            error: "",
+            timedOut: false,
+          };
+        },
+        () => "/bin/hc",
+        {},
+      );
+      const detail = await reader.detail({
+        target: { address, core: coreA },
+        agent,
+        procRoot: kernel.config.procRoot,
+        closed: new AbortController().signal,
+        readCore: async () => true,
+      });
+      if (detail.kind !== "proved") throw new Error(detail.reason);
+      const t = await mount(snapshot, defaults(), viewport, {
+        onEngineDetail: async () => detail,
+      });
+      try {
+        await t.press("2");
+        await t.press("enter");
+        await t.settle();
+        const fields = t
+          .frame()
+          .split("\n")
+          .map((line) => line.trim().replace(/ {2,}/g, " "));
+        expect(fields).toContain(`Terminal ${terminal}`);
+        if (showsTitle) expect(fields).toContain(`Terminal title ${title}`);
+        else expect(fields).not.toContain(`Terminal title ${title}`);
+      } finally {
+        await t.close();
+      }
+    } finally {
+      kernel.cleanup();
+    }
+  },
+);
 
 test("a reopened detail shows the latest identity-only answer without the previous name and screen", async () => {
   const s = sharedSnapshot();
