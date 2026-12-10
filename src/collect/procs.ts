@@ -489,7 +489,6 @@ export class ProcessCollector implements ProcessSource {
       // to narrow.
       "TMUX_PANE",
       "AGENT_RUNTIME_TERMINAL",
-      "HC_TERMINAL_ID",
       c.laneEnv,
       ...c.capMarkers,
       ...c.jobserverEnv,

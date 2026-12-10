@@ -361,11 +361,12 @@ export interface System {
 export interface LaneEngineTerminal {
   core: string;
   address: string;
-  name?: string;
-  status: "ready" | "own" | "unverified" | "other-core" | "unavailable";
-  /** The selected agent instance proved by the sample. */
-  agent?: { pid: number; start: number };
 }
+
+/** An on-demand terminal reading, kept out of snapshots and exports. */
+export type EngineDetail =
+  | { kind: "proved"; name: string; lines: string[] }
+  | { kind: "identity"; reason: string };
 
 export interface Lane {
   /** The cgroup key used for accounting, history and system actions. */

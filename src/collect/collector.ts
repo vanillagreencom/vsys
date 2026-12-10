@@ -2,8 +2,8 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { agentToolsPath, loadAgentTools } from "../config/agent-tools";
 import { AlertEngine } from "../model/alerts";
-import { agentRows, laneProjection, laneRowKey } from "../model/lanes";
-import type { Capability, Snapshot } from "../model/types";
+import { laneProjection } from "../model/lanes";
+import type { Capability, EngineDetail, Snapshot } from "../model/types";
 import { processesUnread } from "../model/verdict";
 import { type FinishedScrubMemory, StorageCollector } from "./btrfs";
 import {
@@ -299,18 +299,30 @@ export class Collector {
   }
   private engineTarget(key: string, laneId?: string) {
     const latest = this.previous;
-    const lane =
-      latest &&
-      (laneId === undefined ? latest.lanes : agentRows(latest)).find(
-        (lane) =>
-          laneRowKey(lane) === key &&
-          (laneId === undefined || lane.id === laneId),
-      );
-    const terminal = lane?.engine;
-    const agent = terminal?.agent;
-    if (!this.herdr || terminal?.status !== "ready" || !agent)
-      throw new Error("This lane has no verified live Herdr terminal");
-    return { reader: this.herdr, terminal, agent };
+    const row = latest?.terminalRows?.find(
+      (row) =>
+        row.rowKey === key && (laneId === undefined || row.id === laneId),
+    );
+    const agent = latest?.procs.find((proc) => proc.pid === row?.mainPid);
+    if (!row || !agent) return;
+    return {
+      id: row.id,
+      request: {
+        target: row.engine,
+        agent,
+        procRoot: this.config.procRoot,
+        closed: this.controller.signal,
+        readCore: this.readHerdrCore,
+      },
+    };
+  }
+  private sameEngineAgent(
+    key: string,
+    before: NonNullable<ReturnType<Collector["engineTarget"]>>,
+  ): boolean {
+    const after = this.engineTarget(key, before.id)?.request.agent;
+    const agent = before.request.agent;
+    return after?.pid === agent.pid && after.start === agent.start;
   }
   private pendingHerdrCore?: Promise<boolean>;
   private readHerdrCore = async (signal: AbortSignal) => {
@@ -342,29 +354,26 @@ export class Collector {
       );
     });
   };
-  async captureEngine(key: string, laneId?: string): Promise<string[]> {
-    const { reader, terminal, agent } = this.engineTarget(key, laneId);
-    return reader.capture(
-      terminal,
-      agent,
-      this.config.procRoot,
-      this.controller.signal,
-      this.readHerdrCore,
-    );
+  async readEngineDetail(key: string, laneId?: string): Promise<EngineDetail> {
+    const target = this.engineTarget(key, laneId);
+    if (!target || !this.herdr)
+      return { kind: "identity", reason: "This lane has no live Herdr claim" };
+    const detail = await this.herdr.detail(target.request);
+    return this.sameEngineAgent(key, target)
+      ? detail
+      : { kind: "identity", reason: "The agent changed during the Herdr read" };
   }
   async engineAttachCommand(key: string, laneId?: string): Promise<string[]> {
-    const { reader, terminal, agent } = this.engineTarget(key, laneId);
-    return reader.attachCommand(
-      terminal,
-      agent,
-      this.config.procRoot,
-      this.controller.signal,
-      this.readHerdrCore,
-    );
+    const target = this.engineTarget(key, laneId);
+    if (!target || !this.herdr)
+      throw new Error("This lane has no live Herdr claim");
+    const command = await this.herdr.attachCommand(target.request);
+    if (!this.sameEngineAgent(key, target))
+      throw new Error("The agent changed before the Herdr jump");
+    return command;
   }
   close(): void {
     this.controller.abort();
-    this.herdr?.close();
     this.processes.close();
     this.storage.close();
   }
@@ -423,13 +432,6 @@ export class Collector {
     if (!processesUnread(processes))
       this.agentScratch = agentScratchDirs(procs);
     mark("processes");
-    const herdr = this.herdr
-      ? await this.herdr.sample(processes, this.controller.signal)
-      : engineAbsent;
-    for (const error of herdr.errors ?? [])
-      r.error(error.source, error.message);
-    this.controller.signal.throwIfAborted();
-    mark("hc");
     const storage = await this.storage.collect(
       r,
       c,
@@ -508,7 +510,7 @@ export class Collector {
         cap.id === "io-stat" ? probeIoStat(c, groups, cap) : cap,
       ),
       probeAgentSlice(c, groups, this.units),
-      herdr.capability,
+      this.herdr?.capability(processes) ?? engineAbsent,
     ];
     const s: Snapshot = {
       capabilities,
@@ -527,7 +529,6 @@ export class Collector {
         panes,
         capabilities,
         processes.processRead,
-        herdr,
       ),
       alerts: [],
       errors: r.errors,

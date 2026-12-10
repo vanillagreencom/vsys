@@ -1,11 +1,6 @@
 import { basename, isAbsolute, resolve } from "node:path";
 import { scriptArgument } from "../collect/builds";
-import {
-  type EngineReading,
-  localTerminal,
-  managedTerminal,
-  sampledTerminalTty,
-} from "../collect/hc";
+import { managedTerminal } from "../collect/hc";
 import { processAncestors } from "../collect/procs";
 import type { CollectionConfig } from "../collect/settings";
 import {
@@ -33,6 +28,7 @@ import type {
   Capability,
   Group,
   Lane,
+  LaneEngineTerminal,
   LaneIdentity,
   Proc,
   ProcessRead,
@@ -230,7 +226,7 @@ export function ownPaneMark(
 /** Alarmed scopes stay visible even when their slice is not watched. */
 export const laneRowKey = (lane: Lane): string => lane.rowKey ?? lane.id;
 
-function terminalKey(terminal: { core: string; address: string }): string {
+function terminalKey(terminal: LaneEngineTerminal): string {
   return `hc:${terminal.core}/${terminal.address}`;
 }
 
@@ -288,7 +284,6 @@ export function laneProjection(
   /** What the sample's probes found, which decides whether agents escape. */
   capabilities: Capability[] = [],
   processRead: ProcessRead = "complete",
-  engine?: EngineReading,
 ): { lanes: Lane[]; terminalRows?: TerminalRow[] } {
   /** Every pane the read gave. Empty when no read answered. */
   const panes = tmux?.byId ?? new Map<string, PaneAddress>();
@@ -299,7 +294,6 @@ export function laneProjection(
   const socket = tmux?.socket ?? "";
   const own = tmux?.own ?? "";
   const result: Lane[] = [];
-  const managedRows = new Map<string, Lane>();
   const projected = new Map<string, TerminalRow>();
   const compared = sliceCompared(capabilities);
   // An escaped agent is worth a lane, and so is every agent where there is no
@@ -307,6 +301,10 @@ export function laneProjection(
   const agentLane = (p: Proc) =>
     escaped(p, c, capabilities) || (!compared && p.tool !== null);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const engineClaim = (agent: Proc) =>
+    paneName(agent, c) || paneSocket(agent)
+      ? undefined
+      : managedTerminal(agent.env);
   const descendants = (group: Group) =>
     groups.filter(
       (g) =>
@@ -370,37 +368,6 @@ export function laneProjection(
       if (!previous || path.length > priorPath.length)
         owners.set(p.pid, candidate);
     }
-  function terminalFor(agent: Proc): Lane["engine"] {
-    const managed = managedTerminal(agent.env);
-    const address = managed?.address ?? localTerminal(agent.env);
-    const core = managed?.core ?? engine?.core;
-    if (!address) return;
-    const info =
-      core === engine?.core ? engine?.terminals.get(address) : undefined;
-    const tty =
-      core && info ? sampledTerminalTty(agent, info, core, byPid) : undefined;
-    if (!core || (!managed && tty === undefined))
-      return {
-        core: "",
-        address,
-        status: engine?.core ? "unverified" : "unavailable",
-      };
-    const own =
-      core === engine?.core &&
-      (engine.own === address || (tty !== undefined && tty === engine.ownTty));
-    if (own) return { core, address, status: "own" };
-    if (!engine?.core) return { core, address, status: "unavailable" };
-    if (engine.core !== core) return { core, address, status: "other-core" };
-    if (tty === undefined || engine.ownTty === undefined)
-      return { core, address, status: "unverified" };
-    return {
-      core,
-      address,
-      status: "ready",
-      agent: { pid: agent.pid, start: agent.start },
-      ...(info?.name === undefined ? {} : { name: info.name }),
-    };
-  }
   function identity(
     id: string,
     main: Proc | undefined,
@@ -532,8 +499,7 @@ export function laneProjection(
     const source = accountSource(main, members);
     const tool = source?.agent.tool ?? "";
     const agent = tool ? source?.agent : undefined;
-    const managed = agent && managedTerminal(agent.env);
-    const terminal = agent && terminalFor(agent);
+    const terminal = agent && engineClaim(agent);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
       group?.cpuPercent ??
@@ -621,17 +587,7 @@ export function laneProjection(
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
     };
-    return { row, managed };
-  }
-  function takesKey(
-    row: Pick<Lane, "id" | "engine">,
-    previous: Pick<Lane, "id" | "engine"> | undefined,
-  ): boolean {
-    return (
-      !previous ||
-      (row.engine?.status === "ready" && previous.engine?.status !== "ready") ||
-      (row.engine?.status === previous.engine?.status && row.id < previous.id)
-    );
+    return row;
   }
   for (const candidate of candidates) {
     const members = candidate.members.filter(
@@ -639,29 +595,18 @@ export function laneProjection(
     );
     const base = lane(candidate.id, members, candidate.group);
     if (!base) continue;
-    result.push(base.row);
-    if (base.managed) {
-      const key = terminalKey(base.managed);
-      const previous = managedRows.get(key);
-      if (takesKey(base.row, previous)) {
-        if (previous) delete previous.rowKey;
-        base.row.rowKey = key;
-        managedRows.set(key, base.row);
-      }
-    }
+    result.push(base);
     for (const agent of members) {
       if (!agent.tool) continue;
-      const terminal = terminalFor(agent);
-      // Bare addresses name a row only after live process evidence identifies
-      // their core. A managed claim provides that identity before proof.
-      if (
-        !terminal ||
-        (!managedTerminal(agent.env) && terminal.status !== "ready")
-      )
-        continue;
+      const terminal = engineClaim(agent);
+      if (!terminal) continue;
       const key = terminalKey(terminal);
-      const row = { id: candidate.id, engine: terminal };
-      if (takesKey(row, projected.get(key))) {
+      const previous = projected.get(key);
+      if (
+        !previous ||
+        candidate.id < previous.id ||
+        (candidate.id === previous.id && agent.pid < previous.mainPid)
+      ) {
         const selected = identity(
           candidate.id,
           agent,
@@ -669,13 +614,20 @@ export function laneProjection(
           candidate.group,
         );
         projected.set(key, {
-          ...row,
+          id: candidate.id,
+          engine: terminal,
           rowKey: key,
           mainPid: agent.pid,
-          identity: identityDifferences(base.row, selected),
+          identity: identityDifferences(base, selected),
         });
       }
     }
+  }
+  for (const lane of result) {
+    if (!lane.engine) continue;
+    const key = terminalKey(lane.engine);
+    if (projected.get(key)?.id === lane.id) lane.rowKey = key;
+    else delete lane.engine;
   }
   return projected.size
     ? { lanes: result, terminalRows: [...projected.values()] }

@@ -27,14 +27,14 @@ import {
   validate,
 } from "./config/config";
 import { notifiable, notify } from "./model/alerts";
-import type { Snapshot } from "./model/types";
+import type { EngineDetail, Snapshot } from "./model/types";
 import type { History } from "./store/history";
 
 interface Source {
   sample(): Promise<Snapshot>;
   /** Absent from a source that reads no processes, as a test's own is. */
   openFiles?(pids: number[], dirs: string[]): Promise<OpenFiles>;
-  captureEngine?(rowKey: string, laneId?: string): Promise<string[]>;
+  readEngineDetail?(rowKey: string, laneId?: string): Promise<EngineDetail>;
   engineAttachCommand?(rowKey: string, laneId?: string): Promise<string[]>;
   close?(): void;
   /** Readings measured since vsys started, handed to the replacement source. */
@@ -200,14 +200,20 @@ export class Session {
       return Promise.reject(new Error("This source reads no processes"));
     return this.source.openFiles(pids, dirs);
   }
-  async captureEngine(rowKey: string, laneId?: string): Promise<string[]> {
+  async readEngineDetail(
+    rowKey: string,
+    laneId?: string,
+  ): Promise<EngineDetail> {
     const source = this.source;
-    if (!source.captureEngine || this.stopped || this.applying)
-      throw new Error("No live Herdr capture is available");
-    const lines = await source.captureEngine(rowKey, laneId);
+    if (!source.readEngineDetail || this.stopped || this.applying)
+      return { kind: "identity", reason: "No live Herdr detail is available" };
+    const detail = await source.readEngineDetail(rowKey, laneId);
     if (source !== this.source || this.stopped || this.applying)
-      throw new Error("The live source changed during Herdr capture");
-    return lines;
+      return {
+        kind: "identity",
+        reason: "The live source changed during the Herdr read",
+      };
+    return detail;
   }
   async engineAttachCommand(
     rowKey: string,

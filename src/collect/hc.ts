@@ -1,30 +1,29 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { safe } from "../model/export";
-import type { Capability, Proc, SourceError } from "../model/types";
+import type {
+  Capability,
+  EngineDetail,
+  LaneEngineTerminal,
+  Proc,
+} from "../model/types";
 import { spawnText } from "./io";
 import {
   isProcessParent,
   isRunningHerdrCore,
   type ProcessReading,
   parseStat,
-  processAncestors,
 } from "./procs";
 import { paneLines } from "./tmux";
-
-export interface TerminalIdentity {
-  core: string;
-  address: string;
-}
 
 // Herdr v0.1.23, terminals.rs::address.
 const localAddress = /^t[1-9][0123456789bcdfghjkmnpqrstvwxyz]*$/;
 const coreId = /^[a-zA-Z0-9_-]+$/;
 
-/** agent-runtime's herdr_argv exports the core and HC_TERMINAL_ID together. */
+/** agent-runtime sets the core and local address when it launches into Herdr. */
 export function managedTerminal(
   env: Record<string, string | undefined>,
-): TerminalIdentity | undefined {
+): LaneEngineTerminal | undefined {
   const parts = env.AGENT_RUNTIME_TERMINAL?.split("/");
   if (parts?.length !== 2) return;
   const [core, address] = parts;
@@ -32,50 +31,26 @@ export function managedTerminal(
     return { core, address };
 }
 
-export function localTerminal(
-  env: Record<string, string | undefined>,
-): string | undefined {
-  const address = env.HC_TERMINAL_ID;
-  return address && localAddress.test(address) ? address : undefined;
-}
-
-interface TerminalMetadata {
-  foreground: number;
-  created: number;
-  name?: string;
-}
-
-interface SampledTerminal {
-  foreground: number;
-  foregroundStart?: number;
-  core?: string;
-  name?: string;
-}
-
-export interface EngineReading {
-  capability: Capability;
-  core?: string;
-  own?: string;
-  ownTty?: number;
-  terminals: ReadonlyMap<string, SampledTerminal>;
-  errors?: SourceError[];
-}
-
 type Query = typeof spawnText;
 type ProcessIdentity = Pick<Proc, "pid" | "start">;
 type TerminalProcess = Pick<Proc, "pid" | "state" | "tty" | "pgrp" | "tpgid">;
 type ReadHerdrCore = (signal: AbortSignal) => Promise<boolean>;
 
-export const engineAbsent: EngineReading = {
-  capability: {
-    id: "hc",
-    source: "hc",
-    available: false,
-    failure: "absent",
-    detail: "hc is not on PATH",
-  },
-  terminals: new Map(),
-};
+const coreStopped = "No Herdr core is running";
+const ownTerminal = "vsys is drawing in this Herdr terminal";
+const unproved = "Herdr cannot confirm this agent is in the terminal";
+
+/** Default refresh is one second; hc can use at most a quarter of it. */
+const readBudgetMs = 250;
+
+function unavailable(
+  failure: NonNullable<Capability["failure"]>,
+  detail: string,
+): Capability {
+  return { id: "hc", source: "hc", available: false, failure, detail };
+}
+
+export const engineAbsent = unavailable("absent", "hc is not on PATH");
 
 function object(value: unknown): Record<string, unknown> | undefined {
   if (typeof value === "object" && value !== null && !Array.isArray(value))
@@ -86,15 +61,14 @@ function json(text: string, operation: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    // JSON.parse errors can quote the terminal's screen.
+    // JSON.parse errors can quote terminal content.
     throw new Error(`${operation} returned invalid JSON`);
   }
 }
 
-function metadata(text: string, address: string): TerminalMetadata {
+function metadata(text: string, address: string) {
   const row = object(json(text, "hc get"));
-  const foreground = object(row?.foreground);
-  const pid = foreground?.pid;
+  const pid = object(row?.foreground)?.pid;
   const created = row?.created_ms;
   if (
     row?.address !== address ||
@@ -103,10 +77,6 @@ function metadata(text: string, address: string): TerminalMetadata {
     created < 0
   )
     throw new Error("hc get did not identify the requested terminal");
-  // hc get carries a screen as well. Never retain or report that field.
-  const name = [row.name, row.title, foreground?.name].find(
-    (value): value is string => typeof value === "string" && value !== "",
-  );
   return {
     foreground:
       row.state === "live" &&
@@ -114,14 +84,14 @@ function metadata(text: string, address: string): TerminalMetadata {
       Number.isSafeInteger(pid) &&
       pid > 0
         ? pid
-        : 0,
+        : undefined,
     created,
-    ...(name === undefined ? {} : { name: safe(name) }),
+    name: typeof row.name === "string" ? safe(row.name) : "",
   };
 }
 
 /** Herdr's last reported foreground PID must still own the kernel's tty. */
-export function terminalForeground(
+function terminalForeground(
   agent: TerminalProcess,
   foreground: TerminalProcess,
 ): number | undefined {
@@ -140,26 +110,6 @@ export function terminalForeground(
     return tty;
 }
 
-export function sampledTerminalTty(
-  agent: Proc,
-  terminal: SampledTerminal,
-  core: string,
-  byPid: ReadonlyMap<number, Proc>,
-): number | undefined {
-  const foreground = byPid.get(terminal.foreground);
-  if (
-    !foreground ||
-    terminal.core !== core ||
-    foreground.start !== terminal.foregroundStart
-  )
-    return;
-  if (foreground.pid === agent.pid)
-    return terminalForeground(agent, foreground);
-  for (const parent of processAncestors(agent, byPid))
-    if (parent.pid === foreground.pid)
-      return terminalForeground(agent, foreground);
-}
-
 const reportedKinds = new Set([
   "forbidden",
   "internal",
@@ -173,86 +123,94 @@ function commandKind(error: string): string | undefined {
   try {
     kind = object(object(JSON.parse(error))?.error)?.kind;
   } catch {
-    // A diagnostic can contain a terminal's screen. Keep only known kinds.
+    // A diagnostic can contain terminal content. Keep only known kinds.
   }
   if (typeof kind === "string" && reportedKinds.has(kind)) return kind;
 }
 
-class CommandError extends Error {
-  readonly absent: boolean;
-  constructor(operation: string, result: Awaited<ReturnType<Query>>) {
-    const kind = commandKind(result.error);
-    const detail = result.timedOut
-      ? "exceeded the read budget"
-      : `exited ${result.status}${kind ? ` (${kind})` : ""}`;
-    super(`${operation} ${detail}`);
-    this.absent =
-      !result.timedOut && result.status === 3 && kind === "not_found";
-  }
+/** A reachable core can still refuse to prove a particular terminal. */
+class TerminalRefusal extends Error {}
+
+function diagnostic(error: unknown): string {
+  return safe(error instanceof Error ? error.message : error);
 }
 
-/** Default refresh is one second; hc can use at most a quarter of it. */
-const readBudgetMs = 250;
-const concurrentMetadataReads = 4;
-/** A failed or still unbound discovery need not repeat at the refresh rate. */
-const discoveryRetryMs = 5_000;
+interface TerminalRequest {
+  target: LaneEngineTerminal;
+  agent: ProcessIdentity;
+  procRoot: string;
+  closed: AbortSignal;
+  readCore: ReadHerdrCore;
+}
 
-const coreStopped = "No Herdr core is running";
-
-type DiscoveryResult =
-  | { kind: "pending"; controller: AbortController }
-  | {
-      kind: "found";
-      terminal: SampledTerminal;
-      bound: boolean;
-      retryAt: number;
-    }
-  | { kind: "missing" }
-  | { kind: "failed"; error?: SourceError; retryAt: number };
-
-type Discovery = { claim: string; result: DiscoveryResult };
-
-/** One reader and endpoint selector for samples and on-demand operations. */
+/** Herdr commands share the CLI's endpoint selection and a fresh process gate. */
 export class EngineReader {
-  private selectedCore?: string;
-  private discoveries = new Map<string, Discovery>();
-  private jobs = new Set<AbortController>();
-  private closed = new AbortController();
+  private lastRead?: Capability;
+  private readId = 0;
   constructor(
     private query: Query = spawnText,
     private which: (name: string) => string | null = Bun.which,
     private env: Record<string, string | undefined> = process.env,
-    private now: () => number = () => performance.now(),
   ) {}
+
+  /** The sample reads only PATH and its own process table. */
+  capability({
+    procs,
+    processRead,
+  }: Pick<ProcessReading, "procs" | "processRead">): Capability {
+    if (!this.which("hc")) return engineAbsent;
+    if (!procs.some(isRunningHerdrCore))
+      return processRead === "complete"
+        ? unavailable("incomplete", coreStopped)
+        : unavailable(
+            "unreadable",
+            "The process read could not establish a running Herdr core",
+          );
+    return (
+      this.lastRead ??
+      unavailable("incomplete", "No Herdr terminal has been read yet")
+    );
+  }
 
   private async call(
     bin: string,
     args: string[],
     until: number,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ) {
-    const remaining = until - this.now();
+    const remaining = until - performance.now();
     const operation = `hc ${args.filter((arg) => arg !== "--json").join(" ")}`;
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     if (remaining <= 0)
       throw new Error(`${operation} exceeded the read budget`);
     const result = await this.query([bin, ...args], Math.ceil(remaining), {
       graceMs: 0,
       signal,
-      // hc get and read acknowledge a child's status if they run as its
-      // parent terminal. The dashboard is a viewer, not that parent.
+      // Without a caller terminal, these commands acknowledge no child status.
       env: { ...this.env, HC_TERMINAL_ID: undefined },
     });
-    signal?.throwIfAborted();
-    if (result.timedOut || result.status !== 0)
-      throw new CommandError(operation, result);
+    signal.throwIfAborted();
+    if (result.timedOut)
+      throw new Error(`${operation} exceeded the read budget`);
+    if (result.status !== 0) {
+      const kind = commandKind(result.error);
+      if (
+        (args[0] === "get" || args[0] === "read") &&
+        result.status === 3 &&
+        kind === "not_found"
+      )
+        throw new TerminalRefusal("Herdr could not find this terminal");
+      throw new Error(
+        `${operation} exited ${result.status}${kind ? ` (${kind})` : ""}`,
+      );
+    }
     return result.out;
   }
 
   private async core(
     bin: string,
     until: number,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): Promise<string> {
     const out = await this.call(
       bin,
@@ -266,334 +224,119 @@ export class EngineReader {
     return id;
   }
 
-  private own(core: string): string | undefined {
-    const managed = managedTerminal(this.env);
-    return managed?.core === core ? managed.address : undefined;
-  }
-
-  close(): void {
-    this.closed.abort();
-    this.clearDiscoveries();
-  }
-
-  private clearDiscoveries(): void {
-    for (const entry of this.discoveries.values()) {
-      if (entry.result.kind === "pending") entry.result.controller.abort();
-    }
-    this.discoveries.clear();
-    this.selectedCore = undefined;
-  }
-
-  private startDiscovery(
+  private async boundTerminal(
+    { target, agent, procRoot }: TerminalRequest,
     bin: string,
-    core: string,
-    address: string,
-    claim: string,
-    starts: ReadonlyMap<number, number>,
-    first: boolean,
-    signal: AbortSignal,
-  ): void {
-    const controller = new AbortController();
-    const entry: Discovery = { claim, result: { kind: "pending", controller } };
-    this.discoveries.set(address, entry);
-    this.jobs.add(controller);
-    const active = AbortSignal.any([signal, controller.signal]);
-    // Start only here, on the admitting pass. A completion never starts work.
-    void this.get(bin, address, this.now() + readBudgetMs, active)
-      .then(
-        (metadata) => {
-          if (active.aborted) return;
-          entry.result = {
-            kind: "found",
-            terminal: {
-              core,
-              foreground: metadata.foreground,
-              foregroundStart: starts.get(metadata.foreground),
-              name: metadata.name,
-            },
-            bound: false,
-            retryAt: this.now() + (first ? 0 : discoveryRetryMs),
-          };
-        },
-        (error: unknown) => {
-          if (active.aborted) return;
-          entry.result =
-            error instanceof CommandError && error.absent
-              ? { kind: "missing" }
-              : {
-                  kind: "failed",
-                  error: {
-                    source: `hc get ${address}`,
-                    message: diagnostic(error),
-                  },
-                  retryAt: this.now() + discoveryRetryMs,
-                };
-        },
-      )
-      .finally(() => {
-        this.jobs.delete(controller);
-        if (active.aborted && this.discoveries.get(address) === entry)
-          this.discoveries.delete(address);
-      });
-  }
-
-  private discover(
-    bin: string,
-    core: string,
-    procs: Proc[],
-    signal: AbortSignal,
-  ) {
-    if (core !== this.selectedCore) {
-      this.clearDiscoveries();
-      this.selectedCore = core;
-    }
-    const byPid = new Map(procs.map((proc) => [proc.pid, proc]));
-    const candidates = new Map<string, Proc[]>();
-    for (const proc of procs) {
-      if (!proc.tool) continue;
-      const managed = managedTerminal(proc.env);
-      if (managed && managed.core !== core) continue;
-      const address = managed?.address ?? localTerminal(proc.env);
-      if (!address) continue;
-      const agents = candidates.get(address);
-      if (agents) agents.push(proc);
-      else candidates.set(address, [proc]);
-    }
-    for (const [address, entry] of this.discoveries) {
-      if (candidates.has(address)) continue;
-      if (entry.result.kind === "pending") entry.result.controller.abort();
-      this.discoveries.delete(address);
-    }
-    const terminals = new Map<string, SampledTerminal>();
-    const errors: SourceError[] = [];
-    const fresh: { address: string; claim: string }[] = [];
-    const retries: typeof fresh = [];
-    const now = this.now();
-    for (const [address, agents] of candidates) {
-      const claim = agents
-        .map((p) => `${p.pid}/${p.start}/${p.tty}/${p.pgrp}/${p.tpgid}`)
-        .sort()
-        .join(" ");
-      const entry = this.discoveries.get(address);
-      if (entry?.claim !== claim) {
-        if (entry?.result.kind === "pending") entry.result.controller.abort();
-        this.discoveries.delete(address);
-        fresh.push({ address, claim });
-        continue;
-      }
-      const result = entry.result;
-      if (result.kind === "found") {
-        if (
-          agents.some(
-            (agent) =>
-              sampledTerminalTty(agent, result.terminal, core, byPid) !==
-              undefined,
-          )
-        ) {
-          terminals.set(address, result.terminal);
-          result.bound = true;
-        } else if (result.bound || now >= result.retryAt) {
-          // If the pool is full, retain the invalid result until a later pass
-          // can start its replacement. It is not offered as terminal metadata.
-          retries.push({ address, claim });
-        }
-      } else if (result.kind === "failed") {
-        if (result.error) {
-          errors.push(result.error);
-          delete result.error;
-        }
-        if (now >= result.retryAt) retries.push({ address, claim });
-      }
-    }
-    if (!fresh.length && !retries.length) return { terminals, errors };
-    const starts = new Map(procs.map((proc) => [proc.pid, proc.start]));
-    for (const batch of [fresh, retries]) {
-      for (const { address, claim } of batch) {
-        if (this.jobs.size >= concurrentMetadataReads) break;
-        this.startDiscovery(
-          bin,
-          core,
-          address,
-          claim,
-          starts,
-          batch === fresh,
-          signal,
-        );
-      }
-    }
-    return { terminals, errors };
-  }
-
-  async sample(
-    { procs, processRead }: Pick<ProcessReading, "procs" | "processRead">,
-    requested?: AbortSignal,
-  ): Promise<EngineReading> {
-    const signal = requested
-      ? AbortSignal.any([requested, this.closed.signal])
-      : this.closed.signal;
-    signal.throwIfAborted();
-    const bin = this.which("hc");
-    if (!bin) {
-      this.clearDiscoveries();
-      return engineAbsent;
-    }
-    // Only this sample's positive process observation can admit new jobs.
-    if (!procs.some(isRunningHerdrCore)) {
-      const complete = processRead === "complete";
-      if (complete) this.clearDiscoveries();
-      return {
-        ...engineAbsent,
-        capability: {
-          ...engineAbsent.capability,
-          failure: complete ? "incomplete" : "unreadable",
-          detail: complete
-            ? coreStopped
-            : "The process read could not establish a running Herdr core",
-        },
-      };
-    }
-    const until = this.now() + readBudgetMs;
-    let core: string;
-    try {
-      core = await this.core(bin, until, signal);
-    } catch (error) {
-      signal.throwIfAborted();
-      return {
-        ...engineAbsent,
-        capability: {
-          ...engineAbsent.capability,
-          failure: "unreadable",
-          detail: diagnostic(error),
-        },
-        errors: [{ source: "hc server status", message: diagnostic(error) }],
-      };
-    }
-    const { terminals, errors } = this.discover(bin, core, procs, signal);
-    const failed = errors[0];
-    return {
-      capability: {
-        ...engineAbsent.capability,
-        available: failed === undefined,
-        failure: failed ? "unreadable" : null,
-        detail: failed?.message ?? "",
-      },
-      core,
-      own: this.own(core),
-      ownTty: procs.find((proc) => proc.pid === process.pid)?.tty,
-      terminals,
-      errors,
-    };
-  }
-
-  private async get(
-    bin: string,
-    address: string,
     until: number,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ) {
-    if (!localAddress.test(address))
-      throw new Error("Invalid Herdr terminal address");
-    return metadata(
+    const { address, core } = target;
+    const info = metadata(
       await this.call(bin, ["get", "--json", address], until, signal),
       address,
     );
-  }
-
-  /** Validate again immediately before a terminal command uses the address. */
-  private async verified(
-    bin: string,
-    target: TerminalIdentity,
-    agent: ProcessIdentity,
-    procRoot: string,
-    until: number,
-    signal: AbortSignal,
-  ) {
-    if ((await this.core(bin, until, signal)) !== target.core)
-      throw new Error("Herdr is not answering on this terminal's core");
-    if (this.own(target.core) === target.address)
-      throw new Error("vsys is drawing in this Herdr terminal");
-    const info = await this.get(bin, target.address, until, signal);
-    if ((await this.core(bin, until, signal)) !== target.core)
-      throw new Error(
-        "The selected Herdr core changed while verifying the terminal",
+    if ((await this.core(bin, until, signal)) !== core)
+      throw new TerminalRefusal(
+        "The selected Herdr core changed during the read",
       );
     if (
-      !info.foreground ||
+      info.foreground === undefined ||
       !(await liveBinding(procRoot, agent, info.foreground, signal))
     )
-      throw new Error("Herdr cannot confirm this agent is in the terminal");
+      throw new TerminalRefusal(unproved);
     signal.throwIfAborted();
     return info;
   }
 
-  private async requireLiveCore(readCore: ReadHerdrCore, signal: AbortSignal) {
+  private async read<T>(
+    request: TerminalRequest,
+    operation: (
+      bin: string,
+      until: number,
+      signal: AbortSignal,
+      terminal: Awaited<ReturnType<EngineReader["boundTerminal"]>>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const { target, closed, readCore } = request;
+    const until = performance.now() + readBudgetMs;
+    const signal = AbortSignal.any([closed, AbortSignal.timeout(readBudgetMs)]);
+    signal.throwIfAborted();
+    const own = managedTerminal(this.env);
+    if (own?.core === target.core && own.address === target.address)
+      throw new TerminalRefusal(ownTerminal);
     const bin = this.which("hc");
-    if (!bin) throw new Error(engineAbsent.capability.detail);
+    if (!bin) throw new Error(engineAbsent.detail);
     const running = await readCore(signal);
     signal.throwIfAborted();
     if (!running) throw new Error(coreStopped);
-    return bin;
+    const id = ++this.readId;
+    try {
+      if ((await this.core(bin, until, signal)) !== target.core)
+        throw new TerminalRefusal(
+          "Herdr is not answering on this terminal's core",
+        );
+      const terminal = await this.boundTerminal(request, bin, until, signal);
+      const result = await operation(bin, until, signal, terminal);
+      signal.throwIfAborted();
+      this.record(id);
+      return result;
+    } catch (error) {
+      closed.throwIfAborted();
+      if (error instanceof TerminalRefusal) this.record(id);
+      else this.record(id, diagnostic(error));
+      throw error;
+    }
   }
 
-  async capture(
-    target: TerminalIdentity,
-    agent: ProcessIdentity,
-    procRoot: string,
-    closed: AbortSignal,
-    readCore: ReadHerdrCore,
-  ): Promise<string[]> {
-    const until = this.now() + readBudgetMs;
-    const signal = AbortSignal.any([closed, AbortSignal.timeout(readBudgetMs)]);
-    const bin = await this.requireLiveCore(readCore, signal);
-    const before = await this.verified(
-      bin,
-      target,
-      agent,
-      procRoot,
-      until,
-      signal,
-    );
-    const screen = object(
-      json(
-        await this.call(bin, ["read", "--json", target.address], until, signal),
-        "hc read",
-      ),
-    )?.text;
-    if (typeof screen !== "string")
-      throw new Error("hc read returned no screen");
-    const after = await this.verified(
-      bin,
-      target,
-      agent,
-      procRoot,
-      until,
-      signal,
-    );
-    if (after.created !== before.created)
-      throw new Error("Herdr replaced this terminal during capture");
-    return paneLines(screen);
+  private record(id: number, failure?: string) {
+    if (id !== this.readId) return;
+    this.lastRead =
+      failure === undefined
+        ? { id: "hc", source: "hc", available: true, failure: null, detail: "" }
+        : unavailable("unreadable", failure);
   }
 
-  async attachCommand(
-    target: TerminalIdentity,
-    agent: ProcessIdentity,
-    procRoot: string,
-    closed: AbortSignal,
-    readCore: ReadHerdrCore,
-  ): Promise<string[]> {
-    const until = this.now() + readBudgetMs;
-    const signal = AbortSignal.any([closed, AbortSignal.timeout(readBudgetMs)]);
-    const bin = await this.requireLiveCore(readCore, signal);
-    await this.verified(bin, target, agent, procRoot, until, signal);
-    return [bin, "attach", target.address];
+  async detail(request: TerminalRequest): Promise<EngineDetail> {
+    try {
+      return await this.read(request, async (bin, until, signal, before) => {
+        // The Terminal schema's `screen` field reports fidelity. ReadResult
+        // carries the text. Both are described by `hc schema --json`.
+        const screen = object(
+          json(
+            await this.call(
+              bin,
+              ["read", "--json", request.target.address],
+              until,
+              signal,
+            ),
+            "hc read",
+          ),
+        )?.text;
+        if (typeof screen !== "string")
+          throw new Error("hc read returned no screen");
+        const after = await this.boundTerminal(request, bin, until, signal);
+        if (after.created !== before.created)
+          throw new TerminalRefusal(
+            "Herdr replaced this terminal during capture",
+          );
+        return { kind: "proved", name: after.name, lines: paneLines(screen) };
+      });
+    } catch (error) {
+      request.closed.throwIfAborted();
+      return { kind: "identity", reason: diagnostic(error) };
+    }
+  }
+
+  attachCommand(request: TerminalRequest): Promise<string[]> {
+    return this.read(request, async (bin) => [
+      bin,
+      "attach",
+      request.target.address,
+    ]);
   }
 }
 
-function diagnostic(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** A sample can outlive a PID; check the live chain and controlling tty. */
+/** A sample can outlive a PID. Check the live chain and controlling tty. */
 async function liveBinding(
   root: string,
   agent: ProcessIdentity,
@@ -621,7 +364,9 @@ async function liveBinding(
       child = parent;
     }
     const tty = terminalForeground(active, child);
-    return tty !== undefined && tty !== own.tty;
+    if (tty === undefined) return false;
+    if (tty === own.tty) throw new TerminalRefusal(ownTerminal);
+    return true;
   } catch (error) {
     signal.throwIfAborted();
     if (

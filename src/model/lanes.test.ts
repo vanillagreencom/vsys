@@ -2,7 +2,6 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Collector } from "../collect/collector";
-import { type EngineReading, engineAbsent } from "../collect/hc";
 import { type PaneAddress, serverPart } from "../collect/tmux";
 import { defaults } from "../config/config";
 import {
@@ -54,64 +53,63 @@ test("managed rows with the same local address on different cores select indepen
     group: "/agents.slice/a.scope",
     env: { AGENT_RUNTIME_TERMINAL: "core-b/t1" },
   });
-  const holder = processSnapshot({
-    pid: 20,
-    ppid: 1,
-    start: 50,
-    group: "/",
-    tool: null,
-    tty: 7,
-    pgrp: 20,
-    tpgid: 20,
-  });
-  const engine: EngineReading = {
-    ...engineAbsent,
-    core: "core-a",
-    ownTty: 0,
-    terminals: new Map([
-      [
-        "t1",
-        {
-          core: "core-a",
-          foreground: 20,
-          foregroundStart: 50,
-          name: "worker A",
-        },
-      ],
-    ]),
-  };
-  const sample = laneProjection(
-    [groupSnapshot({ pids: [local.pid, remote.pid] })],
-    [local, remote, holder],
-    defaults(),
-    1,
-    undefined,
-    [],
-    "complete",
-    engine,
-  );
-  expect(sample.lanes.map((lane) => [lane.id, lane.pids])).toEqual([
-    ["agents.slice/a.scope", [40, 50]],
-  ]);
-  const selected = new Map(
-    agentRows(sample).map((lane) => [laneRowKey(lane), lane]),
-  );
-  expect(selected.get("hc:core-a/t1")).toMatchObject({
-    id: "agents.slice/a.scope",
-    mainPid: 40,
-    engine: {
-      status: "ready",
-      address: "t1",
-      name: "worker A",
-      agent: { pid: 40 },
+  for (const agents of [
+    [local, remote],
+    [remote, local],
+  ]) {
+    const pids = agents.map((agent) => agent.pid);
+    const sample = laneProjection(
+      [groupSnapshot({ pids })],
+      agents,
+      defaults(),
+    );
+    expect(sample.lanes.map((lane) => [lane.id, lane.pids])).toEqual([
+      ["agents.slice/a.scope", pids],
+    ]);
+    const selected = agentRows(sample).map((lane) => ({
+      key: laneRowKey(lane),
+      pid: lane.mainPid,
+      engine: lane.engine,
+    }));
+    expect(selected).toHaveLength(2);
+    expect(selected).toContainEqual({
+      key: "hc:core-a/t1",
+      pid: local.pid,
+      engine: { core: "core-a", address: "t1" },
+    });
+    expect(selected).toContainEqual({
+      key: "hc:core-b/t1",
+      pid: remote.pid,
+      engine: { core: "core-b", address: "t1" },
+    });
+  }
+});
+
+test("tmux agents in an engine terminal keep their pane and scope row", () => {
+  const tmux = "/tmp/tmux/test,999,0";
+  const worker = processSnapshot({
+    group: "/agents.slice/a.scope",
+    env: {
+      TMUX: tmux,
+      TMUX_PANE: "%1",
+      AGENT_RUNTIME_TERMINAL: "core-a/t1",
     },
   });
-  expect(selected.get("hc:core-b/t1")).toMatchObject({
-    id: "agents.slice/a.scope",
-    mainPid: 50,
-    engine: { status: "other-core", address: "t1" },
-  });
-  expect(selected.get("hc:core-b/t1")?.engine?.name).toBeUndefined();
+  const sample = laneProjection(
+    [groupSnapshot({ pids: [worker.pid] })],
+    [worker],
+    defaults(),
+    1,
+    tmuxRead(
+      new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
+      serverPart(tmux),
+    ),
+  );
+  const row = present(agentRows(sample)[0], "the tmux lane");
+  expect(laneRowKey(row)).toBe("agents.slice/a.scope");
+  expect(row).toMatchObject({ pane: "%1", address: "dev:0.1", window: "dev" });
+  expect(row.engine).toBeUndefined();
+  expect(sample.terminalRows).toBeUndefined();
 });
 
 test("terminal rows share scope accounting and keep empty lanes out of the compact export", () => {
@@ -164,59 +162,6 @@ test("terminal rows share scope accounting and keep empty lanes out of the compa
       "rowKey",
     ]);
     expect(row.id).toBe(physical.id);
-  }
-});
-
-test("a hand-started address has no core or name without current foreground proof", () => {
-  const agent = processSnapshot({
-    pid: 40,
-    ppid: 20,
-    tty: 7,
-    pgrp: 20,
-    tpgid: 20,
-    env: { HC_TERMINAL_ID: "t1" },
-  });
-  const holder = processSnapshot({
-    pid: 20,
-    ppid: 1,
-    start: 50,
-    group: "/",
-    tool: null,
-    tty: 7,
-    pgrp: 20,
-  });
-  for (const [foreground, foregroundStart, tpgid, ownTty, status] of [
-    [20, 50, 20, 0, "ready"],
-    [20, 50, 40, 0, "unverified"],
-    [20, 50, 20, 7, "own"],
-    [20, 49, 20, 0, "unverified"],
-    [99, 50, 20, 0, "unverified"],
-  ] as const) {
-    const engine: EngineReading = {
-      ...engineAbsent,
-      core: "core-a",
-      ownTty,
-      terminals: new Map([
-        [
-          "t1",
-          { core: "core-a", foreground, foregroundStart, name: "fixture" },
-        ],
-      ]),
-    };
-    const sample = lanes(
-      [groupSnapshot({ pids: [agent.pid] })],
-      [agent, { ...holder, tpgid }],
-      defaults(),
-      1,
-      undefined,
-      [],
-      "complete",
-      engine,
-    );
-    const terminal = present(sample[0], "the watched agent lane").engine;
-    expect(terminal?.status).toBe(status);
-    if (status === "unverified")
-      expect(terminal).toEqual({ address: "t1", core: "", status });
   }
 });
 
