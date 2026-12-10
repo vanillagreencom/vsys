@@ -113,6 +113,9 @@ class Stalled implements ProcessSource {
     this.requests++;
     return this.answer.promise;
   }
+  async herdrCore() {
+    return false;
+  }
   async openFiles(): Promise<OpenFiles> {
     this.fileRequests++;
     return { files: [], errors: [] };
@@ -168,6 +171,9 @@ class Stallable implements ProcessSource {
   }
   collect(request: ProcessRequest, signal: AbortSignal) {
     return this.stall?.promise ?? this.reader.collect(request, signal);
+  }
+  herdrCore(signal: AbortSignal) {
+    return this.reader.herdrCore(signal);
   }
   openFiles(pids: number[], dirs: string[], signal: AbortSignal) {
     return this.reader.openFiles(pids, dirs, signal);

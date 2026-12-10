@@ -144,6 +144,31 @@ export function isProcessParent(
   return parent.pid === child.ppid && parent.start <= child.start;
 }
 
+function commandLine(root: string): string[] {
+  const raw = readFileSync(join(root, "cmdline"), "utf8");
+  return raw ? raw.replace(/\0$/, "").split("\0") : [];
+}
+
+function canBeHerdrCore({
+  comm,
+  state,
+}: Pick<Proc, "comm" | "state">): boolean {
+  return comm === "hc" && !["T", "t", "Z", "X", "x"].includes(state);
+}
+
+/** Herdr's Unix launcher starts the core with the exact `serve` subcommand. */
+export function isRunningHerdrCore(
+  proc: Pick<Proc, "comm" | "state" | "command">,
+): boolean {
+  const [program, subcommand] = proc.command;
+  return (
+    canBeHerdrCore(proc) &&
+    program !== undefined &&
+    basename(program) === "hc" &&
+    subcommand === "serve"
+  );
+}
+
 function branchAt(cwd: string): string | null {
   let path = cwd;
   while (true) {
@@ -212,6 +237,7 @@ export interface ProcessSource {
     request: ProcessRequest,
     signal: AbortSignal,
   ): Promise<ProcessReading>;
+  herdrCore(signal: AbortSignal): Promise<boolean>;
   /** `dirs` are the scratch roots Storage measures, as `scratchFiles` takes. */
   openFiles(
     pids: number[],
@@ -256,6 +282,44 @@ export class ProcessCollector implements ProcessSource {
   ): Promise<ProcessReading> {
     signal.throwIfAborted();
     return this.read(request);
+  }
+  async herdrCore(signal: AbortSignal): Promise<boolean> {
+    signal.throwIfAborted();
+    return this.readHerdrCore();
+  }
+  /** Capture and jump need fresh identities without advancing sample counters. */
+  readHerdrCore(): boolean {
+    const r = new Reader();
+    const root = this.c.procRoot;
+    for (const id of r.dirs(root).filter((name) => /^\d+$/.test(name))) {
+      const path = join(root, id);
+      try {
+        const stat = parseStat(readFileSync(join(path, "stat"), "utf8"));
+        if (
+          canBeHerdrCore(stat) &&
+          isRunningHerdrCore({ ...stat, command: commandLine(path) })
+        )
+          return true;
+      } catch (error) {
+        if (
+          !["ENOENT", "ESRCH"].includes(
+            (error as NodeJS.ErrnoException).code ?? "",
+          )
+        )
+          r.error(path, error);
+      }
+    }
+    const hidden = hiddenProcesses(r, root);
+    const error = r.errors[0];
+    if (error)
+      throw new Error(
+        `Cannot check for a Herdr core at ${error.source}: ${error.message}`,
+      );
+    if (hidden)
+      throw new Error(
+        `Cannot check for a Herdr core in the incomplete ${root} process table`,
+      );
+    return false;
   }
   async openFiles(
     pids: number[],
@@ -307,10 +371,7 @@ export class ProcessCollector implements ProcessSource {
       try {
         const stat = parseStat(readFileSync(`${root}/stat`, "utf8"));
         identities.add(stat.pid);
-        const rawCommand = readFileSync(`${root}/cmdline`, "utf8");
-        const command = rawCommand.length
-          ? rawCommand.replace(/\0$/, "").split("\0")
-          : [];
+        const command = commandLine(root);
         const group =
           membership.get(stat.pid) ??
           readFileSync(`${root}/cgroup`, "utf8")

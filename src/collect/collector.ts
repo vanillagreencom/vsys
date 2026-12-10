@@ -268,6 +268,10 @@ export class Collector {
     try {
       const reading = await Promise.race([read, late]);
       if (reading) return reading;
+    } catch (error) {
+      this.controller.signal.throwIfAborted();
+      r.error(this.config.procRoot, error);
+      return unknown;
     } finally {
       clearTimeout(timer);
     }
@@ -304,6 +308,11 @@ export class Collector {
       throw new Error("This lane has no verified live Herdr terminal");
     return { reader: this.herdr, terminal, agent };
   }
+  private readHerdrCore = async (signal: AbortSignal) => {
+    if (this.lateRead)
+      throw new Error("A process read from an earlier sample has not finished");
+    return this.processes.herdrCore(signal);
+  };
   async captureEngine(key: string): Promise<string[]> {
     const { reader, terminal, agent } = this.engineTarget(key);
     return reader.capture(
@@ -311,6 +320,7 @@ export class Collector {
       agent,
       this.config.procRoot,
       this.controller.signal,
+      this.readHerdrCore,
     );
   }
   async engineAttachCommand(key: string): Promise<string[]> {
@@ -320,6 +330,7 @@ export class Collector {
       agent,
       this.config.procRoot,
       this.controller.signal,
+      this.readHerdrCore,
     );
   }
   close(): void {
@@ -382,6 +393,11 @@ export class Collector {
     if (!processesUnread(processes))
       this.agentScratch = agentScratchDirs(procs);
     mark("processes");
+    const herdr = this.herdr
+      ? await this.herdr.sample(processes)
+      : engineAbsent;
+    this.controller.signal.throwIfAborted();
+    mark("hc");
     const storage = await this.storage.collect(
       r,
       c,
@@ -449,9 +465,7 @@ export class Collector {
         });
       }
     mark("tmux");
-    const herdr = this.herdr ? await this.herdr.sample(procs) : engineAbsent;
     this.controller.signal.throwIfAborted();
-    mark("hc");
     const warden =
       this.wardenStatus === undefined
         ? undefined

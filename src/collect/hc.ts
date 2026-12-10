@@ -3,7 +3,12 @@ import { join } from "node:path";
 import { safe } from "../model/export";
 import type { Capability, Proc } from "../model/types";
 import { spawnText } from "./io";
-import { isProcessParent, parseStat } from "./procs";
+import {
+  isProcessParent,
+  isRunningHerdrCore,
+  type ProcessReading,
+  parseStat,
+} from "./procs";
 import { paneLines } from "./tmux";
 
 export interface TerminalIdentity {
@@ -47,6 +52,7 @@ export interface EngineReading {
 
 type Query = typeof spawnText;
 type ProcessIdentity = Pick<Proc, "pid" | "ppid" | "start">;
+type ReadHerdrCore = (signal: AbortSignal) => Promise<boolean>;
 
 export const engineAbsent: EngineReading = {
   capability: {
@@ -119,7 +125,7 @@ function addresses(text: string): Set<string> {
 /** Default refresh is one second; hc can use at most a quarter of it. */
 const readBudgetMs = 250;
 
-class EngineUnavailable extends Error {}
+const coreStopped = "No Herdr core is running";
 
 /** One reader and endpoint selector for samples and on-demand operations. */
 export class EngineReader {
@@ -143,16 +149,8 @@ export class EngineReader {
     });
     if (result.timedOut)
       throw new Error(`${operation} exceeded the read budget`);
-    if (result.status !== 0) {
-      if (args[0] === "server" && result.status === 5) {
-        const error = object(object(json(result.out, operation))?.error);
-        if (error?.kind === "unavailable")
-          throw new EngineUnavailable(
-            "The selected Herdr core is not answering",
-          );
-      }
+    if (result.status !== 0)
       throw new Error(`${operation} exited ${result.status}`);
-    }
     return result.out;
   }
 
@@ -172,9 +170,26 @@ export class EngineReader {
     );
   }
 
-  async sample(procs: Proc[]): Promise<EngineReading> {
+  async sample({
+    procs,
+    processRead,
+  }: Pick<ProcessReading, "procs" | "processRead">): Promise<EngineReading> {
     const bin = this.which("hc");
     if (!bin) return engineAbsent;
+    // Even status may start a core. Only this sample can admit its commands.
+    if (!procs.some(isRunningHerdrCore)) {
+      const complete = processRead === "complete";
+      return {
+        ...engineAbsent,
+        capability: {
+          ...engineAbsent.capability,
+          failure: complete ? "incomplete" : "unreadable",
+          detail: complete
+            ? coreStopped
+            : "The process read could not establish a running Herdr core",
+        },
+      };
+    }
     const until = this.now() + readBudgetMs;
     const terminals = new Map<string, TerminalMetadata>();
     let core: string | undefined;
@@ -214,8 +229,7 @@ export class EngineReader {
       return {
         capability: {
           ...engineAbsent.capability,
-          failure:
-            error instanceof EngineUnavailable ? "incomplete" : "unreadable",
+          failure: "unreadable",
           detail: error instanceof Error ? error.message : String(error),
         },
         core,
@@ -234,14 +248,14 @@ export class EngineReader {
 
   /** Validate again immediately before a terminal command uses the address. */
   private async verified(
+    bin: string,
     target: TerminalIdentity,
     agent: ProcessIdentity,
     procRoot: string,
     until: number,
     signal: AbortSignal,
   ) {
-    const bin = this.which("hc");
-    if (!bin || (await this.core(bin, until)) !== target.core)
+    if ((await this.core(bin, until)) !== target.core)
       throw new Error("Herdr is not answering on this terminal's core");
     if (this.own(target.core) === target.address)
       throw new Error("vsys is drawing in this Herdr terminal");
@@ -256,7 +270,16 @@ export class EngineReader {
         "The selected Herdr core changed while verifying the terminal",
       );
     signal.throwIfAborted();
-    return { bin, info };
+    return info;
+  }
+
+  private async requireLiveCore(readCore: ReadHerdrCore, signal: AbortSignal) {
+    const bin = this.which("hc");
+    if (!bin) throw new Error(engineAbsent.capability.detail);
+    const running = await readCore(signal);
+    signal.throwIfAborted();
+    if (!running) throw new Error(coreStopped);
+    return bin;
   }
 
   async capture(
@@ -264,10 +287,13 @@ export class EngineReader {
     agent: ProcessIdentity,
     procRoot: string,
     closed: AbortSignal,
+    readCore: ReadHerdrCore,
   ): Promise<string[]> {
     const until = this.now() + readBudgetMs;
     const signal = AbortSignal.any([closed, AbortSignal.timeout(readBudgetMs)]);
-    const { bin, info } = await this.verified(
+    const bin = await this.requireLiveCore(readCore, signal);
+    const before = await this.verified(
+      bin,
       target,
       agent,
       procRoot,
@@ -282,8 +308,15 @@ export class EngineReader {
     )?.text;
     if (typeof screen !== "string")
       throw new Error("hc read returned no screen");
-    const after = await this.verified(target, agent, procRoot, until, signal);
-    if (after.info.created !== info.created)
+    const after = await this.verified(
+      bin,
+      target,
+      agent,
+      procRoot,
+      until,
+      signal,
+    );
+    if (after.created !== before.created)
       throw new Error("Herdr replaced this terminal during capture");
     return paneLines(screen);
   }
@@ -293,10 +326,12 @@ export class EngineReader {
     agent: ProcessIdentity,
     procRoot: string,
     closed: AbortSignal,
+    readCore: ReadHerdrCore,
   ): Promise<string[]> {
     const until = this.now() + readBudgetMs;
     const signal = AbortSignal.any([closed, AbortSignal.timeout(readBudgetMs)]);
-    const { bin } = await this.verified(target, agent, procRoot, until, signal);
+    const bin = await this.requireLiveCore(readCore, signal);
+    await this.verified(bin, target, agent, procRoot, until, signal);
     return [bin, "attach", target.address];
   }
 }
