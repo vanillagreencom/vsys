@@ -93,10 +93,12 @@ test("managed rows with the same local address on different cores select indepen
   }
 });
 
-test("Agents keeps each Herdr terminal and the scope root's tmux pane in either member order", () => {
+test("Agents keeps each Herdr terminal and the scope's account follows its terminal in either member order", () => {
   const tmux = "/tmp/tmux/test,999,0";
+  const rootAccount = { CLAUDE_CONFIG_DIR: "/accounts/root" };
   const tmuxWorker = processSnapshot({
     env: {
+      ...rootAccount,
       TMUX: tmux,
       TMUX_PANE: "%1",
       AGENT_RUNTIME_TERMINAL: "core-a/t1",
@@ -104,7 +106,10 @@ test("Agents keeps each Herdr terminal and the scope root's tmux pane in either 
   });
   const herdrWorker = processSnapshot({
     pid: 50,
-    env: { AGENT_RUNTIME_TERMINAL: "core-a/t2" },
+    env: {
+      CLAUDE_CONFIG_DIR: "/accounts/herdr",
+      AGENT_RUNTIME_TERMINAL: "core-a/t2",
+    },
   });
   const panes = tmuxRead(
     new Map([["%1", { address: "dev:0.1", window: "dev" }]]),
@@ -113,10 +118,20 @@ test("Agents keeps each Herdr terminal and the scope root's tmux pane in either 
   const herdrRow = {
     key: "hc:core-a/t2",
     mainPid: herdrWorker.pid,
+    account: "herdr",
     pane: "",
     address: "",
     window: "",
     engine: { core: "core-a", address: "t2" },
+  };
+  const physicalRow = {
+    key: "agents.slice/a.scope",
+    mainPid: tmuxWorker.pid,
+    account: "root",
+    pane: "",
+    address: "",
+    window: "",
+    engine: undefined,
   };
   for (const { main, member, expected } of [
     ...[
@@ -133,15 +148,29 @@ test("Agents keeps each Herdr terminal and the scope root's tmux pane in either 
       member: herdrWorker,
       expected: [
         {
-          key: "agents.slice/a.scope",
-          mainPid: tmuxWorker.pid,
+          ...physicalRow,
           pane: "%1",
           address: "dev:0.1",
           window: "dev",
-          engine: undefined,
         },
         herdrRow,
       ],
+    },
+    {
+      main: { ...tmuxWorker, env: rootAccount },
+      member: herdrWorker,
+      expected: [physicalRow, herdrRow],
+    },
+    {
+      main: processSnapshot({
+        pid: tmuxWorker.pid,
+        tool: null,
+        comm: "bash",
+        command: ["/bin/bash"],
+        env: rootAccount,
+      }),
+      member: herdrWorker,
+      expected: [herdrRow],
     },
   ]) {
     const child = { ...member, ppid: main.pid };
@@ -157,15 +186,21 @@ test("Agents keeps each Herdr terminal and the scope root's tmux pane in either 
         rows.map((row) => ({
           key: laneRowKey(row),
           mainPid: row.mainPid,
+          account: row.account,
           pane: row.pane,
           address: row.address,
           window: row.window,
           engine: row.engine,
         })),
       ).toEqual(expected);
-      expect(sample.lanes.map(laneRowKey)).toEqual([
-        present(expected[0], "the scope root's row").key,
-      ]);
+      const { key, account } = present(expected[0], "the scope's selected row");
+      expect(
+        sample.lanes.map((row) => ({
+          key: laneRowKey(row),
+          mainPid: row.mainPid,
+          account: row.account,
+        })),
+      ).toEqual([{ key, mainPid: main.pid, account }]);
       for (const row of rows) {
         expect(row).toMatchObject({
           cgroup: scope.path,

@@ -498,7 +498,7 @@ export function laneProjection(
       members[0];
     // Home needs the same agent identity for the scope label and terminal.
     const engine = main?.tool ? engineClaim(main) : undefined;
-    const source = accountSource(main, main && engine ? [main] : members);
+    const source = accountSource(main, members);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
       group?.cpuPercent ??
@@ -614,7 +614,7 @@ export function laneProjection(
         const selected = identity(
           candidate.id,
           agent,
-          accountSource(agent, [agent]),
+          accountSource(agent, members),
           candidate.group,
         );
         projected.set(key, {
