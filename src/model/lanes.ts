@@ -496,7 +496,9 @@ export function laneProjection(
       scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
       members.find((p) => p.tool) ??
       members[0];
-    const source = accountSource(main, members);
+    // Home needs the same agent identity for the scope label and terminal.
+    const engine = main?.tool ? engineClaim(main) : undefined;
+    const source = accountSource(main, main && engine ? [main] : members);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
       group?.cpuPercent ??
@@ -583,7 +585,8 @@ export function laneProjection(
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
     };
-    return { row, agent: source?.agent };
+    if (engine) row.engine = engine;
+    return { row, fallbackAgent: main?.tool ? undefined : source?.agent };
   }
   for (const candidate of candidates) {
     const members = candidate.members.filter(
@@ -591,15 +594,16 @@ export function laneProjection(
     );
     const physical = lane(candidate.id, members, candidate.group);
     if (!physical) continue;
-    const { row: base, agent: primary } = physical;
+    const { row: base, fallbackAgent } = physical;
     result.push(base);
-    if (base.pane !== "") continue;
-    const primaryTerminal = primary?.tool ? engineClaim(primary) : undefined;
-    if (primaryTerminal) base.engine = primaryTerminal;
     for (const agent of members) {
       if (!agent.tool) continue;
-      const terminal = engineClaim(agent);
+      const terminal =
+        agent.pid === base.mainPid ? base.engine : engineClaim(agent);
       if (!terminal) continue;
+      // A scope rooted at a launcher can still open the agent it names.
+      if (agent.pid === fallbackAgent?.pid && base.pane === "")
+        base.engine = terminal;
       const key = terminalKey(terminal);
       const previous = projected.get(key);
       if (
