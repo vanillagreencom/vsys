@@ -327,16 +327,17 @@ export class Collector {
   private pendingHerdrCore?: AbortSignal;
   private readHerdrCore = async (signal: AbortSignal) => {
     signal.throwIfAborted();
+    if (!this.pendingHerdrCore && this.lateRead)
+      throw new Error("A process read from an earlier sample has not finished");
     // Each caller waits for the slot, then takes its own process reading.
-    while (this.pendingHerdrCore && !this.lateRead) {
+    // A sample queued ahead of this proof can time out while waiting for it.
+    while (this.pendingHerdrCore) {
       const wake = AbortSignal.any([this.pendingHerdrCore, signal]);
       await new Promise<void>((resolve) => {
         wake.addEventListener("abort", () => resolve(), { once: true });
       });
       signal.throwIfAborted();
     }
-    if (this.lateRead)
-      throw new Error("A process read from an earlier sample has not finished");
     // Expiring the caller cannot cancel a kernel read or discard the process
     // worker's counters. Queued requests still check the deadline at startup.
     const read = this.processes.herdrCore(this.controller.signal, signal);

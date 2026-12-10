@@ -5,10 +5,12 @@ import { exportedSnapshot } from "../model/export";
 import { agentRows, laneRowKey } from "../model/lanes";
 import { fixture } from "../test/fixture";
 import { present } from "../test/present";
-import { Collector } from "./collector";
+import { Collector, type TmuxReader } from "./collector";
 import { EngineReader } from "./hc";
-import { ProcessThread } from "./process-thread";
+import { type ProcessPort, ProcessThread } from "./process-thread";
 import { ProcessCollector, parseStat } from "./procs";
+import { ownPaneSet } from "./tmux";
+import { workerFile } from "./worker-file";
 
 function reply(value: unknown) {
   return { out: JSON.stringify(value), status: 0, error: "", timedOut: false };
@@ -56,15 +58,25 @@ function terminal(address: string, pid: number, created = 40) {
   });
 }
 
-function herdrCollector(f: ReturnType<typeof fixture>, reader: EngineReader) {
-  const source = new ProcessThread(f.config, 100, 4096, shippedAgentTools);
+function herdrCollector(
+  f: ReturnType<typeof fixture>,
+  reader: EngineReader,
+  options: { tmux?: TmuxReader; start?: () => ProcessPort } = {},
+) {
+  const source = new ProcessThread(
+    f.config,
+    100,
+    4096,
+    shippedAgentTools,
+    options.start,
+  );
   const collector = new Collector(
     f.config,
     100,
     4096,
     false,
     undefined,
-    undefined,
+    options.tmux,
     source,
     undefined,
     undefined,
@@ -290,78 +302,151 @@ test("Herdr detail and jump use fresh process gates and keep the last read failu
   }
 });
 
-test("switching Herdr details while process proof is pending loads the new screen and jump", async () => {
-  const f = fixture();
-  const first = { pid: 40, scope: "agents.slice/first.scope", address: "t1" };
-  const next = { pid: 41, scope: "agents.slice/next.scope", address: "t2" };
-  const bin = "/bin/hc";
-  const reader = new EngineReader(
-    async (argv) => {
-      if (argv[1] === "server") return status;
-      if (argv[3] === next.address) {
-        if (argv[1] === "get") return terminal(next.address, next.pid);
-        if (argv[1] === "read") return reply({ text: "next agent screen" });
-      }
-      throw new Error("Unexpected Herdr request");
-    },
-    () => bin,
-    {},
-  );
-  const { source, collector } = herdrCollector(f, reader);
-  const started = Promise.withResolvers<void>();
-  const firstProof = Promise.withResolvers<boolean>();
-  const proof = spyOn(source, "herdrCore").mockImplementationOnce(() => {
-    started.resolve();
-    return firstProof.promise;
-  });
-  try {
-    for (const agent of [first, next]) {
-      f.group(agent.scope, [agent.pid]);
-      f.proc(agent.pid, agent.scope, {
-        env: `AGENT_RUNTIME_TERMINAL=core-a/${agent.address}\0`,
+test.each([
+  { state: "without a competing sample", sampleTimesOut: false },
+  { state: "with a timed-out sample ahead", sampleTimesOut: true },
+])(
+  "switching Herdr details while proof is pending loads the new screen and jump $state",
+  async ({ sampleTimesOut }) => {
+    const f = fixture();
+    const first = { pid: 40, scope: "agents.slice/first.scope", address: "t1" };
+    const next = { pid: 41, scope: "agents.slice/next.scope", address: "t2" };
+    const bin = "/bin/hc";
+    const reader = new EngineReader(
+      async (argv) => {
+        if (argv[1] === "server") return status;
+        if (argv[3] === next.address) {
+          if (argv[1] === "get") return terminal(next.address, next.pid);
+          if (argv[1] === "read") return reply({ text: "next agent screen" });
+        }
+        throw new Error("Unexpected Herdr request");
+      },
+      () => bin,
+      {},
+    );
+    const publishing = Promise.withResolvers<void>();
+    const publish = Promise.withResolvers<void>();
+    let holdSample = false;
+    let port: ProcessPort | undefined;
+    const { collector } = herdrCollector(f, reader, {
+      start: () => {
+        port = new Worker(workerFile("process-worker"), {
+          ref: false,
+        }) as Bun.Worker;
+        return port;
+      },
+      tmux: {
+        probe: () => null,
+        panes: async () => {
+          if (holdSample) {
+            publishing.resolve();
+            await publish.promise;
+          }
+          return ownPaneSet({});
+        },
+      },
+    });
+    const pending: Promise<unknown>[] = [];
+    const setDaemon = (command: string) =>
+      f.proc(42, "app.slice", {
+        comm: "herdr-core",
+        command: ["/bin/herdr-core", command],
       });
-      stat(f, agent.pid, agent.pid);
+    try {
+      for (const agent of [first, next]) {
+        f.group(agent.scope, [agent.pid]);
+        f.proc(agent.pid, agent.scope, {
+          env: `AGENT_RUNTIME_TERMINAL=core-a/${agent.address}\0`,
+        });
+        stat(f, agent.pid, agent.pid);
+      }
+      setDaemon("serve");
+      f.proc(process.pid, "app.slice", {
+        comm: "vsys",
+        command: ["/bin/vsys"],
+      });
+      const { terminalRows } = await collector.sample();
+      const firstRow = present(
+        terminalRows?.find((row) => row.engine.address === first.address),
+        "first Herdr terminal",
+      );
+      const nextRow = present(
+        terminalRows?.find((row) => row.engine.address === next.address),
+        "next Herdr terminal",
+      );
+
+      const worker = present(port, "process worker");
+      const sent = spyOn(worker, "postMessage");
+      const receive = present(
+        worker.onmessage ?? undefined,
+        "worker reply handler",
+      );
+      const firstReply = Promise.withResolvers<() => void>();
+      worker.onmessage = (event) => {
+        worker.onmessage = receive;
+        firstReply.resolve(() => receive(event));
+      };
+      setDaemon("hold");
+      const previous = collector.readEngineDetail(firstRow.rowKey, firstRow.id);
+      pending.push(previous);
+      const releaseFirst = await firstReply.promise;
+      setDaemon("serve");
+
+      let sample: ReturnType<Collector["sample"]> | undefined;
+      let expireSample: (() => void) | undefined;
+      if (sampleTimesOut) {
+        holdSample = true;
+        const timers = spyOn(globalThis, "setTimeout");
+        try {
+          sample = collector.sample();
+          pending.push(sample);
+          const [expire] = present(timers.mock.calls[0], "sample deadline");
+          expireSample = () => expire();
+        } finally {
+          timers.mockRestore();
+        }
+      }
+      const switched = collector.readEngineDetail(nextRow.rowKey, nextRow.id);
+      pending.push(switched);
+      if (expireSample) {
+        expireSample();
+        // The sample gave up its read. Keep its incomplete snapshot from
+        // replacing the rows while the second detail checks its identity.
+        await publishing.promise;
+      }
+      expect(sent.mock.calls.map(([message]) => message.kind)).toEqual([
+        "herdr-core",
+      ]);
+      releaseFirst();
+
+      const [earlierDetail, nextDetail] = await Promise.all([
+        previous,
+        switched,
+      ]);
+      expect(nextDetail).toEqual({
+        kind: "proved",
+        name: "worker",
+        lines: ["next agent screen"],
+      });
+      expect(earlierDetail).toHaveProperty("kind", "identity");
+      expect(sent.mock.calls.map(([message]) => message.kind)).toEqual(
+        sampleTimesOut
+          ? ["herdr-core", "collect", "herdr-core"]
+          : ["herdr-core", "herdr-core"],
+      );
+      expect(
+        await collector.engineAttachCommand(nextRow.rowKey, nextRow.id),
+      ).toEqual([bin, "attach", next.address]);
+      publish.resolve();
+      if (sample) expect((await sample).processRead).toBe("unknown");
+    } finally {
+      publish.resolve();
+      collector.close();
+      await Promise.allSettled(pending);
+      f.cleanup();
     }
-    f.proc(42, "app.slice", {
-      comm: "herdr-core",
-      command: ["/bin/herdr-core", "serve"],
-    });
-    f.proc(process.pid, "app.slice", { comm: "vsys", command: ["/bin/vsys"] });
-    const { terminalRows } = await collector.sample();
-    const firstRow = present(
-      terminalRows?.find((row) => row.engine.address === first.address),
-      "first Herdr terminal",
-    );
-    const nextRow = present(
-      terminalRows?.find((row) => row.engine.address === next.address),
-      "next Herdr terminal",
-    );
-
-    const previous = collector.readEngineDetail(firstRow.rowKey, firstRow.id);
-    await started.promise;
-    const switched = collector.readEngineDetail(nextRow.rowKey, nextRow.id);
-    const checksWhileBlocked = proof.mock.calls.length;
-    firstProof.resolve(false);
-
-    const [earlierDetail, nextDetail] = await Promise.all([previous, switched]);
-    expect(checksWhileBlocked).toBe(1);
-    expect(nextDetail).toEqual({
-      kind: "proved",
-      name: "worker",
-      lines: ["next agent screen"],
-    });
-    expect(earlierDetail).toHaveProperty("kind", "identity");
-    expect(proof).toHaveBeenCalledTimes(2);
-    expect(
-      await collector.engineAttachCommand(nextRow.rowKey, nextRow.id),
-    ).toEqual([bin, "attach", next.address]);
-  } finally {
-    firstProof.resolve(false);
-    proof.mockRestore();
-    collector.close();
-    f.cleanup();
-  }
-});
+  },
+);
 
 test("closing Herdr terminal operations aborts the active query without returning a detail result", async () => {
   for (const operation of ["detail", "attachCommand"] as const) {
