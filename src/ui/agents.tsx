@@ -9,7 +9,7 @@ import type { Lane, Snapshot } from "../model/types";
 import type { Level } from "../model/verdict";
 import type { History } from "../store/history";
 import type { LaneSample } from "../store/lane-series";
-import { Agent, AgentSummary } from "./agent";
+import { Agent, AgentSummary, type ReadEngineDetail } from "./agent";
 import { narrowWidth, screenPad, sideWidth } from "./chrome";
 import {
   type Column,
@@ -27,7 +27,6 @@ import {
   amount,
   blockedText,
   bucketPeaks,
-  engineTerminalText,
   floorText,
   laneValue,
   share,
@@ -339,7 +338,6 @@ export function findLanes(lanes: Lane[], query: string, c: Config): Lane[] {
         lane.title,
         lane.engine?.address ?? "",
         lane.engine?.core ?? "",
-        lane.engine?.name ?? "",
         lane.cwd,
         lane.branch,
         lane.tool,
@@ -460,7 +458,7 @@ export function Agents({
   onCapture,
   onSwitch,
   onTerminal,
-  onEngineCapture,
+  onEngineDetail,
   onEngineJump,
   onOpenFiles,
   landing,
@@ -483,7 +481,7 @@ export function Agents({
   /** Moves the reader's tmux view; absent when vsys is outside that server. */
   onSwitch?: (paneId: string) => Promise<void>;
   onTerminal?: TerminalOpen;
-  onEngineCapture?: (rowKey: string, laneId: string) => Promise<string[]>;
+  onEngineDetail?: ReadEngineDetail;
   onEngineJump?: (rowKey: string, laneId: string) => Promise<void>;
   /** Reads a lane's open scratch files; the agent detail alone uses it. */
   onOpenFiles?: (pids: number[], dirs: string[]) => Promise<OpenFiles>;
@@ -662,7 +660,7 @@ export function Agents({
   const narrow = listWidth < narrowWidth;
   const terminalLabel = "Terminal";
   const engineWidths = lanes.flatMap((lane) =>
-    lane.engine ? [textWidth(safe(engineTerminalText(lane.engine)))] : [],
+    lane.engine ? [textWidth(safe(lane.engine.address))] : [],
   );
   const terminalColumn = (
     room = Number.POSITIVE_INFINITY,
@@ -872,7 +870,7 @@ export function Agents({
   };
   const engineCell = (lane: Lane, column: Column) => (
     <span attributes={ui.dim}>
-      {cell(column, lane.engine ? safe(engineTerminalText(lane.engine)) : "")}
+      {cell(column, safe(lane.engine?.address ?? ""))}
     </span>
   );
 
@@ -893,7 +891,7 @@ export function Agents({
         onCapture={onCapture}
         onSwitch={onSwitch}
         onTerminal={onTerminal}
-        onEngineCapture={onEngineCapture}
+        onEngineDetail={onEngineDetail}
         onEngineJump={onEngineJump}
         onOpenFiles={onOpenFiles}
         landing={landing}

@@ -190,8 +190,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     // because outside one there is no view to move, and a new terminal only
     // where xdg-terminal-exec is on PATH to open one.
     onCapture: capturePane,
-    onEngineCapture: (rowKey: string, laneId?: string) =>
-      session.captureEngine(rowKey, laneId),
+    onEngineDetail: (rowKey, laneId) =>
+      session.readEngineDetail(rowKey, laneId),
     onEngineJump: engineJump,
     // Read on the process thread, which a keystroke never waits behind.
     onOpenFiles: (pids, dirs) => session.openFiles(pids, dirs),

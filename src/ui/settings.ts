@@ -1,5 +1,4 @@
 import { type Config, choices, defaults } from "../config/config";
-import { agentRows } from "../model/lanes";
 import { shellLine } from "../model/shell";
 import type {
   Capability,
@@ -364,7 +363,6 @@ const incompleteReasons: Partial<
       ? "the io controller is not delegated to the groups below this session"
       : `${cap.detail} does not hand the io controller down to the groups below it`,
   tmux: "tmux is installed but no server is answering",
-  hc: "hc is installed but no Herdr core is running",
   "kernel-log":
     "journalctl answered with no kernel message this user can read, which usually takes membership of the systemd-journal group",
 };
@@ -425,7 +423,7 @@ export function capabilityLoss(
 ): string {
   if (cap.available) return "";
   if (cap.id === "hc" && cap.failure === "unreadable")
-    return "This sample has no verified Herdr terminals. Live screen reads and jumps require verification";
+    return "Herdr terminal names, screens and jumps require a successful live read";
   if (
     cap.id === "io-stat" &&
     cap.failure === "incomplete" &&
@@ -467,6 +465,7 @@ export function capabilityOffer(
  * must not send the reader looking for a kernel that lacks the interface.
  */
 export function capabilityReason(cap: Capability): string {
+  if (cap.id === "hc" && !cap.available && cap.detail) return cap.detail;
   switch (cap.failure) {
     case "absent":
       return absentReasons[cap.id];
@@ -488,30 +487,16 @@ export function capabilityReason(cap: Capability): string {
   }
 }
 
-export function capabilityDisplay(cap: Capability, c: Config, s: Snapshot) {
-  const reason = capabilityReason(cap);
-  if (cap.id === "hc" && !cap.available && cap.failure === "unreadable") {
-    if (agentRows(s).some((lane) => lane.engine?.status === "ready"))
-      return {
-        status: "partial read",
-        reason: "some Herdr terminal data could not be read",
-        loss: "Agents can still show names, read screens and jump for verified Herdr terminals",
-      } as const;
-    return {
-      status: "read failed",
-      reason,
-      loss: capabilityLoss(cap, c),
-    } as const;
-  }
+export function capabilityDisplay(cap: Capability, c: Config) {
   return {
     status: cap.available
       ? "available"
       : cap.id === "hc" && cap.failure === "absent"
         ? "missing"
-        : cap.id === "hc" && cap.failure === "incomplete"
-          ? "stopped"
+        : cap.id === "hc" && cap.failure === "unreadable"
+          ? "read failed"
           : "not available",
-    reason,
+    reason: capabilityReason(cap),
     loss: capabilityLoss(cap, c),
   } as const;
 }

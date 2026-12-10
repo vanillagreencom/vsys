@@ -28,6 +28,7 @@ import { laneText } from "../model/naming";
 import type { Lane, Snapshot } from "../model/types";
 import { type Level, processesUnread } from "../model/verdict";
 import type { History } from "../store/history";
+import type { ReadEngineDetail } from "./agent";
 import { Agents } from "./agents";
 import { attention, type Target, verdictItem } from "./attention";
 import { Builds } from "./builds-screen";
@@ -100,7 +101,7 @@ export interface AppProps {
   onCapture?: (paneId: string) => Promise<string[]>;
   onSwitch?: (paneId: string) => Promise<void>;
   onTerminal?: TerminalOpen;
-  onEngineCapture?: (rowKey: string, laneId: string) => Promise<string[]>;
+  onEngineDetail?: ReadEngineDetail;
   onEngineJump?: (rowKey: string, laneId: string) => Promise<void>;
   /**
    * Reads the scratch files a lane's processes hold open, off the thread
@@ -214,7 +215,7 @@ export function App({
   onCapture,
   onSwitch,
   onTerminal,
-  onEngineCapture,
+  onEngineDetail,
   onEngineJump,
   onOpenFiles,
   output,
@@ -551,8 +552,8 @@ export function App({
         onCapture={pinned ? undefined : onCapture}
         onSwitch={pinned ? undefined : onSwitch}
         onTerminal={pinned ? undefined : onTerminal}
-        onEngineCapture={onEngineCapture}
-        onEngineJump={onEngineJump}
+        onEngineDetail={pinned ? undefined : onEngineDetail}
+        onEngineJump={pinned ? undefined : onEngineJump}
         onOpenFiles={pinned ? undefined : onOpenFiles}
         landing={landing ?? undefined}
       />

@@ -116,8 +116,6 @@ export const statusClasses = {
   unread: "warning",
   "not available": "warning",
   missing: "warning",
-  stopped: "warning",
-  "partial read": "warning",
   "read failed": "warning",
   "Never checked": "warning",
   "Check overdue": "warning",

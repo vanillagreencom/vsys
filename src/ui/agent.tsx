@@ -14,7 +14,7 @@ import {
 import { safe } from "../model/export";
 import { laneRowKey, parentChain, processTree } from "../model/lanes";
 import { paneSocket, programName } from "../model/naming";
-import type { Lane, Snapshot } from "../model/types";
+import type { EngineDetail, Lane, Snapshot } from "../model/types";
 import type { History } from "../store/history";
 import type { LaneSample } from "../store/lane-series";
 import { badgeText, laneBadge, laneLevel, lowCap } from "./agents";
@@ -28,7 +28,6 @@ import {
   bucketPeaks,
   bytes,
   capText,
-  engineTerminalText,
   gap,
   laneValue,
   percent,
@@ -59,19 +58,13 @@ import {
   useKeepInView,
 } from "./widgets";
 
-/** The drill-down sections, closed until the reader opens one. */
 /** How many captured lines the section shows: the tail is what is happening. */
 const terminalLines = 12;
 type CapturedScreen = { lines: string[] } | { error: string };
-const engineReasons: Record<
-  Exclude<NonNullable<Lane["engine"]>["status"], "ready">,
-  string
-> = {
-  own: "This is the terminal you are reading in.",
-  unverified: "vsys could not verify that this terminal runs the agent.",
-  "other-core": "This terminal belongs to a different Herdr core.",
-  unavailable: "vsys could not read the Herdr core.",
-};
+export type ReadEngineDetail = (
+  rowKey: string,
+  laneId: string,
+) => Promise<EngineDetail>;
 
 function TerminalScreen({
   screen,
@@ -99,44 +92,6 @@ function TerminalScreen({
       {safe(line)}
     </Line>
   ));
-}
-
-function EngineScreen({
-  rowKey,
-  laneId,
-  time,
-  capture,
-}: {
-  rowKey: string;
-  laneId: string;
-  time: number;
-  capture: (rowKey: string, laneId: string) => Promise<string[]>;
-}) {
-  const [screen, setScreen] = useState<CapturedScreen | null>(null);
-  const pending = useRef<symbol | null>(null);
-  useEffect(
-    () => () => {
-      pending.current = null;
-    },
-    [],
-  );
-  // A new sample can refresh the screen, but must not replace a pending read.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: time is the refresh trigger
-  useEffect(() => {
-    if (pending.current !== null) return;
-    const request = Symbol();
-    pending.current = request;
-    const finish = (result: CapturedScreen) => {
-      if (pending.current !== request) return;
-      pending.current = null;
-      setScreen(result);
-    };
-    void capture(rowKey, laneId).then(
-      (lines) => finish({ lines }),
-      (error: unknown) => finish({ error: errorText(error) }),
-    );
-  }, [capture, rowKey, laneId, time]);
-  return <TerminalScreen screen={screen} kind="terminal" />;
 }
 
 const processColumns: Column[] = [
@@ -188,10 +143,12 @@ export function AgentIdentity({
   lane,
   snapshot,
   config: c,
+  engineName,
 }: {
   lane: Lane;
   snapshot: Snapshot;
   config: Config;
+  engineName?: string;
 }) {
   const procs = new Map(snapshot.procs.map((p) => [p.pid, p]));
   const proc = procs.get(lane.mainPid);
@@ -235,8 +192,16 @@ export function AgentIdentity({
           `${lane.cwd || "no worktree"}${lane.branch ? `  ${lane.branch}` : ""}  ·  ${(proc?.group ?? lane.cgroup).split("/").filter(Boolean).at(-1) ?? lane.cgroup}  ·  PID ${lane.mainPid ? lane.mainPid : gap}  ·  up ${age(lane.age)}`,
         )}
       </Line>
-      {lane.engine && (
-        <Field label="Terminal" value={engineTerminalText(lane.engine)} wrap />
+      {lane.engine && !lane.pane && (
+        <Field
+          label="Terminal"
+          value={
+            engineName
+              ? `${lane.engine.address} · ${engineName}`
+              : lane.engine.address
+          }
+          wrap
+        />
       )}
     </>
   );
@@ -345,7 +310,7 @@ export function Agent({
   onCapture,
   onSwitch,
   onTerminal,
-  onEngineCapture,
+  onEngineDetail,
   onEngineJump,
   onOpenFiles,
   landing,
@@ -384,7 +349,7 @@ export function Agent({
    * when xdg-terminal-exec is not on PATH, and then the row copies instead.
    */
   onTerminal?: TerminalOpen;
-  onEngineCapture?: (rowKey: string, laneId: string) => Promise<string[]>;
+  onEngineDetail?: ReadEngineDetail;
   onEngineJump?: (rowKey: string, laneId: string) => Promise<void>;
   /**
    * Reads the scratch files the lane's processes hold open. The read runs on
@@ -420,11 +385,49 @@ export function Agent({
   } | null>(null);
   const scroller = useRef<ScrollBoxRenderable | null>(null);
   const proc = snapshot.procs.find((p) => p.pid === lane.mainPid);
-  const engine = lane.engine;
-  const terminalKind =
-    engine?.status === "ready" ? "herdr" : lane.pane ? "tmux" : null;
-  const engineJump =
-    terminalKind === "herdr" && live ? onEngineJump : undefined;
+  const engine = lane.pane ? undefined : lane.engine;
+  const terminalKind = engine ? "herdr" : lane.pane ? "tmux" : null;
+  const rowKey = laneRowKey(lane);
+  const engineTarget =
+    live && engine && proc
+      ? JSON.stringify([rowKey, lane.id, proc.pid, proc.start])
+      : null;
+  const [engineReading, setEngineReading] = useState<{
+    target: string;
+    detail: EngineDetail;
+  } | null>(null);
+  const engineRequest = useRef<symbol | null>(null);
+  const engineDetail =
+    engineReading?.target === engineTarget ? engineReading.detail : null;
+  const engineJump = engineDetail?.kind === "proved" ? onEngineJump : undefined;
+  // Closing detail, pinning or replacing the process ends the read's lifetime.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the target and reader delimit the read's lifetime
+  useEffect(() => {
+    setEngineReading(null);
+    return () => {
+      engineRequest.current = null;
+    };
+  }, [engineTarget, onEngineDetail]);
+  // A sample refreshes the open detail without replacing a pending read.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sample time is the refresh trigger
+  useEffect(() => {
+    if (
+      engineTarget === null ||
+      !onEngineDetail ||
+      engineRequest.current !== null
+    )
+      return;
+    const request = Symbol();
+    engineRequest.current = request;
+    const finish = (detail: EngineDetail) => {
+      if (engineRequest.current !== request) return;
+      engineRequest.current = null;
+      setEngineReading({ target: engineTarget, detail });
+    };
+    void onEngineDetail(rowKey, lane.id).then(finish, (error: unknown) =>
+      finish({ kind: "identity", reason: errorText(error) }),
+    );
+  }, [engineTarget, onEngineDetail, rowKey, lane.id, snapshot.time]);
   const switches = onSwitch !== undefined && !lane.elsewhere;
   const server = paneSocket(proc);
   // An attach goes by socket path, and a stopped server's path may be served
@@ -618,7 +621,7 @@ export function Agent({
    */
   const goToTerminal = () => {
     if (engineJump) {
-      void engineJump(laneRowKey(lane), lane.id).catch(onError);
+      void engineJump(rowKey, lane.id).catch(onError);
       return;
     }
     // tmux moves a client to the pane it is already in by doing nothing, so
@@ -740,7 +743,17 @@ export function Agent({
       contentOptions={{ flexShrink: 0 }}
     >
       <box flexDirection="column" flexShrink={0} paddingX={screenPad}>
-        <AgentIdentity lane={lane} snapshot={snapshot} config={c} />
+        <AgentIdentity
+          lane={lane}
+          snapshot={snapshot}
+          config={c}
+          engineName={
+            engineDetail?.kind === "proved" ? engineDetail.name : undefined
+          }
+        />
+        {!terminalOpen && engineDetail?.kind === "identity" && (
+          <Empty text={safe(engineDetail.reason)} />
+        )}
         <box height={1} flexShrink={0} />
         <AgentTiles lane={lane} config={c} width={width - 4} />
         <box height={1} flexShrink={0} />
@@ -918,90 +931,78 @@ export function Agent({
                               value={engine.core}
                               wrap
                             />
-                            {engine.status !== "ready" ? (
-                              <Empty text={engineReasons[engine.status]} />
-                            ) : !live ? (
+                            {!live ? (
                               <Empty text="A terminal is read live; this is a past sample." />
-                            ) : !onEngineCapture ? (
+                            ) : !onEngineDetail ? (
                               <Empty text="Reading this terminal is unavailable." />
+                            ) : engineTarget === null ? (
+                              <Empty text="The agent process is missing from this sample." />
+                            ) : engineDetail?.kind === "identity" ? (
+                              <Empty text={safe(engineDetail.reason)} />
                             ) : (
-                              <EngineScreen
-                                key={`${engine.core}/${engine.address}`}
-                                rowKey={laneRowKey(lane)}
-                                laneId={lane.id}
-                                time={snapshot.time}
-                                capture={onEngineCapture}
+                              <TerminalScreen
+                                screen={engineDetail}
+                                kind="terminal"
                               />
                             )}
                           </>
                         )}
-                        {row.name === "Terminal" &&
-                          (terminalKind === "tmux" || !engine) && (
-                            <>
-                              {engine && (
-                                <>
-                                  <box height={1} flexShrink={0} />
-                                  <Field
-                                    label="tmux pane"
-                                    value={lane.address || lane.pane}
-                                    wrap
-                                  />
-                                </>
-                              )}
-                              {!lane.pane && (
-                                <Empty text="This agent exported no pane address, so vsys cannot find its terminal." />
-                              )}
-                              {/* `%9` is unique per tmux server, so the server this
+                        {row.name === "Terminal" && !engine && (
+                          <>
+                            {!lane.pane && (
+                              <Empty text="This agent exported no pane address, so vsys cannot find its terminal." />
+                            )}
+                            {/* `%9` is unique per tmux server, so the server this
                           vsys reads holds a `%9` of its own: reading or
                           switching would reach a stranger's pane. */}
-                              {lane.pane &&
-                                lane.elsewhere &&
-                                lane.server !== "stopped" && (
-                                  <Empty text="This pane belongs to a different tmux server, which vsys is not talking to." />
-                                )}
-                              {/* The server that handed out this handle is gone,
+                            {lane.pane &&
+                              lane.elsewhere &&
+                              lane.server !== "stopped" && (
+                                <Empty text="This pane belongs to a different tmux server, which vsys is not talking to." />
+                              )}
+                            {/* The server that handed out this handle is gone,
                           and whichever one answers on its socket now gives the
                           same handle to another pane. */}
-                              {lane.pane && lane.server === "stopped" && (
-                                <Empty text="The tmux server this pane belonged to has stopped, so vsys is not reading it." />
-                              )}
-                              {/* Reading it would draw this screen inside itself, and
+                            {lane.pane && lane.server === "stopped" && (
+                              <Empty text="The tmux server this pane belonged to has stopped, so vsys is not reading it." />
+                            )}
+                            {/* Reading it would draw this screen inside itself, and
                           one copy deeper on every sample after that. Live
                           only: `self` was read when the sample was taken, and
                           the vsys that took an older one may have been drawing
                           somewhere else entirely. */}
-                              {lane.self === "yes" && live && (
-                                <Empty text="vsys is drawing in this pane, so what it holds is this screen." />
-                              )}
-                              {/* vsys could not settle this lane's target against
+                            {lane.self === "yes" && live && (
+                              <Empty text="vsys is drawing in this pane, so what it holds is this screen." />
+                            )}
+                            {/* vsys could not settle this lane's target against
                           its own pane. Claiming it draws in this one would be
                           evidence vsys does not have, and reading it is the
                           mistake the whole section exists to avoid. */}
-                              {lane.self === "unknown" && live && (
-                                <Empty text="vsys cannot tell whether this pane is its own, so it is not reading it." />
-                              )}
-                              {/* A pane holds what it holds now, so reading one inside
+                            {lane.self === "unknown" && live && (
+                              <Empty text="vsys cannot tell whether this pane is its own, so it is not reading it." />
+                            )}
+                            {/* A pane holds what it holds now, so reading one inside
                           a view of an older sample would put the present
                           inside the past. Said here rather than blamed on the
                           server, which is reachable. */}
-                              {lane.pane && !lane.elsewhere && !live && (
-                                <Empty text="A pane is read live; this is a past sample." />
-                              )}
-                              {readable && live && !onCapture && (
-                                <Empty text="Reading a pane needs a tmux server this vsys can reach." />
-                              )}
-                              {readable && live && onCapture && (
-                                <TerminalScreen
-                                  screen={
-                                    captured?.pane === lane.pane
-                                      ? captured.screen
-                                      : null
-                                  }
-                                  kind="pane"
-                                />
-                              )}
-                            </>
-                          )}
+                            {lane.pane && !lane.elsewhere && !live && (
+                              <Empty text="A pane is read live; this is a past sample." />
+                            )}
+                            {readable && live && !onCapture && (
+                              <Empty text="Reading a pane needs a tmux server this vsys can reach." />
+                            )}
+                            {readable && live && onCapture && (
+                              <TerminalScreen
+                                screen={
+                                  captured?.pane === lane.pane
+                                    ? captured.screen
+                                    : null
+                                }
+                                kind="pane"
+                              />
+                            )}
+                          </>
+                        )}
                         {row.name === "Launch" && (
                           <>
                             <Field

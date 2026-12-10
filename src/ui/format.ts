@@ -115,12 +115,6 @@ export function laneValue(l: Lane, key: string, c: Config): string {
   if (key === "age") return age(l.age);
   return value === null || value === undefined ? gap : String(value);
 }
-export function engineTerminalText(
-  engine: NonNullable<Lane["engine"]>,
-): string {
-  return engine.name ? `${engine.address} · ${engine.name}` : engine.address;
-}
-
 /** `value` reads a column whose cell shows something other than the field. */
 export function sortLanes(
   lanes: Lane[],

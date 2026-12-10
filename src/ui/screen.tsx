@@ -17,7 +17,7 @@ export function mountScreen(
     | "onExport"
     | "onAction"
     | "onCapture"
-    | "onEngineCapture"
+    | "onEngineDetail"
     | "onEngineJump"
     | "onOpenFiles"
     | "onSwitch"

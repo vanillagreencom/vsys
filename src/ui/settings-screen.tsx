@@ -387,16 +387,13 @@ export function Settings({
   const sources = sourceCounts(s);
   const capabilities = s.capabilities.map((cap) => ({
     cap,
-    ...capabilityDisplay(cap, c, s),
+    ...capabilityDisplay(cap, c),
   }));
   const missing = capabilities.filter(
-    ({ status }) =>
-      status === "missing" ||
-      status === "stopped" ||
-      status === "not available",
+    ({ status }) => status === "missing" || status === "not available",
   ).length;
   const herdrReadIssue = capabilities.some(
-    ({ status }) => status === "partial read" || status === "read failed",
+    ({ status }) => status === "read failed",
   );
   const availability = [
     ...(missing ? [`${missing} not available`] : []),
@@ -651,7 +648,8 @@ export function Settings({
                         )}
                       </>
                     ) : (
-                      cap.detail && (
+                      cap.detail &&
+                      cap.detail !== reason && (
                         <Field label="Detail" value={cap.detail} wrap />
                       )
                     )}
