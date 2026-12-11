@@ -159,12 +159,24 @@ test("Home names and opens one agent per scope and Agents keeps each Herdr termi
     mainPid: sharedRoot.pid,
     account: "root",
   };
+  // A shell started in Herdr terminal t2, on its tty 7, holds the foreground
+  // until an agent it runs takes it.
+  const shellLauncher = processSnapshot({
+    ...launcher,
+    tty: 7,
+    pgrp: launcher.pid,
+    tpgid: launcher.pid,
+    env: { ...rootAccount, AGENT_RUNTIME_TERMINAL: "core-a/t2" },
+  });
   // Two agents inherit one claim. The older one is the agent Home would
   // name; the younger one has the lower PID, so each rank picks differently.
   const claimant = (pid: number, start: number, account: string) =>
     processSnapshot({
       pid,
       start,
+      tty: 7,
+      pgrp: pid,
+      tpgid: launcher.pid,
       env: {
         CLAUDE_CONFIG_DIR: `/accounts/${account}`,
         AGENT_RUNTIME_TERMINAL: "core-a/t2",
@@ -172,10 +184,9 @@ test("Home names and opens one agent per scope and Agents keeps each Herdr termi
     });
   const older = claimant(300, 200, "older");
   const younger = claimant(250, 300, "younger");
-  const foreground = (agent: Proc): Proc => ({
+  const foreground = (agent: Proc, tty = 7): Proc => ({
     ...agent,
-    tty: 7,
-    pgrp: agent.pid,
+    tty,
     tpgid: agent.pid,
   });
   const claimed = (agent: Proc, account: string) => ({
@@ -188,6 +199,10 @@ test("Home names and opens one agent per scope and Agents keeps each Herdr termi
     main: Proc;
     member: Proc;
     other?: Proc;
+    /** `other` runs under `member` rather than beside it. */
+    nested?: boolean;
+    /** The scope holds no process itself; its members are in a child cgroup. */
+    descendantOnly?: boolean;
     expected: Row[];
     home?: Row;
   }[] = [
@@ -248,42 +263,80 @@ test("Home names and opens one agent per scope and Agents keeps each Herdr termi
     // The claimant that holds the terminal's foreground wins, then the agent
     // Home would name, then the lowest PID; a zombie holds nothing.
     {
-      main: launcher,
+      main: shellLauncher,
       member: foreground(younger),
       other: older,
       expected: [claimed(younger, "younger")],
     },
     {
-      main: launcher,
+      main: shellLauncher,
       member: younger,
       other: foreground(older),
       expected: [claimed(older, "older")],
     },
     {
-      main: launcher,
+      main: shellLauncher,
       member: younger,
       other: older,
       expected: [claimed(older, "older")],
     },
     {
-      main: launcher,
+      main: shellLauncher,
       member: { ...foreground(younger), state: "Z" },
       other: older,
       expected: [claimed(older, "older")],
     },
+    // A nested agent holding the foreground of a PTY of its own cannot show
+    // the claimed terminal, though its PID is lower.
+    {
+      main: { ...tmuxWorker, env: rootAccount },
+      member: foreground(older),
+      other: foreground(younger, 8),
+      nested: true,
+      expected: [physicalRow, claimed(older, "older")],
+    },
+    // With no member in the scope's own cgroup, the oldest agent leads it.
+    {
+      main: older,
+      member: younger,
+      descendantOnly: true,
+      expected: [claimed(older, "older")],
+    },
   ];
-  for (const { main, member, other, expected, home = expected[0] } of cases) {
-    const children = (other ? [member, other] : [member]).map((agent) => ({
-      ...agent,
-      ppid: main.pid,
-    }));
+  for (const {
+    main,
+    member,
+    other,
+    nested,
+    descendantOnly,
+    expected,
+    home = expected[0],
+  } of cases) {
+    const children = [
+      { ...member, ppid: main.pid },
+      ...(other ? [{ ...other, ppid: nested ? member.pid : main.pid }] : []),
+    ];
     for (const members of [
       [...children, main],
       [main, ...children.toReversed()],
     ]) {
       const pids = members.map((member) => member.pid);
-      const scope = groupSnapshot({ pids, cpuPercent: 18 });
-      const sample = laneProjection([scope], members, defaults(), 1, panes);
+      const scope = groupSnapshot({
+        pids: descendantOnly ? [] : pids,
+        cpuPercent: 18,
+      });
+      const groups = descendantOnly
+        ? [
+            scope,
+            groupSnapshot({
+              path: `${scope.path}/payload`,
+              parent: scope.path,
+              name: "payload",
+              pids,
+            }),
+          ]
+        : [scope];
+      const sample = laneProjection(groups, members, defaults(), 1, panes);
       const rows = agentRows(sample);
       expect(
         rows.map((row) => ({

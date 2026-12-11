@@ -260,13 +260,21 @@ export function agentRows(
   });
 }
 
-/** The procfs facts hc's detail proof checks before it shows a terminal. */
-const servicesTerminal = (p: Proc): boolean =>
-  p.tty !== undefined &&
-  p.tty > 0 &&
+/**
+ * The procfs facts hc's detail proof checks before it shows a terminal: the
+ * claimant sits on the claimed terminal's tty and its group holds that tty's
+ * foreground. An unknown tty services nothing.
+ */
+const servicesTerminal = (p: Proc, tty: number | undefined): boolean =>
+  tty !== undefined &&
+  tty > 0 &&
+  p.tty === tty &&
   p.pgrp !== undefined &&
   p.pgrp === p.tpgid &&
   p.state !== "Z";
+
+/** Members in the order `scopeMain` ranks them: oldest first, then PID. */
+const byAge = (a: Proc, b: Proc): number => a.start - b.start || a.pid - b.pid;
 
 function engineClaim(
   agent: Proc,
@@ -289,48 +297,61 @@ interface ScopeSelection {
 /**
  * Who Home names and who holds each Herdr terminal, settled together so
  * Home's name and its open action point at one agent. Nested launches can
- * inherit one claim; the claimant whose group holds its tty's foreground is
- * the one hc can show, then the agent Home would name, then the lowest PID.
- * Members arrive in the kernel's listing order, which decides nothing, so
- * they are ranked in the order `scopeMain` uses.
+ * inherit one claim; the claimant hc can show wins, then the agent Home would
+ * name, then the lowest PID. `ordered` is the scope's members by `byAge`:
+ * the kernel's listing order decides nothing.
  */
 function scopeSelection(
   main: Proc | undefined,
-  members: Proc[],
+  ordered: Proc[],
   c: CollectionConfig,
 ): ScopeSelection {
-  const ordered = members.toSorted(
-    (a, b) => a.start - b.start || a.pid - b.pid,
-  );
   const named = accountSource(main, ordered);
   const preferred = named?.agent;
-  const outranks = (agent: Proc, held: Proc) =>
-    servicesTerminal(agent) !== servicesTerminal(held)
-      ? servicesTerminal(agent)
-      : (agent === preferred) !== (held === preferred)
-        ? agent === preferred
-        : agent.pid < held.pid;
+  const carried = new Map<
+    Proc,
+    { key: string; terminal: LaneEngineTerminal }
+  >();
+  for (const p of ordered) {
+    const terminal = engineClaim(p, c);
+    if (terminal) carried.set(p, { key: terminalKey(terminal), terminal });
+  }
+  // A nested agent on a PTY of its own inherits the claim but not the tty.
+  // The outermost carrier was started in the claimed terminal, so its tty is
+  // that terminal's; a nested carrier always starts after the one above it.
+  const terminalTty = new Map<string, number | undefined>();
+  const byPid = new Map(ordered.map((p) => [p.pid, p]));
+  for (const [p, { key }] of carried) {
+    if (terminalTty.has(key)) continue;
+    const parent = byPid.get(p.ppid);
+    if (parent && carried.get(parent)?.key === key) continue;
+    terminalTty.set(key, p.tty);
+  }
+  const outranks = (agent: Proc, held: Proc, key: string) => {
+    const tty = terminalTty.get(key);
+    const serves = servicesTerminal(agent, tty);
+    if (serves !== servicesTerminal(held, tty)) return serves;
+    if ((agent === preferred) !== (held === preferred))
+      return agent === preferred;
+    return agent.pid < held.pid;
+  };
   const claims: ScopeSelection["claims"] = new Map();
-  for (const agent of ordered) {
+  for (const [agent, { key, terminal }] of carried) {
     if (!agent.tool) continue;
-    const terminal = engineClaim(agent, c);
-    if (!terminal) continue;
-    const key = terminalKey(terminal);
     const held = claims.get(key);
-    if (!held || outranks(agent, held.agent))
+    if (!held || outranks(agent, held.agent, key))
       claims.set(key, { agent, terminal });
   }
-  const own = preferred?.tool ? engineClaim(preferred, c) : undefined;
+  const own = preferred?.tool ? carried.get(preferred) : undefined;
   if (!own) return { home: named, claims };
-  const homeKey = terminalKey(own);
-  const claimant = claims.get(homeKey)?.agent;
+  const claimant = claims.get(own.key)?.agent;
   return {
     home:
       claimant && claimant !== preferred
         ? accountSource(claimant, ordered)
         : named,
     claims,
-    homeKey,
+    homeKey: own.key,
   };
 }
 
@@ -565,11 +586,12 @@ export function laneProjection(
       processRead === "complete" ||
       (group !== undefined &&
         descendants(group).every((g) => g.pids.every((pid) => byPid.has(pid))));
+    const ordered = members.toSorted(byAge);
     const main =
       scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
-      members.find((p) => p.tool) ??
-      members[0];
-    const selection = scopeSelection(main, members, c);
+      ordered.find((p) => p.tool) ??
+      ordered[0];
+    const selection = scopeSelection(main, ordered, c);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
       group?.cpuPercent ??
