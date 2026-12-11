@@ -248,13 +248,112 @@ export function agentRows(
       ...terminal,
     }));
     const primary = lane.engine && terminalKey(lane.engine);
-    if (entries.some((row) => row.rowKey === primary)) return rows;
-    // An inherited claim can win elsewhere. Keep the physical scope under
-    // its own key without making an empty fallback a retained terminal row.
+    if (lane.pane === "" && entries.some((row) => row.rowKey === primary))
+      return rows;
+    // A root in a tmux pane keeps its pane row beside the terminal Home
+    // opens, and an inherited claim can win elsewhere. Either way the
+    // physical scope stays under its own key without making an empty
+    // fallback a retained terminal row.
     if (lane.rowKey === undefined) return [lane, ...rows];
-    const { rowKey: _, ...base } = lane;
+    const { rowKey: _key, engine: _engine, ...base } = lane;
     return [base, ...rows];
   });
+}
+
+/**
+ * The procfs facts hc's detail proof checks before it shows a terminal: the
+ * claimant sits on the claimed terminal's tty and its group holds that tty's
+ * foreground. An unknown tty services nothing.
+ */
+const servicesTerminal = (p: Proc, tty: number | undefined): boolean =>
+  tty !== undefined &&
+  tty > 0 &&
+  p.tty === tty &&
+  p.pgrp !== undefined &&
+  p.pgrp === p.tpgid &&
+  p.state !== "Z";
+
+/** Members in the order `scopeMain` ranks them: oldest first, then PID. */
+const byAge = (a: Proc, b: Proc): number => a.start - b.start || a.pid - b.pid;
+
+function engineClaim(
+  agent: Proc,
+  c: CollectionConfig,
+): LaneEngineTerminal | undefined {
+  return paneName(agent, c) === "" && paneSocket(agent) === ""
+    ? managedTerminal(agent.env)
+    : undefined;
+}
+
+interface ScopeSelection {
+  /** The agent Home names, and the environment its account is read from. */
+  home: ReturnType<typeof accountSource>;
+  /** Each terminal a member claims, held by the claimant that can show it. */
+  claims: Map<string, { agent: Proc; terminal: LaneEngineTerminal }>;
+  /** The terminal Home opens, when this scope keeps it. */
+  homeKey?: string;
+}
+
+/**
+ * Who Home names and who holds each Herdr terminal, settled together so
+ * Home's name and its open action point at one agent. Nested launches can
+ * inherit one claim; the claimant hc can show wins, then the agent Home would
+ * name, then the lowest PID. `ordered` is the scope's members by `byAge`:
+ * the kernel's listing order decides nothing.
+ */
+function scopeSelection(
+  main: Proc | undefined,
+  ordered: Proc[],
+  c: CollectionConfig,
+): ScopeSelection {
+  const named = accountSource(main, ordered);
+  const preferred = named?.agent;
+  const carried = new Map<
+    Proc,
+    { key: string; terminal: LaneEngineTerminal }
+  >();
+  for (const p of ordered) {
+    const terminal = engineClaim(p, c);
+    if (terminal) carried.set(p, { key: terminalKey(terminal), terminal });
+  }
+  // A nested agent on a PTY of its own inherits the claim but not the tty.
+  // The outermost carrier on a tty was started in the claimed terminal, so its
+  // tty is that terminal's; a nested carrier always starts after the one above
+  // it. A detached carrier holds no tty and says nothing about the terminal's.
+  const terminalTty = new Map<string, number>();
+  const byPid = new Map(ordered.map((p) => [p.pid, p]));
+  for (const [p, { key }] of carried) {
+    if (terminalTty.has(key) || p.tty === undefined || p.tty <= 0) continue;
+    const parent = byPid.get(p.ppid);
+    if (parent && carried.get(parent)?.key === key) continue;
+    terminalTty.set(key, p.tty);
+  }
+  const outranks = (agent: Proc, held: Proc, key: string) => {
+    const tty = terminalTty.get(key);
+    const serves = servicesTerminal(agent, tty);
+    if (serves !== servicesTerminal(held, tty)) return serves;
+    if ((agent === preferred) !== (held === preferred))
+      return agent === preferred;
+    return agent.pid < held.pid;
+  };
+  const claims: ScopeSelection["claims"] = new Map();
+  for (const [agent, { key, terminal }] of carried) {
+    if (!agent.tool) continue;
+    const held = claims.get(key);
+    if (!held || outranks(agent, held.agent, key))
+      claims.set(key, { agent, terminal });
+  }
+  const own = preferred?.tool ? carried.get(preferred) : undefined;
+  if (!own) return { home: named, claims };
+  const claimant = claims.get(own.key)?.agent;
+  return {
+    home:
+      claimant && claimant !== preferred
+        ? accountSource(claimant, ordered)
+        : named,
+    claims,
+    homeKey: own.key,
+  };
 }
 
 function identityDifferences<T extends LaneIdentity>(
@@ -301,10 +400,6 @@ export function laneProjection(
   const agentLane = (p: Proc) =>
     escaped(p, c, capabilities) || (!compared && p.tool !== null);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
-  const engineClaim = (agent: Proc) =>
-    paneName(agent, c) === "" && paneSocket(agent) === ""
-      ? managedTerminal(agent.env)
-      : undefined;
   const descendants = (group: Group) =>
     groups.filter(
       (g) =>
@@ -492,11 +587,12 @@ export function laneProjection(
       processRead === "complete" ||
       (group !== undefined &&
         descendants(group).every((g) => g.pids.every((pid) => byPid.has(pid))));
+    const ordered = members.toSorted(byAge);
     const main =
       scopeMain(group ? group.pids : members.map((p) => p.pid), memberIndex) ??
-      members.find((p) => p.tool) ??
-      members[0];
-    const source = accountSource(main, members);
+      ordered.find((p) => p.tool) ??
+      ordered[0];
+    const selection = scopeSelection(main, ordered, c);
     const cgroup = group?.path ?? main?.group ?? id;
     const cpu =
       group?.cpuPercent ??
@@ -520,7 +616,7 @@ export function laneProjection(
     const memoryPressure = group?.pressure.memory?.some ?? null;
     const row: Lane = {
       id,
-      ...identity(id, main, source, group),
+      ...identity(id, main, selection.home, group),
       cgroup,
       mainPid: main?.pid ?? 0,
       pids: members.map((p) => p.pid),
@@ -583,7 +679,7 @@ export function laneProjection(
         ? dangerousCap(capsGroup, groups, c.memoryFloor)
         : false,
     };
-    return { row, accountAgent: source?.agent };
+    return { row, selection };
   }
   for (const candidate of candidates) {
     const members = candidate.members.filter(
@@ -591,26 +687,12 @@ export function laneProjection(
     );
     const physical = lane(candidate.id, members, candidate.group);
     if (!physical) continue;
-    const { row: base, accountAgent } = physical;
+    const { row: base, selection } = physical;
     result.push(base);
-    for (const agent of members) {
-      if (!agent.tool) continue;
-      const terminal = engineClaim(agent);
-      if (!terminal) continue;
-      const key = terminalKey(terminal);
+    for (const [key, { agent, terminal }] of selection.claims) {
+      // Across scopes the earlier scope id keeps a shared claim.
       const previous = projected.get(key)?.row;
-      const namedByHome = agent === accountAgent;
-      // Nested launches can inherit the same claim. In this scope keep the
-      // agent Home names ahead of any other claimant, regardless of PID.
-      if (
-        previous &&
-        (previous.id < base.id ||
-          (previous.id === base.id &&
-            !namedByHome &&
-            (previous.mainPid === accountAgent?.pid ||
-              previous.mainPid <= agent.pid)))
-      )
-        continue;
+      if (previous && previous.id < base.id) continue;
       const selected = identity(
         base.id,
         agent,
@@ -625,7 +707,7 @@ export function laneProjection(
           mainPid: agent.pid,
           identity: identityDifferences(base, selected),
         },
-        home: namedByHome && base.pane === "" ? base : undefined,
+        home: key === selection.homeKey ? base : undefined,
       });
     }
   }

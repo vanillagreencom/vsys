@@ -158,6 +158,65 @@ test("Home lists the physical cgroup once and opens its matching projected agent
   }
 });
 
+test("Home opens the Herdr child that supplies its account when a tmux launcher leads the scope", async () => {
+  const launcher = processSnapshot({
+    pid: 4200,
+    tool: null,
+    comm: "bash",
+    command: ["/bin/bash"],
+    env: { TMUX_PANE: "%9" },
+  });
+  const child = processSnapshot({
+    pid: 4201,
+    ppid: launcher.pid,
+    start: 200,
+    env: {
+      CLAUDE_CONFIG_DIR: "/accounts/review",
+      AGENT_RUNTIME_TERMINAL: `${coreA}/${address}`,
+    },
+  });
+  const snapshot = {
+    ...emptySnapshot(),
+    groups: [groupSnapshot({ pids: [launcher.pid, child.pid] })],
+    procs: [launcher, child],
+  };
+  const s = {
+    ...snapshot,
+    ...laneProjection(snapshot.groups, snapshot.procs, defaults(), 8, {
+      own: "%1",
+      socket: "",
+      byId: new Map([["%9", { address: "review:1.1", window: "Review" }]]),
+    }),
+  };
+  const c = defaults();
+  const calls: string[] = [];
+  const t = await mount(
+    s,
+    c,
+    { width: 160, height: 42 },
+    {
+      onCapture: async (pane) => {
+        calls.push(`capture ${pane}`);
+        return ["TMUX PANE OUTPUT"];
+      },
+      onEngineDetail: async (key, laneId) => {
+        calls.push(`Herdr detail ${key} ${laneId}`);
+        return { kind: "proved", name: terminalName, lines: ["HERDR OUTPUT"] };
+      },
+    },
+  );
+  try {
+    await t.press(c.keys.busiest);
+    expect(selectedRow(t.frame())).toContain("4200");
+    await t.press("enter");
+    await openTerminal(t);
+    expect(t.frame()).toContain("HERDR OUTPUT");
+    expect(calls).toEqual([`Herdr detail ${keyA} ${scope}`]);
+  } finally {
+    await t.close();
+  }
+});
+
 test("open detail loses access when its terminal key moves to a different cgroup", async () => {
   const s = sharedSnapshot();
   const request = Promise.withResolvers<EngineDetail>();
