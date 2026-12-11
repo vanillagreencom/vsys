@@ -286,6 +286,15 @@ test("Home names and opens one agent per scope and Agents keeps each Herdr termi
       other: older,
       expected: [claimed(older, "older")],
     },
+    // A detached claimant holds no tty and says nothing about the terminal's,
+    // even when it is the oldest carrier under a launcher whose claim is
+    // unread.
+    {
+      main: { ...launcher, env: {}, envAvailable: false },
+      member: foreground(younger),
+      other: { ...older, tty: 0, tpgid: -1 },
+      expected: [claimed(younger, "younger")],
+    },
     // A nested agent holding the foreground of a PTY of its own cannot show
     // the claimed terminal, though its PID is lower.
     {

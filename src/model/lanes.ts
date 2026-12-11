@@ -317,12 +317,13 @@ function scopeSelection(
     if (terminal) carried.set(p, { key: terminalKey(terminal), terminal });
   }
   // A nested agent on a PTY of its own inherits the claim but not the tty.
-  // The outermost carrier was started in the claimed terminal, so its tty is
-  // that terminal's; a nested carrier always starts after the one above it.
-  const terminalTty = new Map<string, number | undefined>();
+  // The outermost carrier on a tty was started in the claimed terminal, so its
+  // tty is that terminal's; a nested carrier always starts after the one above
+  // it. A detached carrier holds no tty and says nothing about the terminal's.
+  const terminalTty = new Map<string, number>();
   const byPid = new Map(ordered.map((p) => [p.pid, p]));
   for (const [p, { key }] of carried) {
-    if (terminalTty.has(key)) continue;
+    if (terminalTty.has(key) || p.tty === undefined || p.tty <= 0) continue;
     const parent = byPid.get(p.ppid);
     if (parent && carried.get(parent)?.key === key) continue;
     terminalTty.set(key, p.tty);
