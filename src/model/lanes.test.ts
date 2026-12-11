@@ -93,7 +93,7 @@ test("managed rows with the same local address on different cores select indepen
   }
 });
 
-test("Agents keeps each Herdr terminal and the scope's account follows its terminal in either member order", () => {
+test("Home names and opens one agent per scope and Agents keeps each Herdr terminal in either member order", () => {
   const tmux = "/tmp/tmux/test,999,0";
   const rootAccount = { CLAUDE_CONFIG_DIR: "/accounts/root" };
   const tmuxWorker = processSnapshot({
@@ -140,6 +140,7 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
     command: ["/bin/bash"],
     env: rootAccount,
   });
+  const tmuxLauncher = { ...launcher, env: { TMUX: tmux, TMUX_PANE: "%1" } };
   // agent-confine retains the inherited Herdr claim inside a capped scope.
   const sharedRoot = processSnapshot({
     pid: 9000,
@@ -153,17 +154,43 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
     pid: 200,
     start: 200,
   });
-  const higherPidClaimant = processSnapshot({
-    ...sharedRoot,
-    start: 300,
-  });
   const rootTerminal = {
     ...herdrRow,
     mainPid: sharedRoot.pid,
     account: "root",
   };
-  const lowerTerminal = { ...herdrRow, mainPid: lowerPidClaimant.pid };
-  for (const { main, member, other, expected, reversedExpected = expected } of [
+  // Two agents inherit one claim. The older one is the agent Home would
+  // name; the younger one has the lower PID, so each rank picks differently.
+  const claimant = (pid: number, start: number, account: string) =>
+    processSnapshot({
+      pid,
+      start,
+      env: {
+        CLAUDE_CONFIG_DIR: `/accounts/${account}`,
+        AGENT_RUNTIME_TERMINAL: "core-a/t2",
+      },
+    });
+  const older = claimant(300, 200, "older");
+  const younger = claimant(250, 300, "younger");
+  const foreground = (agent: Proc): Proc => ({
+    ...agent,
+    tty: 7,
+    pgrp: agent.pid,
+    tpgid: agent.pid,
+  });
+  const claimed = (agent: Proc, account: string) => ({
+    ...herdrRow,
+    mainPid: agent.pid,
+    account,
+  });
+  type Row = typeof herdrRow | typeof physicalRow;
+  const cases: {
+    main: Proc;
+    member: Proc;
+    other?: Proc;
+    expected: Row[];
+    home?: Row;
+  }[] = [
     ...[
       tmuxWorker.env,
       { TMUX_PANE: "%1", AGENT_RUNTIME_TERMINAL: "core-a/t1" },
@@ -196,29 +223,63 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
       member: herdrWorker,
       expected: [herdrRow],
     },
+    // A tmux launcher keeps its pane row, and Home opens the Herdr child that
+    // supplies its account, whether or not the child holds the foreground.
+    ...[herdrWorker, foreground(herdrWorker)].map((child) => ({
+      main: tmuxLauncher,
+      member: child,
+      expected: [
+        {
+          ...physicalRow,
+          account: "herdr",
+          pane: "%1",
+          address: "dev:0.1",
+          window: "dev",
+        },
+        herdrRow,
+      ],
+      home: herdrRow,
+    })),
     {
       main: sharedRoot,
       member: lowerPidClaimant,
       expected: [rootTerminal],
     },
+    // The claimant that holds the terminal's foreground wins, then the agent
+    // Home would name, then the lowest PID; a zombie holds nothing.
     {
       main: launcher,
-      member: higherPidClaimant,
-      other: lowerPidClaimant,
-      expected: [rootTerminal],
-      reversedExpected: [lowerTerminal],
+      member: foreground(younger),
+      other: older,
+      expected: [claimed(younger, "younger")],
     },
-  ]) {
+    {
+      main: launcher,
+      member: younger,
+      other: foreground(older),
+      expected: [claimed(older, "older")],
+    },
+    {
+      main: launcher,
+      member: younger,
+      other: older,
+      expected: [claimed(older, "older")],
+    },
+    {
+      main: launcher,
+      member: { ...foreground(younger), state: "Z" },
+      other: older,
+      expected: [claimed(older, "older")],
+    },
+  ];
+  for (const { main, member, other, expected, home = expected[0] } of cases) {
     const children = (other ? [member, other] : [member]).map((agent) => ({
       ...agent,
       ppid: main.pid,
     }));
-    for (const { members, expectedRows } of [
-      { members: [...children, main], expectedRows: expected },
-      {
-        members: [main, ...children.toReversed()],
-        expectedRows: reversedExpected,
-      },
+    for (const members of [
+      [...children, main],
+      [main, ...children.toReversed()],
     ]) {
       const pids = members.map((member) => member.pid);
       const scope = groupSnapshot({ pids, cpuPercent: 18 });
@@ -234,11 +295,8 @@ test("Agents keeps each Herdr terminal and the scope's account follows its termi
           window: row.window,
           engine: row.engine,
         })),
-      ).toEqual(expectedRows);
-      const { key, account, engine } = present(
-        expectedRows[0],
-        "the scope's selected row",
-      );
+      ).toEqual(expected);
+      const { key, account, engine } = present(home, "the row Home opens");
       expect(
         sample.lanes.map((row) => ({
           key: laneRowKey(row),
