@@ -105,8 +105,9 @@ impl Declaration {
                 .selector_cmd
                 .as_deref()
                 .filter(|_| self.ci_declared && !is_conflict_range(proof)),
-            // A range fallback with declared CI can serve the exact worker
-            // snapshot, which already has a bound head, tree and base.
+            (ConflictCoverage::Exact, _) if self.gates_publication() => {
+                self.admitted(Need::Submit, proof, Reach::Own)
+            }
             (ConflictCoverage::Exact, _) => self.admitted(Need::Round, proof, Reach::Own),
             (ConflictCoverage::Restacked, _) => self.admitted(Need::Restack, proof, Reach::Carried),
         };
@@ -118,6 +119,52 @@ impl Declaration {
     /// both a selector and a CI context are declared.
     pub fn gates_publication(&self) -> bool {
         self.ci_declared && self.selector_cmd.is_some()
+    }
+
+    fn selected_comparison<'a>(&self, proof: &'a Proof) -> Option<&'a str> {
+        proof.class_base.as_deref().filter(|from| {
+            proof.scoped
+                && self.selector_cmd.as_deref() == Some(proof.cmd.as_str())
+                && proof.finding_prefix == self.finding_prefix
+                && (proof.base.is_empty() || proof.base == *from)
+        })
+    }
+
+    /// A conflict selector proves only the candidate it compared with its pinned base.
+    pub(super) fn exact_conflict_selection(
+        &self,
+        stage: &Stage,
+        stages: &[Stage],
+        (head, tree, base): (&str, &str, &str),
+    ) -> bool {
+        self.gates_publication()
+            && admitted_worker_pass(stage).is_some_and(|proof| {
+                proof.head == head
+                    && proof.tree == tree
+                    && proof.base == base
+                    && self.selected_comparison(proof) == Some(base)
+            })
+            && !stages
+                .iter()
+                .any(|s| starts_at_or_after(s.start, stage.start) && unpassed_at(tree, s, &[]))
+    }
+
+    /// An unread selector can leave a complete local proof under the ordinary rules.
+    pub(super) fn complete_conflict_fallback(
+        &self,
+        stage: &Stage,
+        stages: &[Stage],
+        (head, tree, base): (&str, &str, &str),
+    ) -> bool {
+        self.gates_publication()
+            && admitted_worker_pass(stage).is_some()
+            && self.proves(stage, Need::Submit, Reach::Own, &[])
+            && row_of((0, stage)).is_some_and(|row| {
+                row.head == head
+                    && row.tree == tree
+                    && (whole(&row) || partial_base(&row) == Some(base))
+                    && !voided(stages, tree, &row, &[])
+            })
     }
 
     /// The narrowest mode the declaration names: what a `missing` answer
@@ -402,60 +449,118 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
 }
 
+fn admitted_worker_pass(stage: &Stage) -> Option<&Proof> {
+    let proof = stage.proof.as_ref()?;
+    (stage.kind == StageKind::Validate
+        && stage.round_id.is_some()
+        && stage.end.is_some()
+        && stage.outcome == Some(StageOutcome::Pass)
+        && proof.reused.is_none())
+    .then_some(proof)
+}
+
+/// An admitted worker deferred its checks to the required merge group.
+pub(crate) fn queue_deferral(stage: &Stage) -> Option<(&Proof, &str)> {
+    let proof = admitted_worker_pass(stage)?;
+    let base = proof.queue_deferred.as_deref()?;
+    (proof.mode == ValidateMode::Ci
+        && !proof.scoped
+        && proof.ci_event.as_deref() == Some("merge_group"))
+    .then_some((proof, base))
+}
+
+/// Read the run that deferred this branch delta, unless a later local
+/// failure or unfinished run superseded it at either snapshot.
+pub(crate) fn queue_deferral_run(
+    stages: &[Stage],
+    tree: &str,
+    mut matches: impl FnMut(&Proof, &str) -> crate::error::Result<bool>,
+) -> crate::error::Result<Option<String>> {
+    for (index, stage) in stages.iter().enumerate().rev() {
+        let Some((proof, base)) = queue_deferral(stage) else {
+            continue;
+        };
+        if let Some(row) = row_of((index, stage))
+            && !voided(stages, &row.tree, &row, &[])
+            && !voided(stages, tree, &row, &[])
+            && matches(proof, base)?
+        {
+            return Ok(Some(row.run_dir));
+        }
+    }
+    Ok(None)
+}
+
 /// The admitted worker's result that authorizes publishing `tree` judged
-/// from `base` under a declared selector, newest first and not voided by
-/// a later run at the tree that did not pass:
-///
-/// - the selector's own pass at the tree under this declaration's selector
-///   and finding prefix, over exactly that comparison, whether required CI
-///   admitted the run or declined its class and the selector ran locally;
-///   or
-/// - a run whose start recorded that the queue policy left its selected
-///   suites over exactly that comparison to required merge-group CI.
+/// from `base`. A narrower comparison needs earlier proof of its tree.
 ///
 /// Only the controller's admission records a round on a validate stage: a
 /// run imported from its directory records none, and the worker can write
 /// that directory.
-fn worker_result(
-    stages: &[Stage],
-    tree: &str,
-    base: &str,
-    selector: &str,
-    declaration: &Declaration,
-) -> Option<ProofRow> {
-    if tree.is_empty() || base.is_empty() {
+fn worker_result(reader: &mut Reader<'_, '_>, request: &ReadProof) -> Option<Vec<ProofRow>> {
+    let base = request.base.as_deref().filter(|base| !base.is_empty())?;
+    if request.tree.is_empty() {
         return None;
     }
-    let selected = |proof: &Proof| {
-        proof.scoped
-            && proof.cmd == selector
-            && proof.finding_prefix == declaration.finding_prefix
-            && proof.class_base.as_deref() == Some(base)
-            && (proof.base.is_empty() || proof.base == base)
-    };
-    let deferred = |proof: &Proof| proof.queue_deferred.as_deref() == Some(base);
-    stages
+    let stages = reader.stages;
+    let mut rows: Vec<_> = stages
         .iter()
         .enumerate()
-        .filter(|(_, stage)| {
-            stage.kind == StageKind::Validate
-                && stage.round_id.is_some()
-                && stage.end.is_some()
-                && stage.outcome == Some(StageOutcome::Pass)
-                && stage.proof.as_ref().is_some_and(|proof| {
-                    proof.tree == tree
-                        && proof.reused.is_none()
-                        && (selected(proof) || deferred(proof))
-                })
-        })
         .filter_map(|(index, stage)| {
-            row_of((index, stage)).map(|mut row| {
-                row.worker_pass = true;
-                row
-            })
+            let proof = admitted_worker_pass(stage)?;
+            let selected = reader.declaration.selected_comparison(proof);
+            let comparisons = [selected, proof.queue_deferred.as_deref()];
+            let mut row = row_of((index, stage))?;
+            row.worker_pass = true;
+            (comparisons != [None, None]).then_some((row, comparisons))
         })
-        .filter(|row| !voided(stages, tree, row, &[]))
-        .max_by_key(|row| (row.start, row.index))
+        .collect();
+    rows.sort_unstable_by_key(|(row, comparisons)| {
+        std::cmp::Reverse((comparisons.contains(&Some(base)), row.start, row.index))
+    });
+
+    fn chain(
+        reader: &mut Reader<'_, '_>,
+        rows: &[(ProofRow, [Option<&str>; 2])],
+        (tree, head): (&str, Option<&str>),
+        base: &str,
+        before: Option<(u64, usize)>,
+    ) -> Option<Vec<ProofRow>> {
+        for (row, comparisons) in rows {
+            if row.tree != tree || !earlier(row, before) || voided(reader.stages, tree, row, &[]) {
+                continue;
+            }
+            if comparisons.contains(&Some(base)) {
+                return Some(vec![row.clone()]);
+            }
+            for from in comparisons.iter().copied().flatten() {
+                let Some(tree) = reader.compared_tree(from, head) else {
+                    continue;
+                };
+                let before = Some((row.start, row.index));
+                let coverage = Coverage::Direct(before);
+                let mut seen = vec![tree.clone()];
+                let complete = reader.covers(&tree, Some(from), Some(base), coverage, &mut seen);
+                if let Some(mut prior) = complete.or_else(|| {
+                    let snapshot = (tree.as_str(), Some(from));
+                    chain(reader, rows, snapshot, base, before)
+                }) {
+                    prior.insert(0, row.clone());
+                    return Some(prior);
+                }
+            }
+        }
+        None
+    }
+
+    let snapshot = (request.tree.as_str(), request.head.as_deref());
+    chain(reader, &rows, snapshot, base, None)
+}
+
+fn earlier(row: &ProofRow, before: Option<(u64, usize)>) -> bool {
+    before.is_none_or(|bound| {
+        (row.start, row.index) < bound && row.end.is_some_and(|end| end <= bound.0)
+    })
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -495,13 +600,16 @@ fn is_conflict_range(proof: &Proof) -> bool {
         && proof.ci_fallback.as_deref() == Some(crate::validate::RANGE_WORKER)
 }
 
-pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
+pub(super) fn is_conflict_local_selection(stage: &Stage) -> bool {
+    stage.proof.as_ref().is_some_and(|proof| {
+        matches!(proof.mode, ValidateMode::Full | ValidateMode::Range)
+            && proof.scoped
+            && proof.ci_fallback.as_deref() == Some("class-uncovered")
+    })
+}
+
+pub(super) fn conflict_attempt(stage: &Stage) -> Option<&Proof> {
     let proof = stage.proof.as_ref()?;
-    let scoped = if proof.mode == ValidateMode::Ci {
-        proof.scoped
-    } else {
-        local_pass_scope(proof)
-    };
     (stage.kind == StageKind::Validate
         && stage.end.is_some()
         && stage.outcome == Some(StageOutcome::Pass)
@@ -509,9 +617,18 @@ pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
         && !proof.head.is_empty()
         && !proof.tree.is_empty()
         && !proof.cmd.is_empty()
-        && proof.reused.is_none()
-        && scoped)
-        .then_some(proof)
+        && proof.reused.is_none())
+    .then_some(proof)
+}
+
+pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
+    conflict_attempt(stage).filter(|proof| {
+        if proof.mode == ValidateMode::Ci {
+            proof.scoped
+        } else {
+            local_pass_scope(proof)
+        }
+    })
 }
 
 /// Admit the original run for a conflict reuse. Git equivalence and newer
@@ -570,6 +687,17 @@ fn partial_base(row: &ProofRow) -> Option<&str> {
 /// as a fix round's head at delegation.
 pub type DocsOnly<'a> = dyn FnMut(&str) -> Option<bool> + 'a;
 
+/// The committed tree of a comparison strictly between the base and head.
+pub type ComparisonTree<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
+
+pub(crate) struct ReadContext<'a>(pub Option<usize>, pub Option<&'a mut ComparisonTree<'a>>);
+
+impl From<Option<usize>> for ReadContext<'_> {
+    fn from(bound_run: Option<usize>) -> Self {
+        Self(bound_run, None)
+    }
+}
+
 /// The reader. `tree_of` reads a base commit's committed tree, the one
 /// read a chain across rounds needs; `None` is a base that cannot be read,
 /// which is never coverage. `docs_only` judges a docs pass under a read
@@ -587,15 +715,18 @@ pub fn read(
 
 /// Also report an uncovered range base for the bound stage when it passed
 /// admission and was not voided, but the round's tree remains unproved.
-pub(super) fn read_with_bound_run(
+pub(crate) fn read_with_bound_run<'a>(
     stages: &[Stage],
     restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
     docs_only: &mut DocsOnly,
-    bound_run: Option<usize>,
+    context: impl Into<ReadContext<'a>>,
 ) -> (ProofRead, Option<String>) {
+    let ReadContext(bound_run, comparison_tree) = context.into();
+    let publication =
+        matches!(r.need, Need::Submit | Need::Restack) && declaration.gates_publication();
     let current = if r.need == Need::Round && r.round.is_some() && r.exception.is_some() {
         tree_of("HEAD")
     } else {
@@ -619,6 +750,7 @@ pub(super) fn read_with_bound_run(
         excused: excused_runs(stages, r, current.as_deref()),
         exception: r.exception.as_ref(),
         tree_of,
+        comparison_tree: comparison_tree.filter(|_| publication),
         docs_only,
         bound_run,
         unproved_range_base: None,
@@ -641,9 +773,7 @@ pub(super) fn read_with_bound_run(
         &r.tree,
         r.head.as_deref(),
         r.base.as_deref(),
-        Coverage::Direct {
-            recheck_docs: r.base.is_some(),
-        },
+        Coverage::Direct(None),
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
@@ -651,18 +781,8 @@ pub(super) fn read_with_bound_run(
     // Under a declaration that gates publication, the admitted worker's
     // result answers before a restack skip's carried rows: a reused
     // conflict pass leaves required CI pending and authorizes nothing.
-    if matches!(r.need, Need::Submit | Need::Restack)
-        && declaration.gates_publication()
-        && let Some(selector) = declaration.selector_cmd.as_deref()
-        && let Some(row) = worker_result(
-            stages,
-            &r.tree,
-            r.base.as_deref().unwrap_or_default(),
-            selector,
-            declaration,
-        )
-    {
-        return (answer(Verdict::Pending, vec![row], None), None);
+    if publication && let Some(rows) = worker_result(&mut reader, r) {
+        return (answer(Verdict::Pending, rows, None), None);
     }
     if let Some(RestackEvidence {
         skip,
@@ -747,7 +867,7 @@ pub(super) fn read_with_bound_run(
 }
 
 /// One read's rows, admission and the tree read it chains through.
-struct Reader<'a> {
+struct Reader<'a, 'comparison> {
     stages: &'a [Stage],
     /// A recovery reads the round's own rows alone.
     round: Option<&'a str>,
@@ -761,6 +881,7 @@ struct Reader<'a> {
     excused: Vec<&'a Stage>,
     exception: Option<&'a Exception>,
     tree_of: &'a mut dyn FnMut(&str) -> Option<String>,
+    comparison_tree: Option<&'comparison mut ComparisonTree<'comparison>>,
     docs_only: &'a mut DocsOnly<'a>,
     bound_run: Option<usize>,
     unproved_range_base: Option<String>,
@@ -768,11 +889,15 @@ struct Reader<'a> {
 
 #[derive(Clone, Copy)]
 enum Coverage {
-    Direct { recheck_docs: bool },
+    Direct(Option<(u64, usize)>),
     OrdinarySkip,
 }
 
-impl Reader<'_> {
+impl Reader<'_, '_> {
+    fn compared_tree(&mut self, from: &str, head: Option<&str>) -> Option<String> {
+        self.comparison_tree.as_deref_mut()?(from, head?)
+    }
+
     /// The item's own passes under the admission, newest first: closed
     /// `pass`, their own command, in an admitted mode running that mode's
     /// declared command, of the recovery's round where one is named.
@@ -806,9 +931,9 @@ impl Reader<'_> {
     /// The rows that prove `tree`, committed at `commit`, for a need judged
     /// from `base`: a whole row at the tree, a docs row while the tree is
     /// still docs-only against that base, a partial row over the need's
-    /// base, or a partial row whose base's committed tree is itself proven
-    /// (`visited` holds the trees on the chain, so a base whose tree is
-    /// already being read ends it). `None` where nothing does.
+    /// base, or a partial row whose base's committed tree is itself proven.
+    /// Legacy tree reads use `visited` to stop cycles. `None` where nothing
+    /// proves the tree.
     fn covers(
         &mut self,
         tree: &str,
@@ -820,19 +945,26 @@ impl Reader<'_> {
         if tree.is_empty() {
             return None;
         }
+        // Strict ancestry prevents cycles while allowing equal trees at
+        // distinct comparison commits.
+        let checks_ancestry =
+            matches!(coverage, Coverage::Direct(_)) && self.comparison_tree.is_some();
         let reach = match coverage {
-            Coverage::Direct { .. } => Reach::Own,
+            Coverage::Direct(_) => Reach::Own,
             Coverage::OrdinarySkip => Reach::Carried,
         };
         let rows: Vec<ProofRow> = self.rows(reach).filter(|row| row.tree == tree).collect();
         for row in rows {
-            if voided(self.stages, tree, &row, &self.excused) {
+            if matches!(coverage, Coverage::Direct(Some(bound))
+                if row.round_id.is_none() || !earlier(&row, Some(bound)))
+                || voided(self.stages, tree, &row, &self.excused)
+            {
                 continue;
             }
             if row.mode == ValidateMode::Docs {
                 let still_docs = match coverage {
                     Coverage::OrdinarySkip => true,
-                    Coverage::Direct { recheck_docs } => {
+                    Coverage::Direct(_) => {
                         let proof = self.stages[row.index].proof.as_ref()?;
                         // The conflict worker pins its docs classification
                         // base. An ordinary docs round instead records its
@@ -840,7 +972,7 @@ impl Reader<'_> {
                         let conflict = matches!(self.need, Need::Submit | Need::Restack)
                             && (self.conflict_run.is_some() || proof.class_base.is_some());
                         (!conflict || commit.is_some_and(|head| docs_scope_reaches(proof, head)))
-                            && (!recheck_docs
+                            && (base.is_none()
                                 || commit.is_some_and(|head| (self.docs_only)(head) == Some(true)))
                     }
                 };
@@ -858,11 +990,22 @@ impl Reader<'_> {
             if base == Some(from) {
                 return Some(vec![row]);
             }
-            if let Some(next) = (self.tree_of)(from)
+            let (next, coverage) = match coverage {
+                Coverage::Direct(before) if checks_ancestry => (
+                    self.compared_tree(from, commit),
+                    Coverage::Direct(before.map(|_| (row.start, row.index))),
+                ),
+                // Carried skips read the prior branch, whose base can differ
+                // from the base pinned by the publication comparison.
+                _ => ((self.tree_of)(from), coverage),
+            };
+            if let Some(next) = next
                 && !next.is_empty()
-                && !visited.contains(&next)
+                && (checks_ancestry || !visited.contains(&next))
             {
-                visited.push(next.clone());
+                if !checks_ancestry {
+                    visited.push(next.clone());
+                }
                 if let Some(mut chain) = self.covers(&next, Some(from), base, coverage, visited) {
                     chain.insert(0, row);
                     return Some(chain);
@@ -934,7 +1077,7 @@ pub fn restack(
     };
     let run = match files::last_pass(worktree)? {
         files::LastPass::Pass(run) => run,
-        files::LastPass::Red(dir) => return Ok(retest("newer-red", None, Some(&dir))),
+        files::LastPass::Red { dir, cause } => return Ok(retest(cause, None, Some(&dir))),
         files::LastPass::None => return Ok(retest("no-passing-run", None, None)),
     };
     let dir = Some(run.dir.as_path());

@@ -51,7 +51,7 @@ use agent_runtime::journal::{OutcomeWritten, Progress, RecordOutcome};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Locking};
 
-pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
+pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, ViewCheckout, WorktreeRelease};
 
 use lane_obligations::{LaneDischarge, LaneObligations, ValidationEnd, WorktreeEnd};
 
@@ -622,22 +622,28 @@ fn preservation_failure(item: &str, step: CloseStep, fields: &Map<String, Value>
     if step == CloseStep::Preserve {
         return true;
     }
-    if provider_close_unanswered(fields) {
+    if step != CloseStep::ProviderClose || provider_close_unanswered(fields) {
         return false;
     }
     let Some(cause) = fields.get("cause").and_then(Value::as_str) else {
         return false;
     };
-    let mut words = cause
-        .strip_prefix("lane-host-ssh: ")
-        .unwrap_or(cause)
-        .split_whitespace();
-    step == CloseStep::ProviderClose
-        && matches!(
-            words.next(),
-            Some("close-preserve-failed" | "close-preserve-branch-failed")
-        )
-        && words.next().and_then(|word| word.strip_prefix("item=")) == Some(item)
+    let cause = cause
+        .strip_prefix("lane-host-")
+        .and_then(|line| line.split_once(": "))
+        .map_or(cause, |(_, diagnostic)| diagnostic);
+    let mut words = cause.split_whitespace();
+    match words.next() {
+        Some("close-preserve-failed" | "close-preserve-branch-failed") => {
+            words.next().and_then(|word| word.strip_prefix("item=")) == Some(item)
+        }
+        // The checkout protection refusal is the provider's answer for the
+        // requested item without repeating the item key in the cause.
+        Some("close-unpushed") => {
+            fields.get("host_close").and_then(Value::as_str) == Some("refused")
+        }
+        _ => false,
+    }
 }
 
 /// A keep can replace a full close held solely on preservation. Read the
@@ -902,6 +908,7 @@ pub(super) struct LaneOperation<'a> {
     run: &'a Run<'a>,
     engine: Operation<'a>,
     lane: LaneObligations,
+    item: String,
     /// The lane's stamp the intent was written at: the keys' stamp for the
     /// moved-lane judgement.
     lane_since: Option<String>,
@@ -948,6 +955,7 @@ impl<'a> LaneOperation<'a> {
             run,
             engine,
             lane: LaneObligations::of(recorded.unwrap_or_default()),
+            item: intent.target.clone(),
             lane_since: members.lane_since,
             while_owner: intent.owner.clone(),
             reads: CloseReads::default(),
@@ -1432,11 +1440,46 @@ impl<'a> LaneOperation<'a> {
             )
     }
 
+    pub(super) fn mailbox_main<'common>(
+        common: &'common Path,
+        view: &Path,
+    ) -> Result<Option<&'common Path>> {
+        worktree::mailbox_main(common)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn view_checkout(root: &Path, view: &Path) -> Result<ViewCheckout> {
+        worktree::view_checkout(root)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn view_mailbox_destination<'common>(
+        root: &Path,
+        common: Option<&'common Path>,
+        git: &ViewCheckout,
+        view: &Path,
+    ) -> Result<Option<&'common Path>> {
+        worktree::mailbox_destination(root, common, git)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn recover_view_mailbox(
+        &mut self,
+        main: &Path,
+        item: &str,
+        view: &Path,
+    ) -> Result<()> {
+        let _signalled = self.engine.signal()?;
+        worktree::recover_mailbox(&self.run.settings.worktree_cli, main, item).map_err(|e| {
+            super::grants::view_remove_failed(e.held.as_deref().unwrap_or(view), &e.cause)
+        })
+    }
+
     /// Release the lane's worktree the set records, or keep it with its
     /// reason, by this operation's own reads: the path gone discharges
     /// `worktree-gone`; a linked worktree (its `.git` a file,
-    /// git-worktree(1) § DETAILS) with a dirty tree or commits no other ref
-    /// reaches is kept `dirty` or `unmerged`; a clean, merged one is
+    /// git-worktree(1) § DETAILS) with a dirty tree or commits whose landing
+    /// is unproved is kept `dirty` or `unmerged`; a clean, merged one is
     /// removed, after the engine's signal is written, by the worktree
     /// package's `remove`, the one owner of what a removal must preserve (it
     /// moves every lane mailbox under the worktree to the main checkout's
@@ -1456,7 +1499,7 @@ impl<'a> LaneOperation<'a> {
             return Ok(None);
         };
         let common = self.checkout_common(lane);
-        let release = match worktree::plan(&path, &common) {
+        let release = match worktree::plan(&path, &common, &self.run.settings.worktree_cli) {
             worktree::Plan::Answered(release) => {
                 self.discharge_read(LaneDischarge::Worktree {
                     path,
@@ -1593,13 +1636,15 @@ impl<'a> LaneOperation<'a> {
         self.reads.invalidate_sandbox();
         let answer = hosted::close(&scripts, host, &lane.item, merged, preserve, proof);
         match &answer {
-            Ok(_) => self.close_step_answered(CloseStep::ProviderClose),
-            // A failed dispatch or a non-protocol failure cannot answer for
-            // an earlier command. The current command's failure is recorded.
-            Err(hosted::Asked::Failed(_)) if !pending => {
+            Ok(hosted::HostClosed::Closed { .. }) => {
+                self.close_step_answered(CloseStep::ProviderClose)
+            }
+            // An answered refusal clears this dispatch. An earlier close
+            // with no answer can still run after this provider answers.
+            Ok(hosted::HostClosed::Refused { .. }) | Err(hosted::Asked::Failed(_)) if !pending => {
                 self.close_step_answered(CloseStep::ProviderClose);
             }
-            Err(_) => {}
+            Ok(hosted::HostClosed::Refused { .. }) | Err(_) => {}
         }
         Ok(HostCloseDispatch::Provider(answer))
     }
@@ -1797,6 +1842,13 @@ impl<'a> LaneOperation<'a> {
                     observation[key] = value.clone();
                 }
             }
+            if let Some(receipt) = retained_provider_receipt(
+                &self.item,
+                &prior["host_close"],
+                &observation["host_close"],
+            ) {
+                observation["host_close"] = json!(receipt);
+            }
             if self.owes_mail_power()
                 && observation.get("mail_power_restore").is_none()
                 && let Some(cause) = prior.get("mail_power_restore")
@@ -1836,6 +1888,20 @@ impl<'a> LaneOperation<'a> {
             engine.refuse(cause, observation)
         })
     }
+}
+
+fn retained_provider_receipt<'a>(item: &str, prior: &'a Value, current: &Value) -> Option<&'a str> {
+    let receipt = prior
+        .as_str()
+        .filter(|line| hosted::close_receipt(item, line))?;
+    // Absence cannot tell us where the provider put the archive.
+    (current.is_null()
+        || receipt.starts_with("kept=")
+            && current
+                .as_str()
+                .and_then(|line| line.strip_prefix("closed=absent item="))
+                == Some(item))
+    .then_some(receipt)
 }
 
 /// The checkout at `project` brought to the landed base by the orch
@@ -1969,12 +2035,13 @@ pub(super) fn apply_request(
 
 /// The accounts judge over this fleet's charges for one request, read with
 /// the kernel's readers (`agent-runtime accounts pick` in process).
-pub(super) fn pick_account(
+pub(super) fn pick_account<'a>(
     settings: &Settings,
     path: &Path,
     lane_host: &str,
+    replaces: Option<&str>,
     request: &agent_runtime::accounts::PickRequest,
-    now: u64,
+    time: impl Into<agent_runtime::accounts::ReadTime<'a>>,
 ) -> agent_runtime::accounts::PickAnswer {
     let host = ops::Host::kernel();
     ops::accounts::pick_fleet(
@@ -1982,10 +2049,10 @@ pub(super) fn pick_account(
         path,
         &host,
         Some(lane_host),
-        None,
+        replaces,
         request,
         agent_runtime::accounts::Naming::Judge,
-        now,
+        time,
     )
 }
 
@@ -2386,6 +2453,27 @@ mod tests {
         assert_eq!(kept.outcome, Outcome::Confirmed);
         assert!(w.lane.is_dir());
         assert!(!dispatched.exists());
+    }
+
+    #[test]
+    fn a_provider_archive_receipt_survives_only_missing_or_less_informative_answers() {
+        let kept = "kept=/archives/KEN-H.bundle";
+        let absent = "closed=absent item=KEN-H";
+        for (prior, current, expected) in [
+            (kept, None, Some(kept)),
+            (kept, Some(absent), Some(kept)),
+            (kept, Some("kept=/archives/new.bundle"), None),
+            (kept, Some("refused"), None),
+            (absent, None, Some(absent)),
+            ("closed=absent item=KEN-OTHER", None, None),
+            ("unanswered", None, None),
+        ] {
+            assert_eq!(
+                retained_provider_receipt("KEN-H", &json!(prior), &json!(current)),
+                expected,
+                "{prior}, {current:?}"
+            );
+        }
     }
 
     #[test]

@@ -391,8 +391,9 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    - On retry, reuse receipts already in `## Callers` for the same PR, consumer and notice. The overseer sends the notice once for each consumer through [peer mail](../references/peer-mail.md#addressing), with the PR link and item ID when there is one. A lane asks its own overseer through [Lane mail](../references/skill-rules.md#lane-mail) and waits for the receipts in `## Callers`. A lane with the `session` channel hands the pending notice back under that same section.
    - Use Jarvis's registered mailbox through the same peer send when `overseer-absent` confirms absence or `no-reader` confirms the recorded overseer is offline. Keep the consumer name in the notice to Jarvis. Record any receipt from the consumer mailbox as well. A receipt with `reader-unjudged` confirms the append. An unreadable record or other failed send leaves delivery unresolved.
-   - Use the PR body's `## Callers` as the sole record of each confirmed sent notice ID and its receipt, including the receipt time. Bind each entry to the PR, consumer, recipient and notice it covers. Resolve an uncertain send from the existing peer-mail record before retrying the send. For an uncertain body write, reread the live `## Callers` section before retrying the write.
+   - Record each confirmed send in the live PR body's `## Callers` as `- Consumer notice receipt for OWNER/REPO: recipient=RECIPIENT id=ID at=UTC`. Use the fields and offline suffix in [publication.md § PR body](../references/publication.md#pr-body). Resolve an uncertain send from the existing peer-mail record before retrying the send. For an uncertain body write, reread the live `## Callers` section before retrying the write.
    - Reread the live PR body. Continue only when the live head and notice still match and `## Callers` holds a confirmed receipt for every required recipient. A moved head returns to § 3. A changed notice or recipient list repeats this check. An unresolved delivery hands back through [Stop routes](../references/merge-contracts.md#stop-routes).
+   - After either attempt, [record the merge decision](../references/merge-attempt.md#record-the-merge-decision), including the confirmed unarm on exit 1. If stderr starts with `pr-merge: consumer-notice-format`, `pr-merge: consumer-notice-receipt-missing` or `pr-merge: consumer-notice-body-unreadable`, keep the refusal line and hand back through [Stop routes](../references/merge-contracts.md#stop-routes). Take this route before calling `ci-classify-refusal` for the direct attempt or following the explicit queue arm's catch-all.
 
    **Merge route.** `pr-merge` picks the route, and no step here judges it.
 
@@ -647,7 +648,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    Close the item out before any worktree removal, whatever the item's tracker state: Done, Verifying, or In Review with a box still open.
 
-   - Verified merge close-out can delete the lane's recorded review checkpoints from origin. See [lane close outcomes](../references/lane-reach.md#what-the-close-does) for the recorded outcomes. A hold on stopping or removing a hosted lane's host does not cover this close-out.
+   - Verified merge close-out can delete the lane's recorded review checkpoints and round save refs from origin. See [lane close outcomes](../references/lane-reach.md#what-the-close-does) for the recorded outcomes. A hold on stopping or removing a hosted lane's host does not cover this close-out.
    - An `unconfirmed` receipt entry means the remote deletion result is unknown. Repeat the named merged close to check the recorded ref and retry only at its recorded tip.
    - The overseer's close never runs it for an open item: it refuses `lane-live` while the record stands.
    - Pass no `--state-dir`: the runtime resolves the state folder the run's launch names.
@@ -770,7 +771,7 @@ Read when a merge call or a queue wait finds this PR closed without a merge. [me
 4. Push the branch before retirement, and only then record the stop. The first command is [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]"}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
+   .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]","pr_number":[PR_NUMBER]}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
    ```
 
    - On success, post the comment by Stop routes, report `pr-closed-unmerged` and end with the lane's final return.

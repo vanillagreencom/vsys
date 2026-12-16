@@ -560,7 +560,9 @@ pub struct ClosingMail {
 
 /// The mail a close's observation carries ([`ClosingMail`]) said as the
 /// duty says a lane's drain, and the lane's cursor moved past it, so no
-/// later read says it again. An observation with no `mail` says nothing.
+/// later read says it again. An older snapshot without the positions a
+/// partial replay needs says only `closing-mail-position-unread` and leaves
+/// the cursor. An observation with no `mail` says nothing.
 pub fn closing_mail(
     item: &str,
     observation: Option<&serde_json::Value>,
@@ -568,20 +570,42 @@ pub fn closing_mail(
     events: &mut Vec<Event>,
     changes: &mut Vec<Change>,
 ) {
-    let Some(mail) = observation
+    let Some(mut mail) = observation
         .and_then(|o| o.get("mail"))
         .and_then(|m| serde_json::from_value::<ClosingMail>(m.clone()).ok())
     else {
         return;
     };
     let cursor = MailCursor::parse(baseline.get(LANE_MAIL, item));
+    let replaced = replaced(cursor.announced, &cursor.first, mail.count, &mail.first);
+    let prior = if replaced { 0 } else { cursor.announced };
+    if prior >= mail.count {
+        return;
+    }
+    if prior != 0 {
+        // Old drains omitted positions and filtered answered asks. Keep
+        // the saved mail and cursor intact when their overlap is unknown.
+        if mail
+            .envelopes
+            .iter()
+            .any(|envelope| envelope.line.is_none())
+        {
+            events.push(Event::Tail(format!(
+                "closing-mail-position-unread item={item} cursor={prior} count={} saved=close-observation",
+                mail.count
+            )));
+            return;
+        }
+        mail.envelopes
+            .retain(|envelope| envelope.line.is_some_and(|line| line > prior));
+    }
     let mut turn = Turn::default();
     turn.say_lane(
         baseline,
         item,
         &Read {
-            prior: cursor.announced,
-            replaced: replaced(cursor.announced, &cursor.first, mail.count, &mail.first),
+            prior,
+            replaced,
             count: mail.count,
             first: &mail.first,
             envelopes: &mail.envelopes,
@@ -653,18 +677,19 @@ fn unread_publication(cause: impl Display) -> Error {
     }
 }
 
-/// Checkpoint publications recover an active round on a lane-owned ref. The
+/// A round's review checkpoint or save recovers it on a lane-owned ref. The
 /// publishing boundary checks the actual round ID and its bound head.
 fn publication_recovery(request: &PublicationRequest) -> bool {
-    let prefix = format!(
-        "refs/heads/recovery/{}-review-",
-        request.item.to_ascii_lowercase()
-    );
-    request
-        .reference
-        .strip_prefix(&prefix)
-        .and_then(|round| round.split_once('-'))
-        .is_some_and(|(time, nonce)| time.parse::<u128>().is_ok() && nonce.parse::<u32>().is_ok())
+    let item = request.item.to_ascii_lowercase();
+    ["review", "save"].iter().any(|kind| {
+        request
+            .reference
+            .strip_prefix(&format!("refs/heads/recovery/{item}-{kind}-"))
+            .and_then(|round| round.split_once('-'))
+            .is_some_and(|(time, nonce)| {
+                time.parse::<u128>().is_ok() && nonce.parse::<u32>().is_ok()
+            })
+    })
 }
 
 fn publication_destination(request: &PublicationRequest, attached_branch: &str) -> bool {
@@ -1643,6 +1668,30 @@ mod tests {
     }
 
     #[test]
+    fn branch_publication_reaches_the_attached_branch_or_a_rounds_recovery_ref() {
+        let round = "1797280241831519712-19403";
+        for (reference, admitted) in [
+            ("refs/heads/ken-1".to_owned(), true),
+            (format!("refs/heads/recovery/ken-1-review-{round}"), true),
+            (format!("refs/heads/recovery/ken-1-save-{round}"), true),
+            (format!("refs/heads/recovery/ken-2-save-{round}"), false),
+            ("refs/heads/recovery/ken-1-save-latest".to_owned(), false),
+            (format!("refs/heads/recovery/ken-1-stash-{round}"), false),
+            ("refs/heads/main".to_owned(), false),
+        ] {
+            let request = serde_json::json!({
+                "kind": "shared-publication", "item": "KEN-1", "repo": "owner/repo",
+                "ref": reference, "head": "a".repeat(40), "transport": {"kind": "branch"},
+            });
+            assert_eq!(
+                publication_destination(&serde_json::from_value(request).unwrap(), "ken-1"),
+                admitted,
+                "{reference}"
+            );
+        }
+    }
+
+    #[test]
     fn publication_evidence_budget_expires_with_the_publisher_wait() {
         let now = 1_769_700_000;
         let stamp = |at| agent_runtime::clock::iso_utc(at);
@@ -1794,6 +1843,30 @@ mod tests {
         closing_mail("KEN-1", Some(&none), &baseline, &mut events, &mut changes);
         closing_mail("KEN-1", None, &baseline, &mut events, &mut changes);
         assert!(events.is_empty() && changes.is_empty());
+
+        for (cursor, ambiguous) in [("2 a-1", true), ("3 a-1", false), ("4 a-1", false)] {
+            let mut baseline = Baseline::default();
+            baseline.apply(Change::Set {
+                kind: LANE_MAIL.to_owned(),
+                identity: "KEN-1".to_owned(),
+                value: cursor.to_owned(),
+            });
+            let mut events = Vec::new();
+            closing_mail(
+                "KEN-1",
+                Some(&observation),
+                &baseline,
+                &mut events,
+                &mut changes,
+            );
+            assert!(changes.is_empty(), "{cursor}: {changes:?}");
+            if ambiguous {
+                assert!(matches!(events.as_slice(), [Event::Tail(line)] if
+                    line.starts_with("closing-mail-position-unread item=KEN-1 ")));
+            } else {
+                assert!(events.is_empty(), "{cursor}: {events:?}");
+            }
+        }
     }
 
     /// The rows' wire forms: a replacement is judged by its first id and

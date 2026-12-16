@@ -12,6 +12,7 @@ use agent_runtime::host;
 use agent_runtime::record::Locking;
 
 use crate::marker;
+use crate::ops::admission::{WORKTREE_INDEX_ARGS, worktree_index_entries};
 use crate::ops::push;
 use crate::settings::Settings;
 use crate::watch::github;
@@ -42,8 +43,8 @@ pub(in crate::effects) enum KeptReason {
     /// worktree is never judged, as that removal refuses it and the reads
     /// are data no setting changes.
     Submodules,
-    /// `HEAD` carries commits no other local or remote ref reaches:
-    /// removal would lose them.
+    /// Neither another local or remote ref nor the worktree package's
+    /// exact-tip landing check accounts for the checkout's commits.
     Unmerged,
     /// The pinned status read of `judge_worktree` (`host.rs`) names
     /// modified or untracked files, a claim worktree's by-design deletions
@@ -148,7 +149,8 @@ fn read_worktree(path: &str) -> WorktreeRead {
 /// (`holds_submodule`), its tree is dirty (the status read below lists a
 /// line that is dirt), or its `HEAD` carries a commit no other local or
 /// remote ref reaches (`git rev-list` with every ref but its own branch
-/// negated), which removal would lose. `Err` is a read that failed.
+/// negated) and the worktree package cannot prove that exact checkout tip
+/// landed. `Err` is a required read that failed.
 ///
 /// A worktree holding a submodule is kept `submodules` and never judged:
 /// git's own unforced `worktree remove` refuses it
@@ -184,7 +186,7 @@ fn read_worktree(path: &str) -> WorktreeRead {
 /// change, a modification) still is; in any other mode, or none, every
 /// line is dirt. The mark is read with `--default ""`, so an absent key is
 /// no mode and a config that cannot be read is a failed read.
-fn judge_worktree(pinned: &Pinned) -> std::result::Result<Option<KeptReason>, String> {
+fn judge_worktree(pinned: &Pinned, cli: &Path) -> std::result::Result<Option<KeptReason>, String> {
     if holds_submodule(pinned)? {
         return Ok(Some(KeptReason::Submodules));
     }
@@ -235,7 +237,62 @@ fn judge_worktree(pinned: &Pinned) -> std::result::Result<Option<KeptReason>, St
         args.extend(["--branches", "--remotes"]);
     }
     let unreached = git_lines(pinned, "rev-list", &args)?;
-    Ok((!unreached.is_empty()).then_some(KeptReason::Unmerged))
+    if unreached.is_empty() {
+        return Ok(None);
+    }
+    if let Some(branch) = branch.first()
+        && checkout_merged(cli, pinned, branch)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(KeptReason::Unmerged))
+}
+
+fn checkout_merged(cli: &Path, pinned: &Pinned, branch: &str) -> std::result::Result<bool, String> {
+    let before = git_lines(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let [tip] = before.as_slice() else {
+        return Err("merged:no checkout tip".to_owned());
+    };
+    // The package reads the forge from the main checkout. Passing only the
+    // branch and tip keeps this call out of the lane's Git administration.
+    let output = host::run_tagged_in(
+        "worktree",
+        "worktree",
+        cli,
+        "merged",
+        &["merged", "--branch", branch, "--tip", tip],
+        host::Place {
+            cwd: Some(&pinned.main),
+            env: &close_env(&github::renewed_credential()),
+        },
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| format!("merged:{e}"))?;
+    let stderr = host::stderr_text(&output);
+    let merged = match output.status.code() {
+        Some(0) if output.stdout.strip_suffix(b"\n") == Some(tip.as_bytes()) => true,
+        Some(0) => return Err("merged:invalid proof tip".to_owned()),
+        Some(1)
+            if output.stdout.is_empty()
+                && keyed_lines(&stderr).any(|(key, _)| key == "unmerged") =>
+        {
+            false
+        }
+        _ => {
+            let detail = stderr
+                .lines()
+                .rfind(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            return Err(format!("merged:{} {detail}", output.status));
+        }
+    };
+    let after = git_lines(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let branch_after = git_lines(pinned, "branch", &["branch", "--show-current"])?;
+    if before != after || branch_after.first().map(String::as_str) != Some(branch) {
+        return Err("merged:checkout moved during proof".to_owned());
+    }
+    Ok(merged)
 }
 
 /// Run the worktree package's `remove` on `path` through the one runner,
@@ -284,6 +341,205 @@ fn package_remove(cli: &Path, main: &str, path: &str) -> std::result::Result<Rem
 fn keyed_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.lines()
         .filter_map(|line| line.strip_prefix("worktree-")?.split_once(": "))
+}
+
+pub(in crate::effects) enum ViewCheckout {
+    Direct(PathBuf),
+    Linked(PathBuf),
+    Ancestor(PathBuf),
+    Absent,
+}
+
+fn checkout_git(root: &Path) -> std::result::Result<Option<marker::Checkout>, String> {
+    match marker::located(root) {
+        Ok(Ok(git)) => Ok(Some(git)),
+        Ok(Err(words))
+            if words.starts_with("fatal: not a git repository (or any ")
+                && std::fs::symlink_metadata(root.join(".git"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Ok(Err(words)) => Err(format!("checkout-git-unreadable: {words}")),
+        Err(error) => Err(format!("checkout-git-unreadable: {error}")),
+    }
+}
+
+pub(super) fn view_checkout(root: &Path) -> std::result::Result<ViewCheckout, String> {
+    let Some(physical) = canonical(root)? else {
+        return Ok(ViewCheckout::Absent);
+    };
+    if physical != root {
+        return Err("checkout-path-changed".to_owned());
+    }
+    let Some(git) = checkout_git(root)? else {
+        return Ok(ViewCheckout::Absent);
+    };
+    if git.root == root {
+        if git.git_dir == git.common {
+            Ok(ViewCheckout::Direct(git.common))
+        } else {
+            Ok(ViewCheckout::Linked(git.common))
+        }
+    } else if root.starts_with(&git.root) {
+        Ok(ViewCheckout::Ancestor(git.common))
+    } else {
+        Err("checkout-root-changed".to_owned())
+    }
+}
+
+enum MailboxParent<'a> {
+    Verified(&'a Path),
+    Unmatched {
+        root: &'a Path,
+        common: Option<PathBuf>,
+    },
+    Unproved,
+}
+
+fn mailbox_parent(common: &Path) -> std::result::Result<MailboxParent<'_>, String> {
+    let Some(main) = common.parent() else {
+        return Ok(MailboxParent::Unproved);
+    };
+    if canonical(common)?.as_deref() != Some(common)
+        || !std::fs::symlink_metadata(common)
+            .map_err(|e| format!("common-git-dir:{}:{}", common.display(), e.kind()))?
+            .is_dir()
+    {
+        return Ok(MailboxParent::Unproved);
+    }
+    // Worktree's PROJECT_ROOT is the canonical common directory's parent.
+    // Git can report a top level elsewhere, for example with core.worktree.
+    Ok(match checkout_git(main)? {
+        Some(git) if git.git_dir == common && git.common == common => MailboxParent::Verified(main),
+        git => MailboxParent::Unmatched {
+            root: main,
+            common: git.map(|git| git.common),
+        },
+    })
+}
+
+pub(super) fn mailbox_main(common: &Path) -> std::result::Result<Option<&Path>, String> {
+    Ok(match mailbox_parent(common)? {
+        MailboxParent::Verified(main) => Some(main),
+        MailboxParent::Unmatched { .. } | MailboxParent::Unproved => None,
+    })
+}
+
+/// Git determines whether a standing checkout shares its admin data.
+/// Only a recorded common directory can authorize recovery elsewhere.
+pub(super) fn mailbox_destination<'a>(
+    root: &Path,
+    common: Option<&'a Path>,
+    checkout: &ViewCheckout,
+) -> std::result::Result<Option<&'a Path>, String> {
+    let unproved = || "mailbox-destination-unproved".to_owned();
+    match checkout {
+        ViewCheckout::Direct(actual) if common.is_none_or(|saved| saved == actual) => {
+            return Ok(None);
+        }
+        ViewCheckout::Direct(_) => return Err("checkout-common-changed".to_owned()),
+        ViewCheckout::Linked(actual) | ViewCheckout::Ancestor(actual)
+            if common.is_some_and(|saved| saved != actual) =>
+        {
+            return Err("checkout-common-changed".to_owned());
+        }
+        ViewCheckout::Linked(_) | ViewCheckout::Ancestor(_) | ViewCheckout::Absent => {}
+    }
+    let common = common.ok_or_else(unproved)?;
+    match mailbox_parent(common)? {
+        MailboxParent::Verified(main) if main != root => Ok(Some(main)),
+        MailboxParent::Unmatched {
+            root: main,
+            common: discovered,
+        } if main != root
+            && matches!(checkout, ViewCheckout::Linked(_))
+            && !common.ends_with(".git") =>
+        {
+            // Release keeps this linked checkout as GitDirForeign. The
+            // worktree command checks registration here before moving mail.
+            let unrelated = match discovered {
+                Some(discovered) => canonical(&discovered)?.is_some_and(|actual| actual != common),
+                None => true,
+            };
+            if unrelated { Ok(None) } else { Err(unproved()) }
+        }
+        MailboxParent::Verified(_) | MailboxParent::Unmatched { .. } | MailboxParent::Unproved => {
+            Err(unproved())
+        }
+    }
+}
+
+pub(super) struct MailboxRecoveryError {
+    pub(super) held: Option<PathBuf>,
+    pub(super) cause: String,
+}
+
+pub(super) fn recover_mailbox(
+    cli: &Path,
+    main: &Path,
+    item: &str,
+) -> std::result::Result<(), MailboxRecoveryError> {
+    let tmp = main.join("tmp");
+    let invalid = |path: PathBuf, cause| MailboxRecoveryError {
+        held: Some(path),
+        cause,
+    };
+    let scratch = match std::fs::canonicalize(&tmp) {
+        Ok(scratch) if scratch.starts_with(main) => scratch,
+        Ok(scratch) => {
+            return Err(invalid(
+                scratch.join("lane-mail"),
+                "mailbox-outside-checkout".to_owned(),
+            ));
+        }
+        Err(e) => match std::fs::symlink_metadata(&tmp) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(_) | Err(_) => return Err(invalid(tmp, format!("mailbox-unreadable:{e}"))),
+        },
+    };
+    let root = scratch.join("lane-mail");
+    marker::mailbox_contained(main, item).map_err(|e| invalid(root.clone(), e.to_string()))?;
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(invalid(root, "mailbox-not-a-directory".to_owned())),
+        Err(e) => return Err(invalid(root, format!("mailbox-unreadable:{e}"))),
+    }
+    let output = host::run_tagged_in(
+        "worktree",
+        "worktree",
+        cli,
+        "recover-mail",
+        &["remove", "--recover-mail", item],
+        host::Place {
+            cwd: Some(main),
+            env: crate::settings::worktree_env(),
+        },
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| MailboxRecoveryError {
+        held: None,
+        cause: format!("mailbox-recovery-unanswered:{e}"),
+    })?;
+    let stdout = host::stdout_text(&output);
+    if output.status.success()
+        && keyed_lines(&stdout).any(|(key, value)| key == "lane-mail-recovered" && value == item)
+    {
+        return Ok(());
+    }
+    let stderr = host::stderr_text(&output);
+    let held = keyed_lines(&stderr)
+        .find(|(key, _)| *key == "lane-mail-kept")
+        .map(|(_, path)| PathBuf::from(path));
+    let detail = stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    Err(MailboxRecoveryError {
+        held,
+        cause: format!("mailbox-recovery-unconfirmed:{} {detail}", output.status),
+    })
 }
 
 /// What the worktree package's `remove` answered: its exit, whether it
@@ -381,7 +637,7 @@ impl RemoveReply {
 /// git's own unforced `worktree remove` (`worktree.c`
 /// `validate_no_submodules`): the worktree's module store, `git rev-parse
 /// --git-path modules`, is a directory, or a gitlink of its index (`git
-/// ls-files --stage -z`, an entry of mode `160000`, NUL-separated so a path
+/// ls-files --stage -v -z`, an entry of mode `160000`, NUL-separated so a path
 /// with special characters is not quoted) has a `.git` under its path.
 /// `Err` is a read that failed.
 fn holds_submodule(pinned: &Pinned) -> std::result::Result<bool, String> {
@@ -403,18 +659,13 @@ fn holds_submodule(pinned: &Pinned) -> std::result::Result<bool, String> {
             return Err(format!("modules-path:{}:{}", modules.display(), e.kind()));
         }
     }
-    let index = git_output(pinned, "ls-files", &["ls-files", "--stage", "-z"])?;
-    for entry in index.stdout.split(|byte| *byte == 0) {
-        // `<mode> <object> <stage>\t<path>` (git-ls-files(1)).
-        let Some(rest) = entry.strip_prefix(b"160000 ") else {
+    let index = git_output(pinned, "ls-files", WORKTREE_INDEX_ARGS)?;
+    for entry in worktree_index_entries(&index.stdout) {
+        let entry = entry?;
+        if !entry.gitlink {
             continue;
-        };
-        let Some(tab) = rest.iter().position(|byte| *byte == b'\t') else {
-            return Err("ls-files:a gitlink entry names no path".to_owned());
-        };
-        let git_entry = Path::new(pinned.root)
-            .join(OsStr::from_bytes(&rest[tab + 1..]))
-            .join(".git");
+        }
+        let git_entry = Path::new(pinned.root).join(entry.path).join(".git");
         // A file standing at the gitlink's path (a person's replacement of
         // a vendored submodule) is no populated submodule, as git reads it;
         // the status read lists it as dirt.
@@ -663,7 +914,7 @@ pub(super) enum Plan {
 /// git folder the reads were pinned to: the package takes its repository
 /// from the directory it runs in, so the removal runs there, never inside
 /// the tree it deletes nor in a folder the lane's git answers named.
-pub(super) fn plan(path: &str, common: &Path) -> Plan {
+pub(super) fn plan(path: &str, common: &Path, cli: &Path) -> Plan {
     Plan::Answered(match read_worktree(path) {
         WorktreeRead::Gone => WorktreeRelease::Gone,
         WorktreeRead::Unreadable { cause } => WorktreeRelease::Held { cause },
@@ -675,7 +926,7 @@ pub(super) fn plan(path: &str, common: &Path) -> Plan {
         },
         WorktreeRead::Linked => match pin(path, common).and_then(|pinned| match pinned {
             Err(reason) => Ok(Err(reason)),
-            Ok(pinned) => Ok(match judge_worktree(&pinned)? {
+            Ok(pinned) => Ok(match judge_worktree(&pinned, cli)? {
                 Some(reason) => Err(reason),
                 None => Ok(pinned.main),
             }),

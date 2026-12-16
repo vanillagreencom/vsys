@@ -100,13 +100,14 @@ Each verb, its arguments, and its answer:
   - Optional: `pi-home=DIR` for a Pi lane: the absolute Pi root Pi starts from, where it differs from `pi-root`. Without it, Pi starts from `pi-root`. With neither field, Pi starts from `.pi/agent` under the host home.
   - Optional: `copilot-home=DIR` where a Copilot lane runs under a Copilot home other than `.copilot` under the host home.
   - Optional: `read-prefix=PREFIX` for a Copilot lane: the `remote-prefix` environment, its account and credential, without the step that records the lane's process group. The launch reads the host's Copilot model list under it (§ Launch on a provider).
-  - Optional: `tree=unrebased` where a reused worktree stands on the item's own head without the base: its rebase onto the base conflicted and was aborted, it holds uncommitted work, or its HEAD is detached. The launch refuses such a tree (`tree-unrebased`). A clean tree at its published head is kept there, not rebased, and carries no `tree=unrebased`, except where the clone's committed worktree command predates `--keep-published`: that command hands it back with `tree=unrebased`, and the launch refuses it.
+  - Optional: `tree=unrebased` for a pending restack, an aborted rebase or replay after a conflict, or uncommitted work or detached HEAD on a head without the current base. A clone whose committed worktree command predates `--keep-published` can also return it for a clean tree kept at its published head. The launch refuses these trees (`tree-unrebased`).
   - On `--relaunch`, reuse the worktree the host holds for the item.
   - Hold the item under a durable repository and item identity, so a retry reaches the same host.
   - Exit `75` with `state=preparing` is an accepted preparation; exit `75` without it is an item another session owns.
 - `wait --item ID`.
   - Blocks until the preparation of an accepted `create` ends.
-  - Exit `0` when the item is ready, with `tree=unrebased` on stdout where the reused tree was kept unrebased.
+  - Exit `0` when preparation ends with the worktree in place.
+  - Optional: `tree=unrebased` for a pending restack, an aborted rebase or replay after a conflict, or uncommitted work or detached HEAD on a head without the current base. A clone whose committed worktree command predates `--keep-published` can also return it for a clean tree kept at its published head. The launch refuses these trees (`tree-unrebased`).
   - For a create that opted into admission, exit `0` also returns `proof=SANDBOX_ID.GEN` for that handoff. The fields on the line are tab-separated.
   - Any other status is a failed preparation, its cause on stderr.
 - `cat --item ID PATH`.
@@ -213,15 +214,17 @@ Each verb, its arguments, and its answer:
   - Each call takes one step of the unit: it prepares the unit, launches the host's copy of the run, or reads the run's state. It waits for no run inside the call.
   - Exit `3` with `state=preparing` on stdout is a unit still preparing: `step=tree` and `step=runtime` moved it a step, and `step=building` is a build still running. Exit `3` with `state=running` is a run still going. The caller asks again with the same arguments, at once after a step that moved the unit and after its poll otherwise.
   - Exit `0` is a run that ended. Its folder stands at `STAGE`, a folder the call creates on the control machine. The host removes its copy, and names on stderr one it could not remove.
-  - Exit `4` is a run the host's runtime refused to launch, its cause on stderr. The host removes the unit, and names on stderr one it could not remove. The caller asks no more steps.
+  - On exits `0` and `3`, the SSH provider starts stdout with `host=TARGET`. The caller records that target as `host-target` alongside the host kind.
+  - Exit `4` is a cancelled run or a run the host's runtime refused to launch, its cause on stderr. On a launch refusal the host removes the unit and names on stderr one it could not remove. The caller asks no more steps.
   - A launch that may have started a run keeps the unit, and the next call reads that run.
   - Preparing a unit first stops and removes the item's other units: a lane holds one run at a time, so another unit of its item is a run it no longer holds.
 - `validate --item ID --run-id RUN --stop`.
-  - Ends the unit's run on the host and removes the unit, then exits `0` with `stopped item=ID run-id=RUN` on stdout, also where the host holds no unit.
-  - A unit whose tree a runtime build still reads is removed once that build ends, since a build that loses its sources records its key failed; its run is stopped all the same.
+  - Records cancellation under the run lock shared by stop and validation steps. The mark survives removal and prevents a late step from recreating or launching the unit.
+  - Ends the unit's run on the host and removes the unit, then exits `0` with `stopped item=ID run-id=RUN` on stdout. If the unit is absent, the provider still records the cancellation mark. A missing clone prevents recording the mark and the stop fails.
+  - A live runtime build claim keeps its source tree and the stop fails. A failed removal also leaves the unit owed. A later stop or preparation of another run retries cleanup.
   - The executor asks it at each end of the run it did not take from a clean hand-back: a recorded stop, a host that answered no call for the start's quiet time, a refused launch, a folder an earlier call staged, or a unit a hand-back kept.
   - A stop of the run by its directory (`validate stop --run-dir`), or a lane close's or a round recovery's stop of its worktree, asks it whatever holds the run, until the host has answered `stopped` once. Any other answer refuses the stop `stop-failed`. A lane close and a round recovery wait on that answer.
-  - Such a stop asks the provider the stopping process's `ORCH_VALIDATE_HOST` names, and the item and run id the run's start recorded. The run folder names only the host's kind.
+  - Such a stop asks the provider the stopping process's `ORCH_VALIDATE_HOST` names, and the item and run id the run's start recorded. The recorded target is for run reports.
   - `validate entry --stop --worktree DIR` reads its settings from the worktree, which the lane writes, so it asks no provider and refuses `stop-failed` for a host run its host may still hold.
   - Once the run has ended, `validate entry --stop --release-host --worktree DIR` releases it and asks no host: `host-released released=operator` with its stop's cause, which the run's log also names. A run that has not ended keeps the refusal.
 - `accounts`, no arguments.
@@ -321,11 +324,15 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 
 | Field | Value |
 |---|---|
-| `account` | Required: the config directory `create --account` receives. |
+| `account` | Required: the account the judge charges. This is the config directory `create --account` receives unless the row supplies a gateway placement. |
 | `harness` | Required: `claude`, `codex`, `pi` or `copilot`. |
+| `pool` | `gateway` for the Pi Vercel AI Gateway budget. |
 | `status` | The listing's status word; `ok` when absent. |
 | `detail` | The provider's text for the status, carried into the record as written. |
 | `weekly-pct`, `model-pct`, `monthly-pct` | Whole numbers `0` to `100`. |
+| `gateway-weekly-pct` | Whole percentage of the gateway budget spent, from `0` to `100`. |
+| `gateway-weekly-resets` | The gateway budget's reset timestamp, when known. |
+| `launch-account` | The real config directory a gateway lane's `create --account` receives. The provider supplies it only when it confirms the directory has no Copilot seat. |
 | `session-5h-pct` | The 5-hour window as a whole number `0` to `100`. |
 | `model-label` | The model window's label. |
 | `weekly-resets`, `model-resets`, `monthly-resets`, `session-resets` | Each window's reset timestamp. |
@@ -351,6 +358,7 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 - A Codex credit sits on a `harness=codex` row: all four fields together, the balance a non-negative decimal, each flag `1` or `0`.
 - A credit field on any other row makes the line unreadable.
 - A `harness=pi` row with `monthly-pct` is a Copilot pool; its `account` is the Pi root that a Pi lane on that pool receives as `create --account`.
+- A `harness=pi` row with `pool=gateway` measures a weekly Vercel AI Gateway budget. Set `account=vercel-ai-gateway`. Use `100` when the budget is spent and at most `99` when it has headroom. If the budget read fails, report its status and detail with no percentage. The gateway fields keep older readers from treating the budget as another Pi pool's usage. When `launch-account` is absent, a gateway launch refuses before `create`. The lane record continues to charge the gateway budget.
 - A provider can append fields.
 
 ## Static SSH provider

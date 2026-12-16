@@ -7,11 +7,18 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+use agent_runtime::accounts::renewal::{
+    PI_ACCESS, PI_AUTH, PI_PROJECTION, PI_WORKER_EXTENSION, PI_WORKER_EXTENSION_FILE, PiSignIn,
+};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
-use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount, SharedSqlite};
+use agent_runtime::confine::{
+    self, Answer, Cause, CopilotToken, Grants, Host, SeatMount, SharedSqlite,
+};
+use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::session::{
@@ -93,6 +100,7 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 /// cargo target folder per key.
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
+const PI_SIGN_IN: &str = ".kendex-pi-sign-in";
 
 /// The folder under the runtime folder holding the stand-ins for overseers'
 /// private files. The runtime folder is hidden from every confined lane, a
@@ -183,6 +191,7 @@ pub(super) struct Granted {
     kept: Vec<PathBuf>,
     view_dirs: Vec<PathBuf>,
     view_links: Vec<(PathBuf, PathBuf)>,
+    view_copies: Vec<(PathBuf, PathBuf)>,
     claude_key: Option<String>,
     implicit_claude_home: Option<PathBuf>,
     /// The folders `ORCH_LANE_WRITABLE` granted.
@@ -198,13 +207,15 @@ pub(super) struct Granted {
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
     pi_bridge: Option<PathBuf>,
-    lane_settings: Option<LaneSettings>,
+    pi_claude_transcript: Option<PiClaudeTranscript>,
+    pi_view: Option<PiView>,
+    lane_settings: Vec<LaneSettings>,
+    user_settings: UserSettings,
 }
 
-/// What a confined lane reads at the overseer's private settings file: a
-/// stand-in bound read-only over it, holding the file's text with every
-/// Linear credential's line removed and, for an item that does Linear work,
-/// the workers' token as `LINEAR_APP_TOKEN`, as lane-host-ssh
+/// The read-only view a confined lane sees over a settings source, with
+/// Linear credentials removed. The private env file also carries the
+/// workers' token as `LINEAR_APP_TOKEN` for Linear items, as lane-host-ssh
 /// `project_hosted_settings` writes a hosted clone's private file. The bind
 /// exists only in the lane's mount namespace: the owner's shell and the
 /// overseer read the file itself. It holds only while the host keeps the
@@ -212,7 +223,7 @@ pub(super) struct Granted {
 /// atomic save or a renaming publisher does, detaches the bind in every
 /// running lane, which then reads the new file whole.
 pub(super) struct LaneSettings {
-    /// The common checkout's private file and any distinct lane file.
+    /// Every path the lane can read this settings source through.
     destinations: Vec<SettingsBind>,
     stand_in: PathBuf,
     text: Vec<u8>,
@@ -270,37 +281,179 @@ impl LaneSettings {
 }
 
 /// The mounts after a lane's writable and read-only binds: its seat views'
-/// `mounts`, then for a confined launch the stand-in for the overseer's
-/// private file, last, so no writable bind covers it. A confined launch
+/// `mounts`, then for a confined launch the settings stand-ins, last, so
+/// no writable bind covers them. A confined launch
 /// with no runtime folder refuses `lane-settings-unplaced`: the stand-in
 /// has nowhere hidden to live.
 fn lane_mounts(
     answer: Answer,
-    runtime_dir: Option<&Path>,
+    (runtime_dir, user_backing): (Option<&Path>, &Path),
     settings: &Settings,
     (item, tracker): (&str, Option<&str>),
     checkout: &Path,
     secret_reader: Option<&Path>,
     mut mounts: Vec<SeatMount>,
-) -> Result<(Vec<SeatMount>, Option<LaneSettings>)> {
-    let lane_settings = match (answer, runtime_dir) {
-        (Answer::Confined, Some(dir)) => lane_settings(
-            settings,
-            dir,
-            works_linear(tracker, item),
-            checkout,
-            secret_reader,
-        )?,
+) -> Result<(Vec<SeatMount>, Vec<LaneSettings>, UserSettings)> {
+    let (lane_settings, user) = match (answer, runtime_dir) {
+        (Answer::Confined, Some(dir)) => (
+            lane_settings(
+                settings,
+                dir,
+                works_linear(tracker, item),
+                checkout,
+                secret_reader,
+            )?
+            .into_iter()
+            .collect::<Vec<_>>(),
+            UserSettings::prepare(settings, user_backing)?,
+        ),
         (Answer::Confined, None) => {
             return Err(refused(
                 "lane-settings-unplaced",
                 &[("item", item), ("cause", "no-runtime-dir")],
             ));
         }
-        (Answer::Unconfined { .. }, _) => None,
+        (Answer::Unconfined { .. }, _) => (Vec::new(), UserSettings::Inherit),
     };
     mounts.extend(lane_settings.iter().flat_map(LaneSettings::mounts));
-    Ok((mounts, lane_settings))
+    if let UserSettings::View(view) = &user {
+        mounts.push(SeatMount {
+            source: view.backing.clone(),
+            destination: view.destination.clone(),
+            writable: false,
+        });
+    }
+    Ok((mounts, lane_settings, user))
+}
+
+enum UserSettings {
+    Inherit,
+    NoLocation,
+    View(UserSettingsView),
+}
+
+struct UserSettingsView {
+    backing: PathBuf,
+    destination: PathBuf,
+    text: Option<String>,
+}
+
+impl UserSettings {
+    fn prepare(settings: &Settings, backing: &Path) -> Result<Self> {
+        let Some(file) = settings.user_settings_file() else {
+            return Ok(Self::NoLocation);
+        };
+        let directory = file
+            .parent()
+            .expect("the user settings file has a directory");
+        if directory
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_symlink())
+        {
+            return Err(settings_unread(directory, "linked-user-settings-directory"));
+        }
+        let destination = crate::archive::resolve(directory);
+        let text = match private_file_target(&file)? {
+            Some((target, _)) if target.starts_with(&destination) => {
+                Some(project_user_settings(&file, &target)?)
+            }
+            Some(_) => return Err(settings_unread(&file, "outside-user-settings-directory")),
+            None => None,
+        };
+        Ok(Self::View(UserSettingsView {
+            backing: backing.to_path_buf(),
+            destination,
+            text,
+        }))
+    }
+
+    fn locator(&self) -> Option<String> {
+        match self {
+            Self::Inherit => None,
+            Self::NoLocation => Some(String::new()),
+            Self::View(view) => Some(view.destination.join("env.toml").display().to_string()),
+        }
+    }
+
+    fn env(&self) -> Option<(String, String)> {
+        self.locator().map(|path| {
+            (
+                agent_runtime::settings::LANE_USER_SETTINGS_FILE_KEY.to_owned(),
+                path,
+            )
+        })
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "prepare the confined lane's user settings directory and its read-only backing"
+    )]
+    fn write(&self) -> Result<Option<SettingsBind>> {
+        use std::io::Write as _;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let Self::View(view) = self else {
+            return Ok(None);
+        };
+        let failed = |path: &Path, error: std::io::Error| settings_unread(path, &error.to_string());
+        // The destination must exist even when the user creates the file
+        // after launch. Only the dedicated directory is covered by the bind.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&view.destination)
+            .map_err(|e| failed(&view.destination, e))?;
+        let resolved = view
+            .destination
+            .canonicalize()
+            .map_err(|e| failed(&view.destination, e))?;
+        if resolved != view.destination {
+            return Err(settings_unread(
+                &view.destination,
+                "linked-user-settings-directory",
+            ));
+        }
+        let identity = resolved.metadata().map_err(|e| failed(&resolved, e))?;
+        // An intent owns its backing. A later launch must never rewrite an
+        // existing directory because a live bind can still see its children.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&view.backing)
+            .map_err(|e| failed(&view.backing, e))?;
+        if let Some(text) = &view.text {
+            let file = view.backing.join("env.toml");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| failed(&file, e))?;
+        }
+        Ok(Some((resolved, [identity.dev(), identity.ino()])))
+    }
+}
+
+fn project_user_settings(path: &Path, target: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let data = private_file_bytes(path, target)?;
+    let source = std::str::from_utf8(&data).map_err(|_| settings_unread(path, "invalid-utf8"))?;
+    let values = agent_runtime::settings::settings_text(path, source)?;
+    let mut text = String::from("[env]\n");
+    for (key, value) in values {
+        if confine::LINEAR_CREDENTIALS.contains(&key.as_str()) {
+            continue;
+        }
+        // The settings grammar admits a literal string for values that
+        // contain a backslash or double quote, and a basic string otherwise.
+        let quote = if value.contains(['\\', '"']) {
+            '\''
+        } else {
+            '"'
+        };
+        writeln!(text, "{key} = {quote}{value}{quote}").expect("writing to a String");
+    }
+    Ok(text)
 }
 
 /// Build the stand-in from the common checkout on first launch and relaunch.
@@ -847,6 +1000,20 @@ fn seat_folder(path: PathBuf, made: &mut Vec<PathBuf>) -> Result<PathBuf> {
     }
 }
 
+/// The entries of a Copilot lane's own seat its view does not bind from the
+/// seat whole: Copilot's launcher locks `settings.json` and writes `logs/`
+/// as it starts, and its settings sync renames over the settings, so each
+/// is the view's own; the session store and the status-line records are
+/// bound in part ([`SeatViews::copilot_own`]).
+const COPILOT_OWN_ENTRIES: [&str; 4] = [
+    COPILOT_SETTINGS,
+    COPILOT_LOGS,
+    COPILOT_SESSION_STATE,
+    COPILOT_STATUS_DIR,
+];
+const COPILOT_SETTINGS: &str = "settings.json";
+const COPILOT_LOGS: &str = "logs";
+
 #[derive(Default)]
 struct SeatViews {
     mounts: Vec<SeatMount>,
@@ -854,6 +1021,19 @@ struct SeatViews {
     links: Vec<(PathBuf, PathBuf)>,
     shared_dirs: Vec<PathBuf>,
     private_targets: Vec<PathBuf>,
+    /// Files copied into a view's private home before the window, each from
+    /// the seat's file to the copy; one the seat lacks is not copied.
+    copies: Vec<(PathBuf, PathBuf)>,
+}
+
+/// What a seat's view keeps of the launch's own: a cleared Claude home's
+/// state file, bound read-only in its place, or a Copilot lane's session,
+/// whose folder alone the view shares writable.
+#[derive(Clone, Copy)]
+enum SeatOwn<'a> {
+    Nothing,
+    ClaudeState(&'a Path),
+    CopilotSession(&'a str),
 }
 
 struct ClaudeProject<'a> {
@@ -866,6 +1046,221 @@ fn seat_backing(view_root: &Path, seat: &Path) -> PathBuf {
     let mut key = DefaultHasher::new();
     seat.hash(&mut key);
     view_root.join(format!("{:016x}", key.finish()))
+}
+
+struct PiView {
+    backing: PathBuf,
+    extension: Option<PathBuf>,
+    sign_in: PiSignIn,
+}
+
+struct PiSeat<'a> {
+    view_root: &'a Path,
+    home: &'a Path,
+    cwd: &'a Path,
+    session_dir: &'a Path,
+    program: &'a Path,
+    model: Option<&'a str>,
+}
+
+impl PiView {
+    fn plan(
+        operation: &Operation,
+        views: &mut SeatViews,
+        pi: PiSeat<'_>,
+        missing: &mut Vec<(PathBuf, &'static str)>,
+    ) -> Result<Self> {
+        let PiSeat {
+            view_root,
+            home,
+            cwd,
+            session_dir,
+            program,
+            model,
+        } = pi;
+        if cwd.starts_with(home) || resolved(home).as_deref() != Some(home) {
+            return Err(pi_view_refusal(home, "unsafe-home"));
+        }
+        let root = operation.pi_sign_in_root()?;
+        let view_parent = view_root.parent().expect("the view is in its mailbox");
+        let grants = view_parent.join(GRANTS_FILE);
+        let backing = agent_runtime::confine::pi_sign_in_backing(&root, &grants);
+        let files = backing.join("files");
+        let local_home = view_root.join("pi-home");
+        views.directories.push(local_home.clone());
+        views.bind(local_home.clone(), home.to_path_buf(), true);
+        views.bind(files.join(PI_AUTH), home.join(PI_AUTH), false);
+        for path in seat_entries(home)? {
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some(PI_AUTH | "auth.json.lock" | "trust.json.lock" | "sessions" | "kendex") => {}
+                Some(PI_SIGN_IN) => return Err(pi_view_refusal(&path, "reserved-path")),
+                Some("trust.json") => {
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                        return Err(pi_view_refusal(&path, "linked-or-nonregular"));
+                    }
+                    views.copies.push((path, local_home.join("trust.json")));
+                }
+                _ => views.bind(read_only_bind(path.clone())?, path, false),
+            }
+        }
+        let kendex = home.join("kendex");
+        let usual = home.join("sessions");
+        if home.starts_with(session_dir)
+            || cwd.starts_with(session_dir)
+            || paths_overlap(&root, session_dir)
+            || paths_overlap(view_root, session_dir)
+            || (session_dir.starts_with(home) && !session_dir.starts_with(&usual))
+        {
+            return Err(pi_view_refusal(session_dir, "unsafe-session-dir"));
+        }
+        for path in [session_dir, kendex.as_path()] {
+            check_pi_directory(path)?;
+            views.shared_dirs.push(path.to_owned());
+            views.bind(path.to_owned(), path.to_owned(), true);
+        }
+        for (name, empty) in [("hooks.json", Some(EMPTY_HOOKS)), ("hooks", None)] {
+            let path = kendex.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(pi_view_refusal(&path, "linked-hook-path"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match empty {
+                    Some(body) => missing.push((path.clone(), body)),
+                    None => views.shared_dirs.push(path.clone()),
+                },
+                Err(e) => return Err(seat_read_failed(&path, e)),
+            }
+            views.bind(path.clone(), path, false);
+        }
+        let scratch = root.join(std::path::Path::new(&format!(
+            "export-{}",
+            operation.intent_id()
+        )));
+        if scratch.parent() != Some(root.as_path()) {
+            return Err(pi_view_refusal(&root, "intent-id-invalid"));
+        }
+        let sign_in = operation.export_pi_sign_in(home, program, model, &scratch)?;
+        let extension = sign_in.provider.as_ref().map(|_| {
+            let destination = home.join(PI_SIGN_IN);
+            views.bind(files, destination.clone(), false);
+            destination.join(PI_WORKER_EXTENSION_FILE)
+        });
+        Ok(Self {
+            backing,
+            extension,
+            sign_in,
+        })
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the recorded Pi view writes its private host backing before any pane opens"
+    )]
+    fn write(&self) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let files = self.backing.join("files");
+        let mkdir = |dir: &Path| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| seat_read_failed(dir, e))
+        };
+        mkdir(&self.backing)?;
+        let write = |name: &str, bytes: &[u8]| {
+            let path = files.join(name);
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|e| seat_read_failed(&path, e))
+        };
+        let result = (|| {
+            mkdir(&files)?;
+            write(PI_AUTH, &self.sign_in.auth)?;
+            if let Some(provider) = &self.sign_in.provider {
+                write(PI_ACCESS, provider.access.as_bytes())?;
+                write(PI_PROJECTION, &provider.model_config)?;
+                write(PI_WORKER_EXTENSION_FILE, PI_WORKER_EXTENSION.as_bytes())?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            std::fs::remove_dir_all(&self.backing)
+                .map_err(|_| pi_view_refusal(&self.backing, "partial-write-cleanup"))?;
+        }
+        result
+    }
+}
+
+fn paths_overlap(one: &Path, other: &Path) -> bool {
+    one.starts_with(other) || other.starts_with(one)
+}
+
+enum PiClaudeTranscript {
+    NoProject,
+    Writable(PathBuf),
+    Skipped { path: PathBuf, cause: &'static str },
+}
+
+impl PiClaudeTranscript {
+    fn plan(
+        operation: &Operation,
+        dir: &Path,
+        cwd: &Path,
+        kept: &mut Vec<PathBuf>,
+    ) -> Result<Self> {
+        // The bridge's cc-session-io normalizes the physical path to NFC.
+        // On ASCII paths its slug agrees with Claude's.
+        let transcript = dir.join(claude_slug(cwd));
+        check_pi_directory(dir)?;
+        match operation.check_claude_project(&transcript, cwd) {
+            Ok(()) => Ok(Self::Writable(seat_folder(transcript, kept)?)),
+            Err(error) => {
+                if let agent_runtime::Error::Refused {
+                    key: "claude-project-owner",
+                    fields,
+                } = &error
+                    && fields
+                        .iter()
+                        .any(|(key, reason)| key == "reason" && reason == "checkout-unreadable")
+                    && let Some((_, path)) = fields.iter().find(|(key, _)| key == "path")
+                {
+                    // Claude may write permissions before a turn records the cwd.
+                    // Keep the store read-only while the native Pi session opens.
+                    return Ok(Self::Skipped {
+                        path: PathBuf::from(path),
+                        cause: "checkout-unreadable",
+                    });
+                }
+                Err(error.into())
+            }
+        }
+    }
+}
+
+fn check_pi_directory(path: &Path) -> Result<()> {
+    // Even a missing leaf must have no linked ancestor: the launch will
+    // create it and later bind it writable at this exact name.
+    for dir in path.ancestors() {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(pi_view_refusal(dir, "linked-or-nondirectory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(seat_read_failed(dir, e)),
+        }
+    }
+    Ok(())
+}
+
+fn pi_view_refusal(path: &Path, cause: &str) -> crate::error::Error {
+    refused(
+        "pi-seat-view-refused",
+        &[("path", &path.display().to_string()), ("cause", cause)],
+    )
 }
 
 /// The `account` directory is reserved only when the launch gives this
@@ -920,7 +1315,7 @@ impl SeatViews {
         seat: &Path,
         kind: Harness,
         project: &ClaudeProject,
-        implicit_state: Option<&Path>,
+        own: SeatOwn,
     ) -> Result<()> {
         let backing = seat_backing(view_root, seat);
         let home = backing.join("home");
@@ -930,9 +1325,10 @@ impl SeatViews {
             HomeWrites::Folders(folders) if kind == Harness::Claude => folders,
             HomeWrites::Folders(_) | HomeWrites::Whole(_) => &[],
         };
+        let own_copilot = matches!(own, SeatOwn::CopilotSession(_));
         for path in seat_entries(seat)? {
             let name = path.file_name().and_then(|name| name.to_str());
-            if implicit_state.is_some() && name == Some(CLAUDE_STATE_FILE) {
+            if matches!(own, SeatOwn::ClaudeState(_)) && name == Some(CLAUDE_STATE_FILE) {
                 continue;
             }
             if kind == Harness::Claude
@@ -944,26 +1340,55 @@ impl SeatViews {
                 self.bind_claude_credentials(&backing, &home, seat);
                 continue;
             }
-            if name.is_some_and(|name| local.contains(&name)) {
+            let copied_settings = own_copilot && name == Some(COPILOT_SETTINGS);
+            if copied_settings || name.is_some_and(|name| local.contains(&name)) {
                 if let Some(target) = resolved(&path).filter(|target| !target.starts_with(seat)) {
                     self.private_targets.push(target);
                 }
                 continue;
             }
+            if own_copilot && name.is_some_and(|name| COPILOT_OWN_ENTRIES.contains(&name)) {
+                continue;
+            }
             self.bind(read_only_bind(path.clone())?, path, false);
         }
-        if let Some(path) = implicit_state
-            && path.try_exists().map_err(|e| seat_read_failed(path, e))?
-        {
-            self.bind(
-                read_only_bind(path.to_path_buf())?,
-                seat.join(CLAUDE_STATE_FILE),
-                false,
-            );
+        match own {
+            SeatOwn::CopilotSession(id) => self.copilot_own(seat, &home, id)?,
+            SeatOwn::ClaudeState(path) => {
+                if path.try_exists().map_err(|e| seat_read_failed(path, e))? {
+                    self.bind(
+                        read_only_bind(path.to_path_buf())?,
+                        seat.join(CLAUDE_STATE_FILE),
+                        false,
+                    );
+                }
+            }
+            SeatOwn::Nothing => {}
         }
         if kind == Harness::Claude {
             self.claude_projects(operation, seat, &backing, project)?;
         }
+        Ok(())
+    }
+
+    /// A Copilot lane's own seat: the settings copied into the view's home
+    /// and its own `logs/` there, the store read-only but for the session's
+    /// folder. The status-line command sees its usual path, backed by a
+    /// directory inside that session's folder so it can replace its
+    /// record atomically without reaching the seat's status records.
+    fn copilot_own(&mut self, seat: &Path, home: &Path, id: &str) -> Result<()> {
+        self.copies
+            .push((seat.join(COPILOT_SETTINGS), home.join(COPILOT_SETTINGS)));
+        self.directories.push(home.join(COPILOT_LOGS));
+        let store_at = seat.join(COPILOT_SESSION_STATE);
+        let store = seat_folder(store_at.clone(), &mut self.shared_dirs)?;
+        self.bind(store.clone(), store_at.clone(), false);
+        let session = store.join(id);
+        let status = session.join(COPILOT_STATUS_DIR);
+        // Neither folder may be a link to state outside this session.
+        self.directories.extend([session.clone(), status.clone()]);
+        self.bind(session, store_at.join(id), true);
+        self.bind(status, seat.join(COPILOT_STATUS_DIR), true);
         Ok(())
     }
 
@@ -1077,17 +1502,38 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
     )
 }
 
+/// A Copilot lane may bind its own session and remap its scoped status
+/// directory. Other grants must leave both the store and the legacy
+/// status directory read-only.
 fn check_copilot_stores(
     seats: &[PathBuf],
     writable: &[PathBuf],
     views: &SeatViews,
     view_root: &Path,
     databases: &[PathBuf],
+    own: Option<(&Path, &str)>,
 ) -> Result<()> {
     for seat in seats {
         let store = seat.join(COPILOT_SESSION_STATE);
-        let target = crate::archive::resolve(&read_only_bind(store.clone())?);
-        let mounts = views.mounts.iter().filter(|mount| mount.writable);
+        let store_source = read_only_bind(store.clone())?;
+        let status = seat.join(COPILOT_STATUS_DIR);
+        let own_mounts = own.filter(|(home, _)| *home == seat).map(|(_, id)| {
+            [
+                (store_source.join(id), store.join(id)),
+                (
+                    store_source.join(id).join(COPILOT_STATUS_DIR),
+                    status.clone(),
+                ),
+            ]
+        });
+        let mounts = views.mounts.iter().filter(|mount| {
+            mount.writable
+                && !own_mounts.as_ref().is_some_and(|mounts| {
+                    mounts.iter().any(|(source, destination)| {
+                        mount.source == *source && mount.destination == *destination
+                    })
+                })
+        });
         let destinations = mounts
             .clone()
             .filter(|mount| mount.destination != *seat || !mount.source.starts_with(view_root))
@@ -1095,44 +1541,62 @@ fn check_copilot_stores(
         // The view's private home changes what the lane sees at the seat.
         // Every other writable mount must be disjoint from the host store
         // and its entry so the lane can neither write it nor move it aside.
-        for grant in writable
-            .iter()
-            .chain(mounts.map(|mount| &mount.source))
-            .chain(destinations)
-            .cloned()
-            .chain(
-                databases
-                    .iter()
-                    .flat_map(|path| confine::sqlite_files(path)),
-            )
-        {
-            let physical = crate::archive::resolve(&grant);
-            if [grant.as_path(), physical.as_path()]
-                .into_iter()
-                .any(|path| {
-                    [&store, &target]
+        let status_source = read_only_bind(status.clone())?;
+        for (protected, source) in [(&store, store_source), (&status, status_source)] {
+            let target = crate::archive::resolve(&source);
+            for grant in writable
+                .iter()
+                .chain(mounts.clone().map(|mount| &mount.source))
+                .chain(destinations.clone())
+                .cloned()
+                .chain(
+                    databases
+                        .iter()
+                        .flat_map(|path| confine::sqlite_files(path)),
+                )
+            {
+                let physical = crate::archive::resolve(&grant);
+                if [&grant, &physical].into_iter().any(|path| {
+                    [protected, &target]
                         .into_iter()
                         .any(|protected| path.starts_with(protected) || protected.starts_with(path))
-                })
-            {
-                return Err(refused(
-                    "grant-copilot-store-overlap",
-                    &[
-                        ("path", &store.display().to_string()),
-                        ("target", &target.display().to_string()),
-                        ("grant", &grant.display().to_string()),
-                    ],
-                ));
+                }) {
+                    return Err(refused(
+                        "grant-copilot-store-overlap",
+                        &[
+                            ("path", &protected.display().to_string()),
+                            ("target", &target.display().to_string()),
+                            ("grant", &grant.display().to_string()),
+                        ],
+                    ));
+                }
             }
         }
     }
     Ok(())
 }
 
+/// What one lane launch asks of its grants.
+pub(super) struct LaneLaunch<'a> {
+    pub harness: Harness,
+    pub account: Option<&'a Path>,
+    pub homes: &'a LaunchHome,
+    pub lane: &'a Lane,
+    /// The id the lane's session records under: the floor's for a fresh
+    /// launch, the route's for a resume. A confined Copilot lane shares
+    /// only that session's folder of its own seat's store with the host.
+    pub session_id: Option<&'a str>,
+    pub confinement: Answer,
+    pub pi_session_dir: Option<&'a Path>,
+    pub pi_program: Option<&'a Path>,
+    pub model: Option<&'a str>,
+}
+
 /// Confined launches give the lane its checkout, item records, caches and
 /// seat views. Each view projects standing entries read-only. A Claude view
-/// shares the lane's project transcripts with the host. Pi workers take the
-/// ordinary seat grants.
+/// shares the lane's project transcripts with the host, and a Copilot
+/// lane's view of its own seat its session's folder and status records.
+/// A Pi-on-Claude worker shares only its billed seat's checked bridge project.
 ///
 /// The checkout's tmp must stay inside it so its own caches and views
 /// cannot write another lane's files. Read-only lanes write only their tmp.
@@ -1144,10 +1608,17 @@ pub(super) fn of(
     operation: &Operation,
     settings: &Settings,
     mail_root: &Path,
-    harness: Harness,
-    account: Option<&Path>,
-    homes: &LaunchHome,
-    lane: &Lane,
+    &LaneLaunch {
+        harness,
+        account,
+        homes,
+        lane,
+        session_id,
+        confinement,
+        pi_session_dir,
+        pi_program,
+        model,
+    }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
     // The display and the read-only checkout are the record's: a relaunch
@@ -1160,7 +1631,27 @@ pub(super) fn of(
     let checkout = crate::marker::checkout(mail_root)?;
     let root = resolved(&checkout.root).unwrap_or_else(|| checkout.root.clone());
     let host = Host::this();
-    let answer = confine::answer(host, harness);
+    // A Copilot lane confines only with its own seat, whose login the line
+    // reads, and its session's id, whose folder alone its view shares.
+    let own_copilot = match (
+        harness,
+        homes.sessions.as_deref().and_then(resolved),
+        session_id,
+    ) {
+        (Harness::Copilot, Some(seat), Some(id)) => Some((seat, copilot_session_id(id)?)),
+        _ => None,
+    };
+    let own_pi = pi_session_dir
+        .zip(pi_program)
+        .zip(homes.sessions.as_deref());
+    let answer = match confinement {
+        Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
+            Answer::Unconfined {
+                cause: Cause::TokenOnSessionBus,
+            }
+        }
+        answer @ (Answer::Confined | Answer::Unconfined { .. }) => answer,
+    };
     let tmp = checkout.root.join("tmp");
     let own_tmp = root.join("tmp");
     if answer == Answer::Confined
@@ -1268,22 +1759,39 @@ pub(super) fn of(
         codex_links = CodexSeatLinks::read(&seat, &known, account.as_deref())?;
     }
     let review = review_harnesses(settings.review_targets.as_deref(), harness);
-    let mut copilot_seats = Vec::new();
     for (dir, kind) in configured {
         if review.contains(&kind) {
-            if kind == Harness::Copilot {
-                copilot_seats.push(dir.clone());
-            }
             seats.push((dir, kind));
         }
     }
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
-    let seat_views = answer == Answer::Confined && harness != Harness::Pi;
+    let seat_views = answer == Answer::Confined;
+    let mut pi_claude_transcript = (seat_views
+        && harness == Harness::Pi
+        && harness.billed(model.unwrap_or_default()) == Some(Harness::Claude))
+    .then(|| {
+        if root.as_os_str().as_encoded_bytes().is_ascii() {
+            PiClaudeTranscript::NoProject
+        } else {
+            PiClaudeTranscript::Skipped {
+                path: root.clone(),
+                cause: "non-ascii-checkout",
+            }
+        }
+    });
+    let pi_claude_seat = pi_claude_transcript
+        .as_ref()
+        .and(homes.account.as_deref())
+        .and_then(resolved);
+    let mut pi_claude_projects = Vec::new();
     if seat_views {
         seats.sort_by_key(|(seat, _)| seat.components().count());
     }
-    let uses_view = |kind| seat_views && matches!(kind, Harness::Claude | Harness::Copilot);
+    let uses_view = |kind| {
+        seat_views
+            && (kind == Harness::Copilot || (kind == Harness::Claude && harness != Harness::Pi))
+    };
     seats.retain(|(seat, _)| {
         if seat_paths.contains(seat) {
             return false;
@@ -1293,7 +1801,7 @@ pub(super) fn of(
     });
     for (seat, kind) in &seats {
         let kind = *kind;
-        if uses_view(kind) {
+        if uses_view(kind) || (kind == Harness::Pi && own_pi.is_some()) {
             continue;
         }
         let (name, empty) = settings_file(kind);
@@ -1306,8 +1814,9 @@ pub(super) fn of(
                 if stands {
                     read_only.push(file);
                 }
-                // Copilot CLI cannot start in the wrapper. Stock Pi reviews
-                // use the Copilot login without writing Copilot sessions.
+                // Copilot CLI starts in the wrapper only as a lane's own
+                // harness, its token handed. Stock Pi reviews use the
+                // Copilot login without writing Copilot sessions.
                 let session_grants = if answer == Answer::Confined
                     && confine::answer(host, kind) != Answer::Confined
                 {
@@ -1316,7 +1825,22 @@ pub(super) fn of(
                     &mut writable
                 };
                 for folder in folders {
-                    session_grants.push(seat_folder(seat.join(folder), &mut kept)?);
+                    let dir = seat_folder(seat.join(folder), &mut kept)?;
+                    if pi_claude_transcript.is_some()
+                        && kind == Harness::Claude
+                        && *folder == CLAUDE_PROJECTS
+                    {
+                        let billed = pi_claude_seat.as_ref() == Some(seat);
+                        if billed
+                            && matches!(pi_claude_transcript, Some(PiClaudeTranscript::NoProject))
+                        {
+                            pi_claude_transcript =
+                                Some(PiClaudeTranscript::plan(operation, &dir, &root, &mut kept)?);
+                        }
+                        pi_claude_projects.push((dir, billed));
+                    } else {
+                        session_grants.push(dir);
+                    }
                 }
             }
             HomeWrites::Whole(code) => {
@@ -1428,14 +1952,16 @@ pub(super) fn of(
                     .filter(|_| implicit_seat.as_ref() == Some(seat))
                     .and_then(Path::parent)
                     .map(|root| root.join(CLAUDE_STATE_FILE));
-                views.add(
-                    operation,
-                    &view_root,
-                    seat,
-                    *kind,
-                    &project,
-                    implicit_state.as_deref(),
-                )?;
+                let own_session = own_copilot
+                    .as_ref()
+                    .filter(|(own, _)| own == seat && *kind == Harness::Copilot)
+                    .map(|(_, id)| *id);
+                let own = match (implicit_state.as_deref(), own_session) {
+                    (Some(path), _) => SeatOwn::ClaudeState(path),
+                    (None, Some(id)) => SeatOwn::CopilotSession(id),
+                    (None, None) => SeatOwn::Nothing,
+                };
+                views.add(operation, &view_root, seat, *kind, &project, own)?;
                 if *kind == Harness::Claude {
                     claude_key = Some(native_slug.clone());
                     if implicit_state.is_some() {
@@ -1445,6 +1971,39 @@ pub(super) fn of(
             }
         }
     }
+    let pi_view = match (answer, own_pi) {
+        (Answer::Confined, Some(((session_dir, program), home))) => {
+            if paths_overlap(&checkout.common, session_dir)
+                || paths_overlap(&checkout.git_dir, session_dir)
+                || (lane.read_only
+                    && session_dir.starts_with(&root)
+                    && !session_dir.starts_with(root.join("tmp")))
+            {
+                return Err(pi_view_refusal(session_dir, "unsafe-session-dir"));
+            }
+            if desktop
+                && runtime_dir
+                    .as_deref()
+                    .is_some_and(|dir| paths_overlap(dir, home))
+            {
+                return Err(pi_view_refusal(home, "overlapping-desktop-runtime"));
+            }
+            Some(PiView::plan(
+                operation,
+                &mut views,
+                PiSeat {
+                    view_root: &view_root,
+                    home,
+                    cwd: &root,
+                    session_dir,
+                    program,
+                    model,
+                },
+                &mut missing,
+            )?)
+        }
+        _ => None,
+    };
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
     read_only.extend(
@@ -1496,14 +2055,53 @@ pub(super) fn of(
             ));
         }
         codex_links.mount_read_only(&mut read_only, &mut views.mounts);
-        let databases = codex_links.mount_shared_files(&writable, &mut views.mounts);
-        check_copilot_stores(&copilot_seats, &writable, &views, &view_root, &databases)?;
-        databases
+        codex_links.mount_shared_files(&writable, &mut views.mounts)
     } else {
         Vec::new()
     };
-    if !views.directories.is_empty() {
-        read_only.push(view_root);
+    let transcript = match &pi_claude_transcript {
+        Some(PiClaudeTranscript::Writable(path)) => Some(path),
+        Some(PiClaudeTranscript::NoProject | PiClaudeTranscript::Skipped { .. }) | None => None,
+    };
+    for (dir, billed) in &pi_claude_projects {
+        // Ordinary read-only binds cover ordinary writable ancestors. A
+        // later seat mount would replace that protection or alias the store.
+        let overlap = views
+            .mounts
+            .iter()
+            .filter(|mount| mount.writable)
+            .find_map(|mount| {
+                [&mount.source, &mount.destination]
+                    .into_iter()
+                    .find(|path| paths_overlap(path, dir))
+            });
+        let review_alias = transcript.filter(|path| !billed && paths_overlap(path, dir));
+        if let Some(path) = overlap.or(review_alias) {
+            return Err(refused(
+                "grant-pi-claude-projects-overlap",
+                &[
+                    ("projects", &dir.display().to_string()),
+                    ("path", &path.display().to_string()),
+                ],
+            ));
+        }
+    }
+    if let Some(transcript) = transcript {
+        views.bind(transcript.clone(), transcript.clone(), true);
+    }
+    if answer == Answer::Confined {
+        let copilot_seats = seats
+            .iter()
+            .filter_map(|(seat, kind)| (*kind == Harness::Copilot).then_some(seat.clone()))
+            .collect::<Vec<_>>();
+        check_copilot_stores(
+            &copilot_seats,
+            &writable,
+            &views,
+            &view_root,
+            &databases,
+            own_copilot.as_ref().map(|(seat, id)| (seat.as_path(), *id)),
+        )?;
     }
     let gh_token = match answer {
         Answer::Confined => {
@@ -1520,6 +2118,13 @@ pub(super) fn of(
         }
         Answer::Unconfined { .. } => None,
     };
+    let copilot_token = match (answer, &own_copilot) {
+        (Answer::Confined, Some((seat, _))) => Some(CopilotToken {
+            program: settings.agent_runtime.clone(),
+            home: seat.clone(),
+        }),
+        (Answer::Confined, None) | (Answer::Unconfined { .. }, _) => None,
+    };
     let shared_sqlite = if databases.is_empty() {
         None
     } else {
@@ -1530,15 +2135,54 @@ pub(super) fn of(
             databases,
         })
     };
-    let (seat_mounts, lane_settings) = lane_mounts(
+    let mut view_id = DefaultHasher::new();
+    operation.intent_id().hash(&mut view_id);
+    let user_backing = view_root.join(format!("user-settings-{:016x}", view_id.finish()));
+    let (seat_mounts, lane_settings, user_settings) = lane_mounts(
         answer,
-        runtime_dir.as_deref(),
+        (runtime_dir.as_deref(), &user_backing),
         settings,
         (item, lane.tracker.as_deref()),
         &checkout.root,
         crate::ready::on_path(SECRET_READER).as_deref(),
         views.mounts,
     )?;
+    if !views.directories.is_empty() || matches!(user_settings, UserSettings::View(_)) {
+        read_only.push(view_root);
+    }
+    if let Some((_, home)) = own_pi {
+        let standing = home.join(PI_AUTH);
+        for mount in &seat_mounts {
+            if mount.source != mount.destination
+                && resolved(&mount.source).is_some_and(|source| paths_overlap(&source, &standing))
+            {
+                return Err(pi_view_refusal(&mount.source, "overlapping-mount-source"));
+            }
+        }
+    }
+    if let Some(transcript) = transcript {
+        let mut protected = read_only.iter().chain(&views.private_targets).chain(
+            seat_mounts
+                .iter()
+                .filter(|mount| !mount.writable)
+                .flat_map(|mount| [&mount.source, &mount.destination]),
+        );
+        if let Some(path) = protected.find(|path| {
+            paths_overlap(transcript, path)
+                || paths_overlap(transcript, &crate::archive::resolve(path))
+        }) {
+            return Err(refused(
+                "grant-pi-claude-transcript-overlap",
+                &[
+                    ("transcript", &transcript.display().to_string()),
+                    ("path", &path.display().to_string()),
+                ],
+            ));
+        }
+    }
+    // Only the billed parent admits a writable child. Review parents were
+    // checked above and no existing read-only grant can be replaced.
+    read_only.extend(pi_claude_projects.into_iter().map(|(dir, _)| dir));
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -1557,6 +2201,7 @@ pub(super) fn of(
         sockets: Vec::new(),
         desktop,
         gh_token,
+        copilot_token,
         unconfined: linked.then_some(Cause::LinkedSeat),
         file: private.join(GRANTS_FILE),
     };
@@ -1568,6 +2213,7 @@ pub(super) fn of(
         item_dir,
         view_dirs: views.directories,
         view_links: views.links,
+        view_copies: views.copies,
         claude_key,
         implicit_claude_home,
         kept,
@@ -1576,7 +2222,10 @@ pub(super) fn of(
         own_caches,
         shared_cache,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
+        pi_claude_transcript,
+        pi_view,
         lane_settings,
+        user_settings,
     })
 }
 
@@ -2166,7 +2815,20 @@ fn fleet_token_directory(
 
 impl Granted {
     pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+        (!self.view_dirs.is_empty() || matches!(self.user_settings, UserSettings::View(_)))
+            .then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+    }
+
+    pub fn user_settings_env(&self) -> Option<(String, String)> {
+        self.user_settings.env()
+    }
+
+    pub fn pi_extension(&self) -> Option<&Path> {
+        self.pi_view.as_ref()?.extension.as_deref()
+    }
+
+    pub fn clears_claude_project_name(&self) -> bool {
+        self.pi_claude_transcript.is_some()
     }
 
     /// The launch environment for the granted paths, including Claude's
@@ -2195,18 +2857,14 @@ impl Granted {
                 token.display().to_string(),
             ));
         }
-        env.extend(
-            self.lane_settings
-                .as_ref()
-                .and_then(LaneSettings::linear_env),
-        );
+        env.extend(self.lane_settings.iter().find_map(LaneSettings::linear_env));
         env
     }
 
     /// What the launch record says of the grants: the answer, the seats it
     /// runs on, the display, whether a token was handed, and the Pi
     /// bridge's folder.
-    pub fn record(&self) -> Value {
+    pub fn record(&self, user_bind: Option<SettingsBind>) -> Value {
         let mut record = json!({
             "confinement": self.answer,
             "seats": self.grants.seats,
@@ -2218,11 +2876,23 @@ impl Granted {
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
         }
+        if let Some(PiClaudeTranscript::Skipped { path, cause }) = &self.pi_claude_transcript {
+            record["pi_claude_transcript_skipped"] = json!({
+                "path": path.display().to_string(),
+                "cause": cause,
+            });
+        }
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
         }
-        if let Some(settings) = &self.lane_settings {
-            record[PRIVATE_SETTINGS_BINDS] = json!(settings.destinations);
+        if !self.lane_settings.is_empty() || user_bind.is_some() {
+            let destinations: Vec<_> = self
+                .lane_settings
+                .iter()
+                .flat_map(|view| &view.destinations)
+                .chain(user_bind.iter())
+                .collect();
+            record[PRIVATE_SETTINGS_BINDS] = json!(destinations);
         }
         record
     }
@@ -2236,7 +2906,7 @@ impl Granted {
         clippy::disallowed_methods,
         reason = "the launch writes the files its grants bind before the window opens"
     )]
-    pub fn write(&self) -> Result<()> {
+    pub fn write(&self) -> Result<Option<SettingsBind>> {
         use std::io::Write as _;
         let failed = |path: &Path, e: std::io::Error| {
             refused(
@@ -2248,17 +2918,23 @@ impl Granted {
             )
         };
         if self.answer != Answer::Confined {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(usage) = &self.usage {
             std::fs::create_dir_all(usage).map_err(|e| failed(usage, e))?;
         }
         std::fs::create_dir_all(&self.item_dir).map_err(|e| failed(&self.item_dir, e))?;
-        if !self.view_dirs.is_empty() {
-            own_folder(&self.grants.file.with_file_name(SEAT_VIEWS))?;
+        for dir in &self.kept {
+            std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+        }
+        if let Some(view) = self.view_path() {
+            own_folder(&view)?;
             for dir in &self.view_dirs {
                 own_folder(dir)?;
             }
+        }
+        for (source, copy) in &self.view_copies {
+            copy_into_view(source, copy)?;
         }
         for (link, target) in &self.view_links {
             match std::os::unix::fs::symlink(target, link) {
@@ -2268,9 +2944,6 @@ impl Granted {
                         && std::fs::read_link(link).is_ok_and(|old| old == *target) => {}
                 Err(e) => return Err(failed(link, e)),
             }
-        }
-        for dir in &self.kept {
-            std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
         }
         for (file, empty) in &self.missing {
             match std::fs::OpenOptions::new()
@@ -2289,10 +2962,61 @@ impl Granted {
         for (_, dir) in &self.own_caches {
             own_folder(dir)?;
         }
-        if let Some(lane_settings) = &self.lane_settings {
+        for lane_settings in &self.lane_settings {
             lane_settings.write()?;
         }
-        Ok(())
+        if let Some(view) = &self.pi_view {
+            view.write()?;
+        }
+        self.user_settings.write()
+    }
+}
+
+/// `source`'s bytes as the view's own `copy`, which an earlier launch's lane
+/// could write: whatever stands there is removed first, a link itself and
+/// never its target, and the copy made new. A source that does not stand
+/// is not copied, and the harness makes its own.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the launcher copies a seat's settings into the lane's own view before the window"
+)]
+fn copy_into_view(source: &Path, copy: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let failed = |path: &Path, e: std::io::Error| {
+        refused(
+            "grant-write-failed",
+            &[
+                ("path", &path.display().to_string()),
+                ("cause", &e.to_string()),
+            ],
+        )
+    };
+    let bytes = match std::fs::read(source) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(source, e)),
+    };
+    match std::fs::remove_file(copy) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(copy, e)),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(copy)
+        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(|e| failed(copy, e))
+}
+
+/// A Copilot session id as one folder name of its store: a resume's id is
+/// read from the lane's record, and one naming any other path would bind
+/// that path writable.
+fn copilot_session_id(id: &str) -> Result<&str> {
+    let mut parts = Path::new(id).components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(name)), None) if name == id => Ok(id),
+        _ => Err(refused("grant-copilot-session-id", &[("session", id)])),
     }
 }
 
@@ -2390,36 +3114,65 @@ pub(crate) fn remove_token(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn seat_view_path(mail_root: &Path, item: &str) -> PathBuf {
+    folder(mail_root, item).join(SEAT_VIEWS)
+}
+
+pub(super) fn view_remove_failed(path: &Path, cause: &str) -> crate::error::Error {
+    refused(
+        "grant-view-remove-failed",
+        &[("path", &path.display().to_string()), ("cause", cause)],
+    )
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the close removes the lane's own backing directories after its processes stop"
 )]
-pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<()> {
-    let failed = |cause: &str| {
-        refused(
-            "grant-view-remove-failed",
-            &[("path", &path.display().to_string()), ("cause", cause)],
-        )
-    };
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(failed(&e.to_string())),
-        Ok(meta) if !meta.is_dir() => return Err(failed("not-a-folder")),
-        Ok(_) => {}
-    }
-    let root = std::fs::canonicalize(mail_root).map_err(|e| failed(&e.to_string()))?;
+pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<bool> {
+    let root = crate::archive::resolve(mail_root);
     let item = crate::marker::item_name(item)?;
+    // The receipt records the physical mailbox at launch. Worktree repair
+    // may have pointed tmp at another directory since then.
     let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
-    if !path.starts_with(&root)
+    if !root.is_absolute()
+        || !path.starts_with(&root)
         || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
     {
-        return Err(failed("outside-mailbox"));
+        return Err(view_remove_failed(path, "outside-mailbox"));
     }
-    let physical = std::fs::canonicalize(path).map_err(|e| failed(&e.to_string()))?;
-    if physical != path {
-        return Err(failed("linked-parent"));
+    let checked = |path: &Path| {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(view_remove_failed(path, &e.to_string())),
+            Ok(meta) if !meta.is_dir() => return Err(view_remove_failed(path, "not-a-folder")),
+            Ok(_) => {}
+        }
+        let physical =
+            std::fs::canonicalize(path).map_err(|e| view_remove_failed(path, &e.to_string()))?;
+        if physical != path {
+            return Err(view_remove_failed(path, "linked-parent"));
+        }
+        Ok(true)
+    };
+    let view_exists = checked(path)?;
+    // This receipt identifies the slot held by the launch or close intent.
+    // The Pi backing can still stand after the mailbox view was removed.
+    if let Some(root) = agent_runtime::confine::pi_sign_in_path() {
+        let backing =
+            agent_runtime::confine::pi_sign_in_backing(&root, &path.with_file_name(GRANTS_FILE));
+        if checked(&backing)? {
+            std::fs::remove_dir_all(&backing)
+                .map_err(|e| view_remove_failed(&backing, &e.to_string()))?;
+        }
     }
-    std::fs::remove_dir_all(path).map_err(|e| failed(&e.to_string()))
+    if view_exists {
+        std::fs::remove_dir_all(path).map_err(|e| view_remove_failed(path, &e.to_string()))?;
+    }
+    Ok(view_exists)
 }
 
 #[cfg(test)]
@@ -3173,7 +3926,14 @@ mod tests {
                 LaneFile::Directory => std::fs::create_dir(lane.join(file)).unwrap(),
                 LaneFile::Absent => {}
             }
-            let mut environment = vec![("HOME".into(), home.as_os_str().to_owned())];
+            let mut environment = vec![
+                ("HOME".into(), home.as_os_str().to_owned()),
+                (confine::CONFINED_VAR.into(), "1".into()),
+                (
+                    agent_runtime::settings::LANE_USER_SETTINGS_FILE_KEY.into(),
+                    "".into(),
+                ),
+            ];
             environment.extend(
                 row.named
                     .map(|file| ("KENDEX_ENV_FILE".into(), file.into())),
@@ -3210,7 +3970,10 @@ mod tests {
             .unwrap();
             let composed = lane_mounts(
                 row.answer,
-                row.runtime.then_some(runtime_dir.as_path()),
+                (
+                    row.runtime.then_some(runtime_dir.as_path()),
+                    &runtime_dir.join("user"),
+                ),
                 &settings,
                 (row.item, row.tracker),
                 &lane,
@@ -3218,7 +3981,10 @@ mod tests {
                 Vec::new(),
             );
             match (row.outcome, composed) {
-                (Outcome::Mount(text), Ok((mounts, Some(stand_in)))) => {
+                (Outcome::Mount(text), Ok((mounts, views, UserSettings::NoLocation)))
+                    if views.len() == 1 =>
+                {
+                    let stand_in = &views[0];
                     let mut expected = vec![private.canonicalize().unwrap()];
                     let linear_file = if row.selected_copy {
                         let lane_name = row.lane_name.unwrap();
@@ -3245,7 +4011,14 @@ mod tests {
                         assert_eq!(std::fs::read(&mount.source).unwrap(), text, "{name}");
                     }
                 }
-                (Outcome::NoMount, Ok((mounts, None))) => assert!(mounts.is_empty(), "{name}"),
+                (Outcome::NoMount, Ok((mounts, views, user))) => {
+                    assert!(mounts.is_empty() && views.is_empty(), "{name}");
+                    assert_eq!(
+                        user.locator(),
+                        (row.answer == Answer::Confined).then(String::new),
+                        "{name}"
+                    );
+                }
                 (Outcome::Refused(key, cause), Err(error)) => {
                     assert_eq!(refusal(&error), (key, cause), "{name}");
                     if cause == Some("reader-exit") {
@@ -3286,10 +4059,12 @@ mod tests {
                         );
                     }
                 }
-                (_, Ok((mounts, stand_in))) => panic!(
-                    "{name}: an unexpected grant {mounts:?} {:?}",
-                    stand_in.map(|s| String::from_utf8_lossy(&s.text).into_owned())
-                ),
+                (_, Ok((mounts, views, _))) => {
+                    panic!(
+                        "{name}: unexpected mounts {mounts:?} from {} views",
+                        views.len()
+                    );
+                }
                 (_, Err(error)) => panic!("{name}: an unexpected refusal {error}"),
             }
         }
@@ -3320,9 +4095,9 @@ mod tests {
         .unwrap();
         let [linear, linear_too, other, other_too] = ["KEN-1", "KEN-2", "issue-7", "verify-gh-8"]
             .map(|item| {
-                let (_, stand_in) = lane_mounts(
+                let (_, views, _) = lane_mounts(
                     Answer::Confined,
-                    Some(&runtime_dir),
+                    (Some(&runtime_dir), &runtime_dir.join("user")),
                     &settings,
                     (item, None),
                     &lane,
@@ -3330,7 +4105,8 @@ mod tests {
                     Vec::new(),
                 )
                 .unwrap();
-                stand_in.expect("a stand-in").stand_in
+                assert_eq!(views.len(), 1);
+                views.into_iter().next().unwrap().stand_in
             });
         assert_eq!(linear, linear_too);
         assert_eq!(other, other_too);
@@ -3355,13 +4131,34 @@ mod tests {
         use crate::settings::{Flags, load};
         use crate::watch::lanes::{self, Pass, Readers, WallRoute};
         use crate::watch::{Event, baseline::Baseline, hosted};
-        use agent_runtime::confine::{Confinement, Word, confinement};
+        use agent_runtime::confine::confinement;
+        use agent_runtime::launch::{LaunchCommand, shell_quote};
         use agent_runtime::reading::Reading;
         use agent_runtime::settings::roots;
         use std::os::unix::fs::PermissionsExt as _;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         use std::time::Instant;
 
+        if let Some(expected) = std::env::var_os("FIXTURE_RUST_USER_DEFAULT") {
+            let value =
+                agent_runtime::settings::user_settings(&std::env::vars_os().collect::<Vec<_>>())
+                    .unwrap();
+            assert_eq!(
+                value.get("FIXTURE_USER_DEFAULT").map(String::as_str),
+                match expected.to_str().unwrap() {
+                    "unset" => None,
+                    v => Some(v),
+                }
+            );
+            assert!(
+                agent_runtime::confine::LINEAR_CREDENTIALS
+                    .iter()
+                    .all(|key| !value.contains_key(*key))
+            );
+            return;
+        }
+
+        const CASE: &str = "effects::grants::tests::a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key";
         let Some(base) = std::env::var_os(LANE_ROW_ROOT).map(PathBuf::from) else {
             let temp = tempfile::tempdir().unwrap();
             let base = temp.path().canonicalize().unwrap();
@@ -3372,11 +4169,7 @@ mod tests {
                 std::fs::create_dir_all(dir).unwrap();
             }
             let out = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "effects::grants::tests::a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key",
-                    "--nocapture",
-                ])
+                .args(["--exact", CASE, "--nocapture"])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &home)
@@ -3414,6 +4207,19 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let xdg = home.join("xdg");
+        let user_settings = xdg.join("kendex/user-settings/env.toml");
+        let user_dir = user_settings.parent().unwrap();
+        let app = xdg.join("kendex/settings.toml");
+        let account_policy = xdg.join("kendex/account-policy.env");
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, "app-preference").unwrap();
+        std::fs::write(&account_policy, "account-policy").unwrap();
+        const USER: &str = "[env]\nLINEAR_API_KEY = 'user-controller-fixture'\nFIXTURE_USER_DEFAULT = 'user-default'\n";
+        const CHANGED: &str = "[env]\nLINEAR_API_KEY = 'user-controller-fixture-changed'\nFIXTURE_USER_DEFAULT = 'changed-default'\n";
+        let pane_config = home.join("pane-config");
+        let pane_file = pane_config.join("kendex/user-settings/env.toml");
+        std::fs::create_dir_all(pane_file.parent().unwrap()).unwrap();
+        std::fs::write(&pane_file, "[env]\nFIXTURE_USER_DEFAULT = 'pane-default'\n").unwrap();
         // The overseer's own Linear sign-in store, which its linear.sh
         // fills when it signs in with the client pair.
         let store = xdg.join("kendex").join("linear-oauth");
@@ -3456,7 +4262,7 @@ mod tests {
             .canonicalize()
             .unwrap();
         let linear = package.join("scripts/linear.sh");
-        let (ready, go) = (root.join("ready"), root.join("go"));
+        let test_exe = std::env::current_exe().unwrap();
         // With `GO` set, the lane reads once, says so, and reads again once
         // the host has acted, then names the token its file hands.
         let script = format!(
@@ -3464,6 +4270,16 @@ mod tests {
   if grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' "$PRIVATE" ||
      {{ [ -e .env.local ] && grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' .env.local; }}; then exit 4; fi
   if cat "$STORE"/*.json 2>/dev/null | grep -q cached-controller-token; then exit 5; fi
+  [ "$XDG_CONFIG_HOME" = "$PANE_CONFIG" ] || exit 8
+  [ "$(cat "$APP_SETTINGS")" = app-preference ] || exit 8
+  [ "$(cat "$ACCOUNT_POLICY")" = account-policy ] || exit 8
+  [ "$EXPECTED_USER_DEFAULT" != unset ] || [ ! -e "$USER_SETTINGS" ] || exit 8
+  if [ -f "$USER_SETTINGS" ] && grep -Fq user-controller-fixture "$USER_SETTINGS"; then exit 8; fi
+  source "$USER_LOADER" || exit 9
+  unset FIXTURE_USER_DEFAULT
+  kendex_load_project_env "$PWD" -- FIXTURE_USER_DEFAULT || exit 10
+  [ "${{FIXTURE_USER_DEFAULT-unset}}" = "$EXPECTED_USER_DEFAULT" ] || exit 11
+  FIXTURE_RUST_USER_DEFAULT="$EXPECTED_USER_DEFAULT" "$TEST_EXE" --exact {CASE} >/dev/null || exit 12
   . "$PRIVATE" || exit 6
   printf 'state=%s\n' "${{ORCH_STATE_DIR-}}"
   case "${{LINEAR_APP_TOKEN-}}" in
@@ -3494,6 +4310,20 @@ exec bash {} auth-check 2>&1
             ("LINEAR_RETRY_BASE_DELAY", "0"),
             ("PRIVATE", private.to_str().unwrap()),
             ("STORE", store.to_str().unwrap()),
+            ("USER_SETTINGS", user_settings.to_str().unwrap()),
+            ("APP_SETTINGS", app.to_str().unwrap()),
+            ("ACCOUNT_POLICY", account_policy.to_str().unwrap()),
+            ("PANE_CONFIG", pane_config.to_str().unwrap()),
+            ("TEST_EXE", test_exe.to_str().unwrap()),
+            (
+                "USER_LOADER",
+                linear
+                    .parent()
+                    .unwrap()
+                    .join("lib/kendex-env.sh")
+                    .to_str()
+                    .unwrap(),
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -3516,29 +4346,74 @@ exec bash {} auth-check 2>&1
             ("LINEAR_CLIENT_ID", "inherited-client"),
             ("LINEAR_CLIENT_SECRET", "inherited-secret"),
         ];
-        let plain = |word: Word| match word {
-            Word::Plain(word) => word,
-            other @ (Word::Display(_) | Word::Text(_)) => {
-                panic!("a word with no plain form {other:?}")
+        let socket = root.join("tmux.sock");
+        struct Tmux<'a>(&'a Path);
+        impl Drop for Tmux<'_> {
+            fn drop(&mut self) {
+                let _ = Command::new("tmux")
+                    .arg("-S")
+                    .arg(self.0)
+                    .arg("kill-server")
+                    .output();
             }
+        }
+        let tmux = |args: &[&str]| {
+            let out = Command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .env_clear()
+                .envs(base_env.iter().cloned())
+                .envs(inherited)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "tmux {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
+        tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "fixture",
+            "exec sleep 600",
+        ]);
+        let _server = Tmux(&socket);
+        tmux(&[
+            "set-environment",
+            "-t",
+            "fixture",
+            "XDG_CONFIG_HOME",
+            pane_config.to_str().unwrap(),
+        ]);
 
+        let sequence = std::cell::Cell::new(0);
         let launch = |cwd: &Path, item: &str| {
             let roots = roots(cwd).unwrap();
             assert_eq!(roots.project, cwd);
             assert_eq!(roots.common, overseer);
             let settings = load(
                 &roots,
-                &[("HOME".into(), home.as_os_str().to_owned())],
+                &[
+                    ("HOME".into(), home.as_os_str().to_owned()),
+                    ("XDG_CONFIG_HOME".into(), xdg.as_os_str().to_owned()),
+                ],
                 &Flags {
                     state_dir: Some(root.join("state")),
                     private_env: true,
                 },
             )
             .unwrap();
-            let (mounts, stand_in) = lane_mounts(
+            let id = sequence.get() + 1;
+            sequence.set(id);
+            let backing = runtime_dir.join(format!("user-view-{id}"));
+            let (mounts, views, user) = lane_mounts(
                 Answer::Confined,
-                Some(&runtime_dir),
+                (Some(&runtime_dir), &backing),
                 &settings,
                 (item, None),
                 &lane,
@@ -3546,9 +4421,15 @@ exec bash {} auth-check 2>&1
                 Vec::new(),
             )
             .unwrap();
-            let stand_in = stand_in.expect("the main checkout has a private file");
-            stand_in.write().unwrap();
-            (mounts, stand_in, settings)
+            assert_eq!(views.len(), 1);
+            for view in &views {
+                view.write().unwrap();
+            }
+            let user_bind = user
+                .write()
+                .unwrap()
+                .expect("the dedicated user directory is mounted");
+            (mounts, views, settings, user, user_bind)
         };
 
         enum LaneFile {
@@ -3593,22 +4474,34 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, stand_in, settings) = launch(cwd, item);
+                let absent = matches!(file, LaneFile::Absent);
+                if absent {
+                    if user_settings.exists() {
+                        std::fs::remove_file(&user_settings).unwrap();
+                    }
+                    if user_dir.exists() {
+                        std::fs::remove_dir(user_dir).unwrap();
+                    }
+                } else {
+                    std::fs::create_dir_all(user_dir).unwrap();
+                    std::fs::write(&user_settings, USER).unwrap();
+                }
+                let (mounts, views, settings, user, user_bind) = launch(cwd, item);
+                let stand_in = &views[0];
                 let linear_env = stand_in.linear_env();
-                let bound = stand_in.stand_in;
+                let bound = &stand_in.stand_in;
                 let mut expected = vec![private.canonicalize().unwrap()];
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
                 }
+                expected.push(user_dir.canonicalize().unwrap());
                 let destinations: Vec<_> = mounts
                     .iter()
                     .map(|mount| mount.destination.clone())
                     .collect();
                 assert_eq!(destinations, expected, "{row} from {cwd:?}");
                 assert!(
-                    mounts
-                        .iter()
-                        .all(|mount| !mount.writable && mount.source == bound),
+                    mounts.iter().all(|mount| !mount.writable),
                     "{row} from {cwd:?}"
                 );
                 let grants = Grants {
@@ -3617,75 +4510,112 @@ exec bash {} auth-check 2>&1
                     seat_mounts: mounts,
                     shared_sqlite: None,
                     // Keep the script package reachable when scratch is under /tmp.
-                    read_only: vec![package.clone()],
+                    read_only: vec![package.clone(), test_exe.clone()],
                     runtime_dir: Some(runtime_dir.clone()),
                     sockets: Vec::new(),
                     desktop: false,
                     gh_token: None,
+                    copilot_token: None,
                     unconfined: None,
                     file: root.join("grants.json"),
                 };
-                let Confinement::Confined { wrapper } =
-                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
-                else {
-                    panic!("expected Linux confinement");
-                };
-                let waits = matches!(file, LaneFile::Linked) && cwd == &lane;
-                let mut env = base_env.clone();
-                env.extend(inherited.map(|(k, v)| (k.to_owned(), v.to_owned())));
-                env.extend(linear_env);
-                env.extend(wrapper.env.into_iter().map(|(k, v)| (k, plain(v))));
+                let confinement = confinement(Host::Linux, Harness::Claude, &grants).unwrap();
+                let waits = !matches!(file, LaneFile::Copied) && cwd == &lane;
+                let ready = root.join(format!("{row}-ready"));
+                let go = root.join(format!("{row}-go"));
+                let output = root.join(format!("pane-{}.log", sequence.get()));
+                let status_file = output.with_extension("exit");
+                let mut env =
+                    std::collections::BTreeMap::from_iter(linear_env.into_iter().chain(user.env()));
+                env.insert(
+                    "EXPECTED_USER_DEFAULT".into(),
+                    if absent { "unset" } else { "user-default" }.into(),
+                );
                 if waits {
                     env.extend([
                         ("READY".to_owned(), ready.display().to_string()),
                         ("GO".to_owned(), go.display().to_string()),
                     ]);
                 }
-                let mut child = Command::new(&wrapper.program)
-                    .args(wrapper.words.into_iter().map(plain))
-                    .args(["/bin/sh", "-c", &script])
-                    .env_clear()
-                    .envs(env)
-                    .current_dir(&lane)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap();
+                let command = LaunchCommand {
+                    program: "/bin/bash".into(),
+                    args: vec!["-c".into(), script.clone()],
+                    env,
+                    env_remove: Vec::new(),
+                    env_files: Default::default(),
+                    cwd: lane.clone(),
+                    brief_arg: None,
+                    brief_path: None,
+                    confinement: Some(confinement),
+                    copilot_model_list_unavailable: None,
+                };
+                tmux(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    "fixture:",
+                    "-c",
+                    lane.to_str().unwrap(),
+                    &format!(
+                        "({}) >{} 2>&1; printf '%s\\n' \"$?\" >{}",
+                        command.shell_line(),
+                        shell_quote(output.to_str().unwrap()),
+                        shell_quote(status_file.to_str().unwrap()),
+                    ),
+                ]);
                 let mut host_text = text.clone();
+                let deadline = Instant::now() + Duration::from_secs(60);
                 if waits {
-                    let deadline = Instant::now() + Duration::from_secs(60);
                     while !ready.exists() {
-                        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
-                            let _ = child.kill();
-                            let out = child.wait_with_output().unwrap();
+                        if status_file.exists() || Instant::now() > deadline {
                             panic!(
-                                "{row} from {cwd:?}: the lane never read: {}{}",
-                                String::from_utf8_lossy(&out.stdout),
-                                String::from_utf8_lossy(&out.stderr)
+                                "{row} from {cwd:?}: the lane never read: {}",
+                                std::fs::read_to_string(&output).unwrap_or_default(),
                             );
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    // A running lane keeps its bind when another launch updates
-                    // the shared stand-in, and cannot read a newly cached sign-in.
-                    std::fs::write(
-                        store.join("fixture.json"),
-                        "{\"access_token\":\"cached-controller-token\"}\n",
-                    )
-                    .unwrap();
-                    host_text = format!(
-                        "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
+                    let replacement = user_dir.join("replacement");
+                    std::fs::write(&replacement, CHANGED).unwrap();
+                    std::fs::rename(&replacement, &user_settings).unwrap();
+                    if !absent {
+                        // The running lane also keeps its private-file token
+                        // when another launch updates the shared stand-in.
+                        std::fs::write(
+                            store.join("fixture.json"),
+                            "{\"access_token\":\"cached-controller-token\"}\n",
+                        )
+                        .unwrap();
+                        host_text = format!(
+                            "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
+                        );
+                        std::fs::write(&private, &host_text).unwrap();
+                    }
+                    let (_, next_private, _, next_user, _) = launch(&overseer, item);
+                    assert_eq!(&next_private[0].stand_in, bound);
+                    let UserSettings::View(view) = next_user else {
+                        panic!("next user view")
+                    };
+                    let next =
+                        agent_runtime::settings::settings_file(&view.backing.join("env.toml"))
+                            .unwrap();
+                    assert!(
+                        next.iter().any(|(key, value)| key == "FIXTURE_USER_DEFAULT"
+                            && value == "changed-default")
                     );
-                    std::fs::write(&private, &host_text).unwrap();
-                    assert_eq!(launch(&overseer, "KEN-2").1.stand_in, bound);
                     std::fs::write(&go, "").unwrap();
                 }
-                let out = child.wait_with_output().unwrap();
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let shown = format!(
-                    "{row} from {cwd:?}: {stdout}{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let status = loop {
+                    if let Ok(status) = std::fs::read_to_string(&status_file)
+                        && let Ok(status) = status.trim().parse::<i32>()
+                    {
+                        break status;
+                    }
+                    assert!(Instant::now() < deadline, "{row}: no pane status");
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                let stdout = std::fs::read_to_string(&output).unwrap();
+                let shown = format!("{row} from {cwd:?}: status={status} {stdout}");
                 let token = if actor.is_some() {
                     "token=worker"
                 } else {
@@ -3702,12 +4632,20 @@ exec bash {} auth-check 2>&1
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .next_back()
                     .expect(&shown);
-                assert_eq!(out.status.success(), actor.is_some(), "{shown}");
+                assert_eq!(status == 0, actor.is_some(), "{shown}");
                 assert_eq!(answer["ok"].as_bool(), Some(actor.is_some()), "{shown}");
                 assert_eq!(answer["credential"].as_str(), Some(credential), "{shown}");
                 assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
                 assert_eq!(std::fs::read_to_string(&private).unwrap(), host_text);
-                if waits {
+                if absent && !waits {
+                    assert!(!user_settings.exists());
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(&user_settings).unwrap(),
+                        if waits { CHANGED } else { USER }
+                    );
+                }
+                if waits && matches!(file, LaneFile::Linked) {
                     let now = 1_800_000_000;
                     let at = agent_runtime::clock::iso_utc(now);
                     let fleet_path = root.join("workflow-state-oversee.json");
@@ -3722,7 +4660,7 @@ exec bash {} auth-check 2>&1
                     .unwrap();
                     let outcome = serde_json::from_value(json!({
                         "intent_id": "launch", "outcome": "confirmed",
-                        "observation": {(PRIVATE_SETTINGS_BINDS): stand_in.destinations},
+                        "observation": {(PRIVATE_SETTINGS_BINDS): views.iter().flat_map(|view| &view.destinations).chain(std::iter::once(&user_bind)).collect::<Vec<_>>()},
                     }))
                     .unwrap();
                     let stale = crate::ops::outcome_arm(

@@ -22,7 +22,7 @@ const VALIDATE: &str = "validate";
 
 A run has no time limit: its executor ends it as stalled only after the start's quiet-secs with no output, no new process and no CPU work, and a wait then prints validate=FAILING cause=stalled step=STEP last-line=LINE. Poll defaults to 30 seconds; a detached start or a --wait call defaults to a 540-second budget, so one call fits under a harness's foreground call limit. --foreground (also --attached) keeps execution inside the caller's process tree and waits for the run's end; it takes no --budget.
 
-An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
+An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. An ad-hoc start, one with no --run-id and no --reproduce, refuses queue-only-unadmitted route=--run-id before it records a run, whatever --validate-mode it names, where required merge-group CI takes the change and the classifier confirms queue-only policy on that target branch: the merge queue's run is the proof, and the round's admitted --run-id start defers to it (a clean restack starts --run-id ID --validate-mode ci --base origin/BASE, with no --restack). A docs-only snapshot keeps its route. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
 
 --resolve-mode with --base can execute the configured validate.selection_cmd for a preview and build repository tools before any validation run is recorded. With no selector configured, there is no selector command to run. Without --base, --resolve-mode reports the declared mode (range or full) without resolving a base or running the selector. The orch-runtime wrapper can build a missing matching runtime before it handles either form.
 
@@ -32,11 +32,11 @@ A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-on
 
 A docs-only snapshot runs the declared selector scoped, else DEV_VALIDATE_TEXT_CMD. Without either declaration it uses the range/full command and records that mode. A scoped docs pass proves that snapshot. Required CI records pending, never a local CI pass.
 
---record reads mode, selection, verdict, identity, scope, fallback, wall time and the host of a --host run. A run whose executor and command are gone with no sentinel reads verdict=FAILING state=lost there, as --wait reads it state=lost validate=FAILING; one a stop ended reads verdict=no-verdict, as --wait reads it state=done stopped validate=no-verdict. The last valid command line of the form 'validate: lanes=NAME[,NAME...] selection=all|subset|battery' supplies selection; a malformed last candidate supplies no lanes. --last-pass refuses a later red or unordered run.
+--record reads mode, selection, verdict, identity, scope, fallback, wall time and the host kind and any reported host-target of a --host run. A run whose executor and command are gone with no sentinel reads verdict=FAILING state=lost there, as --wait reads it state=lost validate=FAILING; one a stop ended reads verdict=no-verdict, as --wait reads it state=done stopped validate=no-verdict. The last valid command line of the form 'validate: lanes=NAME[,NAME...] selection=all|subset|battery' supplies selection; a malformed last candidate supplies no lanes. --last-pass refuses a later red or unordered run.
 
 A live or unreadable start obligation refuses a second run. A started run whose job is gone closes at the next start as the round's reconcile closes it, and its end notice is sent, before that start judges its own admission, so the close stands whatever the start answers; a start under the gone run's own admission then refuses run-ended. --stop ends only the recorded unit or command identities. A command exit 3 without a separate failure cause fails ordinary worker scoped CI validation and records no-verdict for other runs. A command's own 124 or 137 is a failure.
 
---host runs an admitted --run-id's executor on a second host at the lane's commit, through the provider ORCH_VALIDATE_HOST names (a path, as ORCH_LANE_HOST names one). With ORCH_VALIDATE_HOST unset, host runs are off: a --host start takes the local route a start without it takes, and no host step runs. The start is the admitted start: it resolves the proof here, records it on the admitted stage and writes the run directory, with host=KIND, the kind the host's capability line declares, and item=ITEM in its start record; --record prints the host. A worktree that holds anything its HEAD lacks, the commit the host runs (a change to a tracked file, or an untracked file the project does not ignore), refuses host-tree-uncommitted; a host whose capability line does not declare validate=verb refuses host-validate-undeclared, and an unreadable line host-capabilities-unreadable. The executor then asks the provider's validate verb, one long-pool call per step of the unit, waiting --poll seconds (default 30) outside any slot after a call that read the run running, found its tree's runtime still building or found the pool full, and hands the host's log, warning, timing and sentinel back into the run directory; the stage then closes and the end notice is sent as for a local run. The call holds the caller's process tree for the run's length, as --foreground does, and takes no --budget, --foreground, --fresh, --reproduce or --restack. When the executor cannot read the host, the log records validate-host: host-call-failed. Ordinary worker scoped CI fails validation and other runs record no-verdict. A host run that ended with no sentinel fails with validate-host: host-run-lost. A stop of a host run (validate stop by its run directory, closed stage included, or a lane close's or a round recovery's stop of its worktree) asks the provider the stopping process's ORCH_VALIDATE_HOST names for validate --stop, whether or not the run's caller still runs, and refuses stop-failed with host-stop-failed until the host answers stopped. --stop reads its settings from the worktree, which the lane writes, so it asks no provider and refuses stop-failed with host-stop-failed for a host run its host may still hold. --stop --release-host first releases each ended such run of the worktree: host-released released=operator with the cause, which its log also names; a run with no sentinel keeps the refusal."
+--host runs an admitted --run-id's executor on a second host at the lane's commit, through the provider ORCH_VALIDATE_HOST names (a path, as ORCH_LANE_HOST names one). With ORCH_VALIDATE_HOST unset, host runs are off: a --host start takes the local route a start without it takes, and no host step runs. The start is the admitted start: it resolves the proof here, records it on the admitted stage and writes the run directory, with host=KIND, the kind the host's capability line declares, and item=ITEM in its start record; --record prints the host. A worktree that holds anything its HEAD lacks, the commit the host runs (a change to a tracked file, or an untracked file the project does not ignore), refuses host-tree-uncommitted; a host whose capability line does not declare validate=verb refuses host-validate-undeclared, and an unreadable line host-capabilities-unreadable. The executor then asks the provider's validate verb, one long-pool call per step of the unit, waiting --poll seconds (default 30) outside any slot after a call that read the run running, found its tree's runtime still building or found the pool full, and hands the host's log, warning, timing and sentinel back into the run directory; the stage then closes and the end notice is sent as for a local run. The call holds the caller's process tree for the run's length, as --foreground does, and takes no --budget, --foreground, --fresh, --reproduce or --restack. When the executor cannot read the host, the log records validate-host: host-call-failed. Ordinary worker scoped CI fails validation and other runs record no-verdict. A host run that ended with no sentinel fails with validate-host: host-run-lost. A stop of a host run (validate stop by its run directory, closed stage included, or a lane close's or a round recovery's stop of its worktree) asks the provider the stopping process's ORCH_VALIDATE_HOST names for validate --stop, whether or not the run's caller still runs, and refuses stop-failed with host-stop-failed until the host answers stopped. The SSH provider records cancellation before cleanup and answers stopped only after the unit is gone. A stop that finds a live build claim or fails to remove the unit leaves cleanup owed for a later stop or preparation. --stop reads its settings from the worktree, which the lane writes, so it asks no provider and refuses stop-failed with host-stop-failed for a host run its host may still hold. --stop --release-host first releases each ended such run of the worktree: host-released released=operator with the cause, which its log also names; a run with no sentinel keeps the refusal."
 )]
 pub struct Args {
     #[arg(long)]
@@ -51,6 +51,8 @@ pub struct Args {
     pub stop: bool,
     #[arg(long)]
     pub child: bool,
+    #[arg(long, hide = true, requires = "child")]
+    group_leader: Option<PathBuf>,
     #[arg(long)]
     pub record: bool,
     #[arg(long)]
@@ -91,7 +93,7 @@ pub struct Args {
 /// ceiling of one Claude Code foreground call, so the call returns to its
 /// caller's turn rather than being cut off or moved to the harness
 /// background, where nothing wakes the caller when the run ends.
-const WAIT_BUDGET_SECS: u64 = 540;
+pub(crate) const WAIT_BUDGET_SECS: u64 = 540;
 
 pub struct TextReply {
     pub text: String,
@@ -150,7 +152,7 @@ pub fn mode(
         &scratch,
         worktree,
         &request(base),
-        super::RunSource::Standalone,
+        super::RunSource::ModeRead,
     )?
     .mode)
 }
@@ -322,12 +324,18 @@ fn entry(
     };
     if args.child {
         let dir = dir()?;
-        let start = files::fields(&dir.join("start"))?;
-        let worktree = start
-            .get("worktree")
-            .ok_or_else(|| files::unread_value("no-run", "cause", "worktree"))?;
-        let settings = resolve_at(Path::new(worktree), flags)?;
-        run::execute(dir, &SystemClock, &super::group_leader(&settings))?;
+        let group_leader = match &args.group_leader {
+            Some(path) => path.clone(),
+            None => {
+                let start = files::fields(&dir.join("start"))?;
+                let worktree = start
+                    .get("worktree")
+                    .ok_or_else(|| files::unread_value("no-run", "cause", "worktree"))?;
+                let settings = resolve_at(Path::new(worktree), flags)?;
+                super::group_leader(&settings)
+            }
+        };
+        run::execute(dir, &SystemClock, &group_leader)?;
         return Ok(TextReply::new(String::new(), 0));
     }
     if args.record {
@@ -370,7 +378,7 @@ fn entry(
         let memory = super::memory_bound(&settings.validate)?;
         run::host_copy(dir, &worktree, &memory)?;
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        launch_child(dir, name, &memory, Some(&settings.roots.project))?;
+        launch_child(dir, name, &memory, Some(&settings.roots.project), None)?;
         return Ok(TextReply::new(
             format!("state=started run-dir={}", dir.display()),
             0,
@@ -519,79 +527,124 @@ fn entry(
         let (text, exit) = files::wait(Path::new(&started.run_dir), budget, &SystemClock)?;
         return Ok(TextReply::new(text, exit));
     }
+    let started = standalone(
+        &settings,
+        &worktree,
+        &req,
+        super::RunSource::Standalone,
+        env,
+        locking,
+    )?;
+    write_started(&started.line, started.proof.mode, req.restack)?;
+    if req.foreground && started.executes {
+        run::execute(&started.dir, &SystemClock, &super::group_leader(&settings))?;
+    }
+    let (text, exit) = files::wait(&started.dir, budget, &SystemClock)?;
+    Ok(TextReply::new(text, exit))
+}
+
+pub(crate) struct StandaloneStart {
+    pub(crate) dir: PathBuf,
+    pub(crate) proof: crate::state::Proof,
+    pub(crate) line: String,
+    executes: bool,
+}
+
+/// Start fresh local validation over the publisher's prepared comparison.
+pub(crate) fn start_publication(
+    settings: &Settings,
+    worktree: &Path,
+    base: &str,
+    head: &str,
+    env: &Env,
+    locking: Locking,
+) -> Result<StandaloneStart> {
+    let mut req = request(Some(base.into()));
+    req.poll = 1;
+    req.fresh = true;
+    standalone(
+        settings,
+        worktree,
+        &req,
+        super::RunSource::Publication { head },
+        env,
+        locking,
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the standalone entry owns its start lock, run directory and detached executor"
+)]
+fn standalone(
+    settings: &Settings,
+    worktree: &Path,
+    req: &StartRequest,
+    source: super::RunSource,
+    env: &Env,
+    locking: Locking,
+) -> Result<StandaloneStart> {
+    let publisher_leader = matches!(source, super::RunSource::Publication { .. })
+        .then(|| super::group_leader(settings));
     fs::create_dir_all(worktree.join("tmp")).map_err(|e| files::unreadable("tmp", e))?;
     let memory = super::memory_bound(&settings.validate)?;
-    let run_dir =
-        agent_runtime::record::locked(&worktree.join("tmp/validation-start"), locking, || {
-            if let Some((dir, pid)) = files::live(&worktree)? {
-                return Err(Error::Runtime(agent_runtime::Error::refused(
-                    "run-live",
-                    &[
-                        ("run-dir", &dir.display().to_string()),
-                        ("pid", &pid.to_string()),
-                    ],
-                )));
-            }
-            let scratch = super::Scratch::new(env)?;
-            let stages = files::stages(&worktree)?;
-            let resolved = super::resolve(
-                &settings,
-                &scratch,
-                &worktree,
-                &stages,
-                &req,
-                super::RunSource::Standalone,
-                env,
-            )?;
-            let id = format!(
-                "{}-{}-{}",
-                env.iso().replace(['-', ':'], ""),
-                std::process::id(),
-                env.nonce
-            );
-            let run_dir = super::run_dir_of(&worktree, &id);
-            super::write_run_dir(
-                &worktree,
-                &run_dir,
-                &resolved,
-                env.now_secs,
-                locking,
-                &memory,
-                None,
-            )
-            .map_err(|e| files::unreadable("run-dir", e))?;
-            if resolved.ran_nothing.is_none() && !req.foreground {
-                launch_child(&run_dir, &id, &memory, None)?;
-            }
-            if resolved.ran_nothing.is_some() {
-                fs::write(run_dir.join("runner"), "runner=none\nline=runner=none\n")
-                    .map_err(|e| files::unreadable("runner", e))?;
-            } else if req.foreground {
-                fs::write(
-                    run_dir.join("runner"),
-                    format!(
-                        "runner=attached\npid={}\nstart={}\nline=runner=attached\n",
-                        env.owner
-                            .as_ref()
-                            .ok_or_else(|| files::unread_value("owner", "cause", "absent"))?
-                            .pid,
-                        env.owner.as_ref().unwrap().start,
-                    ),
-                )
+    agent_runtime::record::locked(&worktree.join("tmp/validation-start"), locking, || {
+        if let Some((dir, pid)) = files::live(worktree)? {
+            return Err(Error::Runtime(agent_runtime::Error::refused(
+                "run-live",
+                &[
+                    ("run-dir", &dir.display().to_string()),
+                    ("pid", &pid.to_string()),
+                ],
+            )));
+        }
+        let scratch = super::Scratch::new(env)?;
+        let stages = files::stages(worktree)?;
+        let resolved = super::resolve(settings, &scratch, worktree, &stages, req, source, env)?;
+        let id = format!(
+            "{}-{}-{}",
+            env.iso().replace(['-', ':'], ""),
+            std::process::id(),
+            env.nonce
+        );
+        let run_dir = super::run_dir_of(worktree, &id);
+        super::write_run_dir(
+            worktree,
+            &run_dir,
+            &resolved,
+            env.now_secs,
+            locking,
+            &memory,
+            None,
+        )
+        .map_err(|e| files::unreadable("run-dir", e))?;
+        if resolved.ran_nothing.is_none() && !req.foreground {
+            launch_child(&run_dir, &id, &memory, None, publisher_leader.as_deref())?;
+        }
+        if resolved.ran_nothing.is_some() {
+            fs::write(run_dir.join("runner"), "runner=none\nline=runner=none\n")
                 .map_err(|e| files::unreadable("runner", e))?;
-            }
-            write_started(
-                &super::started_line(&run_dir, &resolved.proof, &memory),
-                resolved.proof.mode,
-                req.restack,
-            )?;
-            Ok((run_dir, resolved.ran_nothing.is_none()))
-        })?;
-    if req.foreground && run_dir.1 {
-        run::execute(&run_dir.0, &SystemClock, &super::group_leader(&settings))?;
-    }
-    let (text, exit) = files::wait(&run_dir.0, budget, &SystemClock)?;
-    Ok(TextReply::new(text, exit))
+        } else if req.foreground {
+            fs::write(
+                run_dir.join("runner"),
+                format!(
+                    "runner=attached\npid={}\nstart={}\nline=runner=attached\n",
+                    env.owner
+                        .as_ref()
+                        .ok_or_else(|| files::unread_value("owner", "cause", "absent"))?
+                        .pid,
+                    env.owner.as_ref().unwrap().start,
+                ),
+            )
+            .map_err(|e| files::unreadable("runner", e))?;
+        }
+        Ok(StandaloneStart {
+            line: super::started_line(&run_dir, &resolved.proof, &memory),
+            dir: run_dir,
+            proof: resolved.proof,
+            executes: resolved.ran_nothing.is_none(),
+        })
+    })
 }
 
 /// Launch the detached executor of the run directory `run_dir` under the
@@ -605,12 +658,17 @@ fn launch_child(
     id: &str,
     memory: &super::MemoryBound,
     host_checkout: Option<&Path>,
+    publisher_leader: Option<&Path>,
 ) -> Result<()> {
     let command =
         super::launcher_command(host_checkout).map_err(|e| files::unreadable("exe", e))?;
     let mut argv: Vec<&str> = command.iter().map(String::as_str).collect();
     let rd = run_dir.display().to_string();
     argv.extend(["validate", "entry", "--child", "--run-dir", &rd]);
+    let leader = publisher_leader.map(|path| path.display().to_string());
+    if let Some(leader) = &leader {
+        argv.extend(["--group-leader", leader]);
+    }
     let launch = agent_runtime::effects::job::launch_recorded(
         "validate",
         id,

@@ -56,9 +56,9 @@ use super::events::Event;
 use super::github::{FinishedDelivery, FinishedMerge, finished_merge};
 use super::lanes::{
     Counters, HandoffReading, Pass, STATE_UNREAD, clear, counters_of, doc_of, fail, handoff_places,
-    lane_name, set, standing_record, step_of, validation_runs_of, watch_state_dir,
+    lane_name, set, standing_record, step_of, validation_runs_of,
 };
-use super::tracker::{QUOTA_ROW, Quota};
+use super::tracker::{self, Assignment, QUOTA_ROW, Quota};
 use crate::marker;
 use crate::ops::CLOUD_KIND;
 use crate::settings;
@@ -2106,10 +2106,11 @@ fn call(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Closed {
     /// The lane closed, its harness ended with its sandbox kept, or its
-    /// sandbox parked; `line` is the provider's `kept=` or `closed=absent`
-    /// line, else `kept=` the item's own archive, `kept=none` with neither,
-    /// and `kept=sandbox` for a sandbox kept. `box_notes` reports missing
-    /// evidence and the tracker comment's result.
+    /// sandbox parked. A stopped lane prints `kept=sandbox`. For a closed
+    /// or parked lane, the line carries the provider's receipt, the closed
+    /// lane's recorded worktree keep reason, or the item's archive, in that
+    /// order. With none of those it prints `kept=none`.
+    /// `box_notes` reports missing evidence and the tracker comment's result.
     Closed {
         line: String,
         box_notes: Vec<String>,
@@ -2135,9 +2136,17 @@ pub enum Closed {
 /// again, its wait alone, as an operator asks it: the verb takes the judged
 /// head from the record. A finished close uses the pull request selected
 /// before the watch checked the receipt.
-fn close_request(lane: &Lane, reason: &str, delivery: Option<FinishedDelivery<'_>>) -> Value {
+fn close_request(
+    lane: &Lane,
+    reason: &str,
+    delivery: Option<FinishedDelivery<'_>>,
+    watch_resume: Option<&str>,
+) -> Value {
     let mut request = serde_json::json!({"op": "close-lane", "item": lane.item});
-    if reason == "held-terminal" {
+    if let Some(intent) = watch_resume {
+        request["watch_resume"] = Value::from(intent);
+    }
+    if matches!(reason, "finished" | "held" | "held-terminal") {
         request["mode"] = Value::from("if-terminal");
     } else if reason == KEEP_REASON {
         request["mode"] = Value::from("keep-sandbox");
@@ -2173,6 +2182,22 @@ fn held_full_close(pass: &Pass, lane: &Lane) -> Option<state::LaneMembers> {
     })?;
     let members = state::LaneMembers::of(pass.fleet_path, intent).ok()?;
     (state::CloseKind::of(members.close.as_ref()) == state::CloseKind::Full).then_some(members)
+}
+
+fn held_resumes(held: &state::LaneMembers, lane: &Lane, delivery: FinishedDelivery<'_>) -> bool {
+    held.close_completion.is_none()
+        && held.delivery_key(lane.repo.as_deref())
+            == Ok(Some(state::DeliveryKey::pull(delivery.repo, delivery.pr)))
+}
+
+fn held_close_reason(members: &state::LaneMembers) -> &'static str {
+    if members.close_completion.is_some()
+        || matches!(members.close, Some(state::CloseGround::Terminal { .. }))
+    {
+        "held-terminal"
+    } else {
+        "held"
+    }
 }
 
 /// The reason the watch asks a close that keeps the sandbox.
@@ -2257,7 +2282,9 @@ fn closed_of(reply: &Value) -> Closed {
                 ))
             })
             .collect();
-        if key == "tracker-read-failed" && fields.iter().any(|(k, v)| k == "cause" && v == "quota")
+        if key == "item-open"
+            || key == "tracker-read-failed"
+                && fields.iter().any(|(k, v)| k == "cause" && v == "quota")
         {
             return Closed::Deferred;
         }
@@ -2274,7 +2301,8 @@ fn closed_of(reply: &Value) -> Closed {
     let observation = result.and_then(|r| r.get("observation"));
     let seen = |key: &str| text(observation.and_then(|o| o.get(key)));
     let host_close = seen("host_close");
-    match text(result.and_then(|r| r.get("word"))).as_str() {
+    let word = text(result.and_then(|r| r.get("word")));
+    match word.as_str() {
         // The harness ended with its sandbox kept.
         "stopped" => Closed::Closed {
             line: "kept=sandbox".to_owned(),
@@ -2282,9 +2310,15 @@ fn closed_of(reply: &Value) -> Closed {
         },
         "closed" | "parked" => {
             let archive = seen("archive");
+            let kept = result
+                .filter(|_| word == "closed")
+                .and_then(|r| r.pointer("/effect/report/lane/kept"))
+                .and_then(Value::as_str);
             let line = if host_close.starts_with("kept=") || host_close.starts_with("closed=absent")
             {
                 host_close
+            } else if let Some(kept) = kept {
+                format!("kept={kept}")
             } else if !archive.is_empty() {
                 format!("kept={archive}")
             } else {
@@ -2440,6 +2474,25 @@ pub fn close_marker(path: &Path) -> Answer<CloseMarker> {
     }
 }
 
+pub(super) fn legacy_close_hold(dir: &Path, lane: &Lane) -> Option<String> {
+    let path = close_marker_path(dir, &lane.item);
+    match close_marker(&path) {
+        Answer::Gone => None,
+        Answer::Live(marker)
+            if marker.item != lane.item
+                || matches!(
+                    (&marker.launch, &lane.launched_at),
+                    (Some(previous), Some(current)) if previous != current
+                ) =>
+        {
+            None
+        }
+        // A matching launch time can keep a close on hold, but cannot
+        // identify the writer. Only the operator settles a shared file.
+        Answer::Live(_) | Answer::Unreadable { .. } => Some(unconfirmed(&lane.item, &path)),
+    }
+}
+
 /// The markers under the watch's state directory, sorted; an absent
 /// directory holds none.
 fn close_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -2474,8 +2527,17 @@ fn close_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// close this runtime did not see end, named as the operator's lane as the
 /// pass's failure and never closed again; a directory or a marker that
 /// cannot be read is the pass's failure and never "no marker".
-pub fn prune_close_markers(pass: &Pass, out: &mut Produced) {
-    let dir = watch_state_dir(pass.claim_store);
+pub(super) fn prune_close_markers(dir: &Path, lanes: &[Lane], out: &mut Produced) {
+    if let Some(shared) = dir.parent() {
+        for lane in lanes
+            .iter()
+            .filter(|lane| lane.status.in_flight() || owes_park(lane))
+        {
+            if let Some(cause) = legacy_close_hold(shared, lane) {
+                fail(out, cause);
+            }
+        }
+    }
     let markers = match close_markers(dir) {
         Ok(markers) => markers,
         Err(cause) => {
@@ -2498,7 +2560,7 @@ pub fn prune_close_markers(pass: &Pass, out: &mut Produced) {
                 continue;
             }
         };
-        let stands = pass.fleet.lanes.iter().any(|l| {
+        let stands = lanes.iter().any(|l| {
             l.status.in_flight() && l.item == marker.item && l.launched_at == marker.launch
         });
         if stands {
@@ -2514,23 +2576,25 @@ pub fn prune_close_markers(pass: &Pass, out: &mut Produced) {
     }
 }
 
-/// Whether the tracker's quota hold stands over this lane's tracker
-/// the receipt the tracker duty
-/// recorded still holds at `now`, and the lane's tracker is linear (the
-/// record's word, else the item key's: `issue-N` is GitHub's).
-fn tracker_held(pass: &Pass, lane: &Lane) -> bool {
-    let held = pass
-        .baseline
-        .get(QUOTA_ROW, "fleet")
-        .and_then(|row| serde_json::from_str::<Quota>(row).ok())
-        .is_some_and(|quota| quota.holds(pass.now));
-    if !held {
-        return false;
-    }
-    match lane.tracker.as_deref() {
-        Some(tracker) => tracker == "linear",
-        None => !lane.item.starts_with("issue-"),
-    }
+/// Whether the tracker's quota hold stands over this lane's tracker: the
+/// receipt the tracker duty recorded still holds at `now`, and the lane's
+/// tracker, as the close verb resolves it, is linear.
+fn tracker_held(baseline: &super::Baseline, now: u64, lane: &Lane) -> bool {
+    tracker::tracker_of(lane.tracker.as_deref(), &lane.item) == "linear"
+        && baseline
+            .get(QUOTA_ROW, "fleet")
+            .and_then(|row| serde_json::from_str::<Quota>(row).ok())
+            .is_some_and(|quota| quota.holds(now))
+}
+
+/// Whether a standing marker is the earlier close of `lane`'s own launch,
+/// which a watch resume may take over. A marker naming no launch could be
+/// any attempt's.
+fn marker_resumes(marker: &Answer<CloseMarker>, lane: &Lane) -> bool {
+    matches!(marker, Answer::Live(marker)
+        if marker.item == lane.item
+            && marker.launch.is_some()
+            && marker.launch == lane.launched_at)
 }
 
 /// The failure line of a marker standing beside its open lane.
@@ -2541,6 +2605,87 @@ fn unconfirmed(item: &str, marker: &Path) -> String {
     )
 }
 
+/// What a close reads beyond its lane, from a lanes pass or from the
+/// reconcile duty's tick.
+struct ClosePass<'a> {
+    fleet: super::lanes::EffectFleet<'a>,
+    scripts: &'a Path,
+    baseline: &'a super::Baseline,
+    now: u64,
+}
+
+impl<'a> ClosePass<'a> {
+    fn of(pass: &'a Pass) -> Self {
+        Self {
+            fleet: pass.effect_fleet(),
+            scripts: pass.scripts,
+            baseline: pass.baseline,
+            now: pass.now,
+        }
+    }
+}
+
+/// Reconcile observed teardown but cannot publish the foreground close's
+/// reply. Resume only the held attempt the reconcile just read.
+pub fn close_reconciled(
+    run: &crate::effects::ReconcileRun,
+    fleet_path: &Path,
+    settings: &settings::Settings,
+    tick: &super::Tick,
+    out: &mut Produced,
+) -> crate::error::Result<()> {
+    let mut closes = run.watch_closes().peekable();
+    if closes.peek().is_none() {
+        return Ok(());
+    }
+    let scripts = super::overseer::scripts_dir(&settings.roots.project);
+    let pass = ClosePass {
+        fleet: super::lanes::EffectFleet {
+            state_dir: &settings.state_dir,
+            fleet_path,
+            claim_store: &settings.claim_store,
+        },
+        scripts: &scripts,
+        baseline: tick.baseline,
+        now: tick.wall,
+    };
+    // Each close checks its fleet again; a mismatch here is said once for
+    // the pass rather than once per held intent.
+    if let Err(cause) = pass.fleet.require_effect_fleet() {
+        fail(out, cause);
+        return Ok(());
+    }
+    let fleet = super::lanes::read_fleet(fleet_path)?;
+    for intent in closes {
+        if !fleet.intents.iter().any(|current| current == intent) {
+            continue;
+        }
+        let held = state::LaneMembers::of(fleet_path, intent).and_then(|members| {
+            super::lanes::held_lane(&fleet, intent, &members).map(|lane| (lane, members))
+        });
+        let (lane, members) = match held {
+            Ok((super::lanes::HeldLane::Current(lane), members)) => (lane, members),
+            // The reconcile line already names the held intent; the lane's
+            // later attempt or the done-cleanup route owns what is left.
+            Ok((super::lanes::HeldLane::Moved | super::lanes::HeldLane::Done, _)) => continue,
+            Err(error) => {
+                fail(out, error.to_string());
+                continue;
+            }
+        };
+        // A resumed close can read the item's boxes and post its one box-gap
+        // comment, which a standing quota hold would spend.
+        if tracker_held(pass.baseline, pass.now, lane) {
+            continue;
+        }
+        let reason = held_close_reason(&members);
+        if let Some(closed) = close_once(&pass, lane, reason, None, Some(intent.id.as_str()), out) {
+            say_closed(&lane.item, &closed, out);
+        }
+    }
+    Ok(())
+}
+
 /// The one close: the marker created
 /// exclusively before the close verb runs; an answer that closed nothing
 /// (refused, deferred, failed) removes it, since nothing irreversible
@@ -2549,25 +2694,41 @@ fn unconfirmed(item: &str, marker: &Path) -> String {
 /// and finds the lane out of flight (`prune_close_markers`), so a record
 /// that still reads open is the operator's lane, never a second close; so
 /// does a close that gave no answer.
-/// `None` is a close not asked: a marker standing from an earlier close, or
-/// one this pass could not write, each the pass's failure.
+/// `None` is a close not asked: a fleet or legacy hold
+/// `require_recovery_fleet` refuses, a marker standing from an earlier
+/// close, or one this pass could not write, each the pass's failure.
+/// `watch_resume` names the held intent whose sandbox the fleet reconcile
+/// proved gone. It takes over a standing marker of the same launch, the
+/// close that marker records having lost its answer, and keeps that marker
+/// whatever the resume answers, so no fresh close asks the provider again.
 fn close_once(
-    pass: &Pass,
+    pass: &ClosePass,
     lane: &Lane,
     reason: &str,
     delivery: Option<FinishedDelivery<'_>>,
+    watch_resume: Option<&str>,
     out: &mut Produced,
 ) -> Option<Closed> {
     let item = &lane.item;
-    let path = close_marker_path(watch_state_dir(pass.claim_store), item);
+    if let Err(cause) = pass.fleet.require_recovery_fleet(lane) {
+        fail(out, cause);
+        return None;
+    }
+    let dir = pass.fleet.lane_files_dir();
+    let path = close_marker_path(&dir, item);
     let marker = CloseMarker {
         item: item.clone(),
         reason: reason.to_owned(),
         at: pass.now,
         launch: lane.launched_at.clone(),
     };
-    match write_marker(&path, &marker) {
-        Ok(Written::Created) => {}
+    let taken_over = match write_marker(&path, &marker) {
+        Ok(Written::Created) => false,
+        Ok(Written::Standing)
+            if watch_resume.is_some() && marker_resumes(&close_marker(&path), lane) =>
+        {
+            true
+        }
         Ok(Written::Standing) => {
             fail(out, unconfirmed(item, &path));
             return None;
@@ -2582,17 +2743,18 @@ fn close_once(
             );
             return None;
         }
-    }
-    let dir = watch_state_dir(pass.claim_store);
-    let request = close_request_path(dir, item);
-    let (closed, observation) =
-        match write_request(&request, &close_request(lane, reason, delivery)) {
-            Ok(()) => run_close(pass.scripts, pass.state_dir, &request),
-            Err(cause) => {
-                let cause = format!("request-unwritten {cause}");
-                (Closed::Failed { cause }, None)
-            }
-        };
+    };
+    let request = close_request_path(&dir, item);
+    let (closed, observation) = match write_request(
+        &request,
+        &close_request(lane, reason, delivery, watch_resume),
+    ) {
+        Ok(()) => run_close(pass.scripts, pass.fleet.state_dir, &request),
+        Err(cause) => {
+            let cause = format!("request-unwritten {cause}");
+            (Closed::Failed { cause }, None)
+        }
+    };
     // The lane's last mail the close read before its sandbox went, said
     // whatever the close's word: no later read reaches that box.
     super::mail::closing_mail(
@@ -2616,6 +2778,7 @@ fn close_once(
         // pass's read; the marker stands until then, and stands for a close
         // that may have happened with no answer.
         Closed::Closed { .. } | Closed::Unanswered { .. } => {}
+        Closed::Refused { .. } | Closed::Deferred | Closed::Failed { .. } if taken_over => {}
         Closed::Refused { .. } | Closed::Deferred | Closed::Failed { .. } => {
             if let Err(cause) = remove_marker(&path) {
                 fail(
@@ -2628,7 +2791,7 @@ fn close_once(
     Some(closed)
 }
 
-/// A confirmed close prints its archive line and evidence gaps under
+/// A confirmed close prints its detail and evidence gaps under
 /// `lane-closed`. A provider refusal prints its path.
 fn say_closed(item: &str, closed: &Closed, out: &mut Produced) {
     match closed {
@@ -3036,10 +3199,11 @@ fn cloud_stall_close(pass: &Pass, lane: &Lane, since: u64, out: &mut Produced) -
     if at < since || at > pass.now || pass.now - at < pass.settings.cloud_stall.as_secs() {
         return false;
     }
-    if tracker_held(pass, lane) {
+    if tracker_held(pass.baseline, pass.now, lane) {
         return false;
     }
-    let Some(closed) = close_once(pass, lane, "cloud-stall", None, out) else {
+    let Some(closed) = close_once(&ClosePass::of(pass), lane, "cloud-stall", None, None, out)
+    else {
         return false;
     };
     say_closed(&lane.item, &closed, out);
@@ -3521,18 +3685,24 @@ fn record_left_for_with<T>(
     let places = handoff_places(dir, &lane.item, Some(Path::new(root)));
     let fetch = |path: &Path| fetch(scripts, host_of(lane), &lane.item, &path.to_string_lossy());
     let mut stamped_live = false;
+    let mut unstamped = None;
     for place in &places {
         match fetch(place) {
             Answer::Live(text) => match close_out_stamp(place, &text, lane, proof) {
                 Answer::Gone => stamped_live = true,
-                Answer::Live(()) => return Answer::Live(live(place.clone())),
+                Answer::Live(LiveCloseOut::CheckReceipt) => {
+                    unstamped.get_or_insert_with(|| place.clone());
+                }
+                Answer::Live(LiveCloseOut::Unconfirmed) => {
+                    return Answer::Live(live(unstamped.unwrap_or_else(|| place.clone())));
+                }
                 Answer::Unreadable { cause } => return Answer::Unreadable { cause },
             },
             Answer::Gone => {}
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         }
     }
-    if stamped_live {
+    if stamped_live && unstamped.is_none() {
         return Answer::Gone;
     }
     for place in places {
@@ -3540,12 +3710,15 @@ fn record_left_for_with<T>(
         match fetch(&receipt) {
             Answer::Live(text) => match close_out_stamp(&receipt, &text, lane, proof) {
                 Answer::Gone => return Answer::Gone,
-                Answer::Live(()) => {}
+                Answer::Live(_) => {}
                 Answer::Unreadable { cause } => return Answer::Unreadable { cause },
             },
             Answer::Gone => {}
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         }
+    }
+    if let Some(place) = unstamped {
+        return Answer::Live(live(place));
     }
     if configured.is_none() && matches!(proof, CloseOutProof::Unnamed) {
         // The linked Git file and the live state can both be absent in a
@@ -3581,8 +3754,8 @@ pub(crate) fn worktree_absence(scripts: &Path, lane: &Lane) -> Answer<()> {
     }
 }
 
-/// The local teardown proof. A confined lane stamps its live state. An
-/// unconfined lane leaves a receipt beside the removed state.
+/// The local teardown proof. A handoff can re-create the state after
+/// close-out, so a named close also checks the receipt for unstamped state.
 pub(crate) fn left_locally_for(
     project: &Path,
     fleet_state_dir: &Path,
@@ -3611,13 +3784,22 @@ pub(crate) fn left_locally_for(
     };
     let path = state::item_path(&state_dir, &lane.item);
     match local_text(&path) {
-        Answer::Live(text) => return close_out_stamp(&path, &text, lane, proof),
+        Answer::Live(text) => match close_out_stamp(&path, &text, lane, proof) {
+            Answer::Gone => return Answer::Gone,
+            Answer::Live(LiveCloseOut::CheckReceipt) => {}
+            Answer::Live(LiveCloseOut::Unconfirmed) => return Answer::Live(()),
+            Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+        },
         Answer::Gone => {}
         Answer::Unreadable { cause } => return Answer::Unreadable { cause },
     }
     let receipt = crate::archive::close_out_receipt(&path);
     match local_text(&receipt) {
-        Answer::Live(text) => close_out_stamp(&receipt, &text, lane, proof),
+        Answer::Live(text) => match close_out_stamp(&receipt, &text, lane, proof) {
+            Answer::Gone => Answer::Gone,
+            Answer::Live(_) => Answer::Live(()),
+            Answer::Unreadable { cause } => Answer::Unreadable { cause },
+        },
         Answer::Gone => Answer::Live(()),
         Answer::Unreadable { cause } => Answer::Unreadable { cause },
     }
@@ -3633,14 +3815,27 @@ fn local_text(path: &Path) -> Answer<String> {
     }
 }
 
-fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
+enum LiveCloseOut {
+    CheckReceipt,
+    Unconfirmed,
+}
+
+fn close_out_stamp(
+    path: &Path,
+    text: &str,
+    lane: &Lane,
+    proof: CloseOutProof<'_>,
+) -> Answer<LiveCloseOut> {
     let Some(doc) = doc_of(text) else {
         return Answer::Unreadable {
             cause: format!("{}: no JSON object", path.display()),
         };
     };
     if !doc.contains_key(state::CLOSED_OUT_AT) {
-        return Answer::Live(());
+        return Answer::Live(match proof {
+            CloseOutProof::Named(_) => LiveCloseOut::CheckReceipt,
+            CloseOutProof::Unnamed => LiveCloseOut::Unconfirmed,
+        });
     }
     let stamp: state::CloseOutStamp = match serde_json::from_value(serde_json::Value::Object(doc)) {
         Ok(stamp) => stamp,
@@ -3651,7 +3846,7 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
         }
     };
     let Some(stamped) = clock::epoch_secs(&stamp.closed_out_at) else {
-        return Answer::Live(());
+        return Answer::Live(LiveCloseOut::Unconfirmed);
     };
     let bound = match (
         lane.launch_attempt(),
@@ -3672,7 +3867,7 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
     if bound && delivery_matches {
         Answer::Gone
     } else {
-        Answer::Live(())
+        Answer::Live(LiveCloseOut::Unconfirmed)
     }
 }
 
@@ -4169,14 +4364,13 @@ pub(super) fn named_work_left(
     }
 }
 
-/// The finished close at a lane's
-/// `lane-exited`, `lane-idle` or `lane-left` line: a lane whose item the GitHub duty read
-/// merged and whose work left nothing behind ([`left_locally`] on this
-/// machine, [`record_left`] on its host) is
-/// closed through the one close; one whose item's record stands with no
-/// close-out stamp of its attempt is inside its merge close-out or resumed
-/// and is left. An idle or exited hosted lane with a live item record is
-/// reported once and checked again while its notification stands.
+/// After a finished item's merge at a `lane-exited`, `lane-idle` or `lane-left` line,
+/// [`named_work_left`] checks the attempt's close-out for the delivery.
+/// An unstamped handoff record still permits a matching receipt. The legacy
+/// exit route uses [`work_left`] for an exited lane with no launch identity.
+/// A completed hosted read that leaves close-out owed at idle or exit is
+/// reported once per notification and retried while the notification stands.
+/// An unreadable state or receipt reports `worktree-read-failed`.
 /// A lane its provider's status
 /// verb read exited on two passes (`lane-exited`) whose item has no merge
 /// is closed with its
@@ -4185,13 +4379,13 @@ pub(super) fn named_work_left(
 /// reads no exit and keeps the slot. Failed and deferred closes and
 /// unreadable prerequisites, including an undated merge for a dated
 /// attempt, keep `close-pending` while the notification remains reported.
-/// A merge from an earlier session of the same phase needs a receipt
-/// naming the original delivery and the replacement attempt.
+/// A merge from an earlier session of the same phase needs a close-out stamp
+/// or receipt naming the original delivery and the replacement attempt.
 /// An unanswered close keeps its marker because it
 /// may have acted. `row` and `key` identify the notification.
 /// The return carries a failed prerequisite read alone. Failures after
 /// the close is asked stand in `out`, with their retry or marker.
-pub fn close_finished(
+pub(super) fn close_finished(
     lane: &Lane,
     pass: &Pass,
     hosts: &Hosts,
@@ -4215,32 +4409,42 @@ pub fn close_finished(
         ));
     };
     let held = held_full_close(pass, lane);
-    let delivery = if held.is_none() {
-        match finished_merge(pass.baseline, lane) {
-            FinishedMerge::Eligible(delivery) => Some(delivery),
-            FinishedMerge::Undated => {
-                defer(out, told);
-                return None;
-            }
-            FinishedMerge::None => None,
+    let eligible = match finished_merge(pass.baseline, lane) {
+        FinishedMerge::Eligible(delivery) => Some(delivery),
+        FinishedMerge::Undated if held.is_none() => {
+            defer(out, told);
+            return None;
         }
-    } else {
-        None
+        FinishedMerge::Undated | FinishedMerge::None => None,
     };
-    let reason = if let Some(held) = held {
-        if held.close_completion.is_some()
-            || matches!(held.close, Some(state::CloseGround::Terminal { .. }))
+    // The default close admits its intent before it settles the boxes, so
+    // a failed box read leaves its close held while the item stays
+    // Verifying: that close resumes as it was asked, for the delivery it
+    // recorded, whatever ground it rests on.
+    let merge = match &held {
+        Some(held) => eligible.filter(|delivery| held_resumes(held, lane, *delivery)),
+        None => eligible,
+    };
+    // The named delivery whose close-out is proved on a hosted lane: only
+    // then may a Verifying item's lane close.
+    let mut verifying = None;
+    let mut reason = if let Some(held) = &held {
+        if let Some(delivery) = merge.filter(|_| host_of(lane) != "local")
+            && let Ok(caps) = hosts.of(lane)
+            && matches!(
+                named_work_left(lane, pass, &caps, delivery),
+                Some(Answer::Gone)
+            )
         {
-            "held-terminal"
-        } else {
-            "held"
+            verifying = Some(delivery);
         }
-    } else if let Some(delivery) = delivery {
+        held_close_reason(held)
+    } else if let Some(delivery) = merge {
         let caps = hosts.of(lane).ok()?;
-        let left = if !delivery.recover_close_out
+        let legacy_exit = !delivery.recover_close_out
             && row == "lane-exited"
-            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT)
-        {
+            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT);
+        let left = if legacy_exit {
             work_left(lane, pass, &caps)
         } else {
             named_work_left(lane, pass, &caps, delivery)
@@ -4273,7 +4477,11 @@ pub fn close_finished(
                 defer(out, told);
                 return None;
             }
-            Answer::Gone => {}
+            Answer::Gone => {
+                if !legacy_exit && host_of(lane) != "local" {
+                    verifying = Some(delivery);
+                }
+            }
             Answer::Unreadable { cause } => {
                 let cause = format!("worktree-read-failed item={} cause={cause}", lane.item);
                 fail(out, cause.clone());
@@ -4290,11 +4498,45 @@ pub fn close_finished(
         }
         return None;
     };
-    if matches!(reason, "finished" | "held-terminal") && tracker_held(pass, lane) {
-        defer(out, told);
-        return None;
+    if reason != KEEP_REASON && lane.status != LaneStatus::Done {
+        if tracker_held(pass.baseline, pass.now, lane) {
+            defer(out, told);
+            return None;
+        }
+        let key = verifying.map(|delivery| state::DeliveryKey::pull(delivery.repo, delivery.pr));
+        let gate = key.as_ref().map(|delivery| tracker::VerifyingClose {
+            reads: pass.hosted.reads,
+            state_dir: pass.state_dir,
+            delivery,
+        });
+        match tracker::running_verdict(pass.hosted.reads, pass.hosted.gh, lane, gate.as_ref()) {
+            Ok(Assignment::Completed | Assignment::Canceled) => {}
+            // Default close rechecks the named merge and close-out without
+            // requiring verification to have ended the item.
+            Ok(Assignment::Verifying) => reason = "finished-verifying",
+            Ok(Assignment::Open) => {
+                defer(out, told);
+                return None;
+            }
+            Err(error) => {
+                if !error
+                    .fields()
+                    .iter()
+                    .any(|(k, v)| k == "cause" && v == "quota")
+                {
+                    fail(out, error.to_string());
+                }
+                defer(out, told);
+                return None;
+            }
+        }
     }
-    let closed = close_once(pass, lane, reason, delivery, out)?;
+    let delivery = match reason {
+        "finished" => merge,
+        "finished-verifying" => verifying,
+        _ => None,
+    };
+    let closed = close_once(&ClosePass::of(pass), lane, reason, delivery, None, out)?;
     say_closed(&lane.item, &closed, out);
     match closed {
         Closed::Failed { .. } | Closed::Deferred => {
@@ -4311,7 +4553,7 @@ pub fn close_finished(
 /// duty read its item merged, it is asked once per screen `key` whether its
 /// work left nothing behind, and closed through [`close_finished`] where it
 /// did, since the screen of a lane whose work is over proves nothing.
-pub fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut Produced) {
+pub(super) fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut Produced) {
     if held_full_close(pass, lane).is_none()
         && !matches!(
             finished_merge(pass.baseline, lane),
@@ -4386,7 +4628,8 @@ pub fn complete_parks(pass: &Pass, out: &mut Produced) {
         }
     }
     for lane in owed {
-        let Some(closed) = close_once(pass, lane, PARK_REASON, None, out) else {
+        let Some(closed) = close_once(&ClosePass::of(pass), lane, PARK_REASON, None, None, out)
+        else {
             continue;
         };
         let result = park_result(&lane.item, &closed);
@@ -4427,6 +4670,215 @@ fn park_result(item: &str, closed: &Closed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_resume_takes_over_only_a_marker_of_the_same_launch() {
+        let launch = "2026-12-14T10:00:00Z";
+        let lane = serde_json::from_value::<Lane>(serde_json::json!({
+            "item": "KEN-1", "window": "gh-1", "status": "running", "launched_at": launch,
+        }))
+        .unwrap();
+        let marker = |item: &str, launch: Option<&str>| {
+            Answer::Live(CloseMarker {
+                item: item.to_owned(),
+                reason: "held".to_owned(),
+                at: 1,
+                launch: launch.map(str::to_owned),
+            })
+        };
+        for (case, standing, resumes) in [
+            ("same launch", marker("KEN-1", Some(launch)), true),
+            (
+                "other launch",
+                marker("KEN-1", Some("2026-12-13T10:00:00Z")),
+                false,
+            ),
+            ("no launch", marker("KEN-1", None), false),
+            ("other item", marker("KEN-2", Some(launch)), false),
+            (
+                "unreadable",
+                Answer::Unreadable {
+                    cause: "eof".to_owned(),
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(marker_resumes(&standing, &lane), resumes, "{case}");
+        }
+        let unlaunched = serde_json::from_value::<Lane>(serde_json::json!({
+            "item": "KEN-1", "window": "gh-1", "status": "running",
+        }))
+        .unwrap();
+        assert!(!marker_resumes(&marker("KEN-1", None), &unlaunched));
+    }
+
+    #[test]
+    fn the_watch_prints_the_worktree_keep_reason_from_the_closed_lane() {
+        let reply = serde_json::json!({
+            "ok": true,
+            "result": {
+                "word": "closed",
+                "observation": {"worktree": "kept"},
+                "effect": {
+                    "kind": "fleet",
+                    "report": {
+                        "op": "record-outcome",
+                        "lane": {"item": "KEN-1", "status": "done", "kept": "unmerged"}
+                    }
+                }
+            }
+        });
+        for (word, host_close, expected) in [
+            ("closed", None, "kept=unmerged"),
+            (
+                "closed",
+                Some("kept=/archive/provider"),
+                "kept=/archive/provider",
+            ),
+            ("parked", None, "kept=none"),
+        ] {
+            let mut reply = reply.clone();
+            reply["result"]["word"] = serde_json::json!(word);
+            reply["result"]["observation"]["host_close"] = serde_json::json!(host_close);
+            let mut out = Produced::default();
+            say_closed("KEN-1", &closed_of(&reply), &mut out);
+            assert_eq!(
+                out.events,
+                [
+                    Event::LaneClosed {
+                        item: "KEN-1".to_owned()
+                    },
+                    Event::Tail(expected.to_owned()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plants the detached relaunch receipt and interrupted close request in the test's shared watch directory"
+    )]
+    fn shared_watch_files_are_read_and_removed_only_by_the_writing_fleet() {
+        use super::super::lanes::{fleet_watch_state_dir, watch_state_dir};
+        use super::super::overseer::{relaunch_exit_path, relaunch_outcomes};
+        use crate::ops::wall;
+        use crate::state::{FleetState, Record};
+        use std::time::Duration;
+
+        for legacy in [false, true] {
+            let world = tempfile::tempdir().unwrap();
+            let root = world.path().canonicalize().unwrap();
+            let claim_store = root.join("shared").join("claims");
+            let fleet_path = |name| agent_runtime::record::fleet_path(&root.join(name));
+            let owner_path = fleet_path("a");
+            let other_path = fleet_path("b");
+            let owner = fleet_watch_state_dir(&claim_store, &owner_path);
+            let other = fleet_watch_state_dir(&claim_store, &other_path);
+            // The same item/window in both records cannot identify the writer.
+            let item = "KEN-1";
+            let window = "gh-2";
+            let launch = "2026-11-29T00:00:00Z";
+            let fleet = |path, status, launched_at| {
+                let record = serde_json::json!({"lanes": [{
+                    "item": item, "window": window, "status": status, "launched_at": launched_at
+                }]});
+                FleetState::view(path, record.as_object().unwrap()).unwrap()
+            };
+            let done = fleet(&owner_path, "done", launch);
+            let running = fleet(&other_path, "running", "2026-11-29T00:01:00Z");
+            let relaunch_dir = if legacy {
+                watch_state_dir(&claim_store)
+            } else {
+                &owner
+            };
+            let marker = wall::relaunch_marker_path(relaunch_dir, window);
+            let log = wall::relaunch_log_path(owner_path.parent().unwrap(), item);
+            wall::write_relaunch_marker(&marker, item, 10, &log).unwrap();
+            let exit = relaunch_exit_path(&marker);
+            std::fs::write(&exit, "3\n").unwrap();
+
+            let close = close_marker_path(&owner, item);
+            let request = close_request_path(&owner, item);
+            let close_record = CloseMarker {
+                item: item.to_owned(),
+                reason: KEEP_REASON.to_owned(),
+                at: 10,
+                launch: Some(launch.to_owned()),
+            };
+            assert!(matches!(
+                write_marker(&close, &close_record),
+                Ok(Written::Created)
+            ));
+            write_request(
+                &request,
+                &close_request(&done.lanes[0], KEEP_REASON, None, None),
+            )
+            .unwrap();
+
+            let outcomes = |files, fleet| {
+                relaunch_outcomes(
+                    files,
+                    fleet,
+                    Duration::from_secs(60),
+                    100,
+                    &Default::default(),
+                    &|_| unreachable!("numeric failure has no slot to release"),
+                    &|_| unreachable!("numeric failure has no continuation"),
+                )
+            };
+            let mut foreign = outcomes(&other, &running);
+            prune_close_markers(&other, &running.lanes, &mut foreign);
+            assert!(foreign.events.is_empty(), "legacy={legacy}: {foreign:?}");
+            let shared_hold = legacy.then(|| {
+                format!(
+                    "relaunch-legacy-unconfirmed item={item} path={}",
+                    marker.display()
+                )
+            });
+            assert_eq!(foreign.failed, shared_hold, "legacy={legacy}: {foreign:?}");
+            for path in [&marker, &exit, &close, &request] {
+                assert!(path.is_file(), "missing {}", path.display());
+            }
+            std::fs::write(&exit, "unfinished").unwrap();
+            let unreadable_foreign = outcomes(&other, &running);
+            assert!(unreadable_foreign.events.is_empty());
+            assert_eq!(unreadable_foreign.failed, shared_hold);
+            assert_eq!(std::fs::read_to_string(&exit).unwrap(), "unfinished");
+            std::fs::write(&exit, "3\n").unwrap();
+
+            let mut own = outcomes(&owner, &done);
+            prune_close_markers(&owner, &done.lanes, &mut own);
+            assert_eq!(own.failed, shared_hold, "legacy={legacy}: {own:?}");
+            assert!(!close.try_exists().unwrap());
+            if legacy {
+                assert!(own.events.is_empty(), "{own:?}");
+                assert!(marker.try_exists().unwrap());
+                assert_eq!(std::fs::read_to_string(&exit).unwrap(), "3\n");
+                continue;
+            }
+            let [
+                Event::LanePrepareFailed {
+                    item: reported,
+                    exit: Some(3),
+                    log: reported_log,
+                    ..
+                },
+            ] = own.events.as_slice()
+            else {
+                panic!("legacy={legacy}: {own:?}");
+            };
+            assert_eq!(reported, item);
+            assert_eq!(Path::new(reported_log), log);
+            for path in [&marker, &exit] {
+                assert!(
+                    !path.try_exists().unwrap(),
+                    "still present {}",
+                    path.display()
+                );
+            }
+        }
+    }
 
     #[test]
     #[allow(

@@ -21,7 +21,7 @@
 //!
 //! A refusal is the launch's `failed` cause: its key, then its fields.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -81,6 +81,7 @@ pub fn local(harness: Harness, home: Option<&Path>, worktree: &Path) -> Result<(
             &home.display().to_string(),
             &worktree.display().to_string(),
             Location::Local,
+            None,
         ),
         Harness::Copilot => copilot_hooks(home, worktree),
     }
@@ -116,9 +117,14 @@ pub fn hosted_copilot(read: Read, home: &str, worktree: &str) -> Result<(), Stri
 /// A hosted Pi lane's rules on its host's files once `create` made the
 /// worktree, each file read by `read` on the host: under the roots the
 /// provider named, else under Pi's default root under the host's home.
-pub fn hosted_pi(read: Read, root: Option<&PiRoot>, worktree: &str) -> Result<(), String> {
+pub fn hosted_pi(
+    read: Read,
+    root: Option<&PiRoot>,
+    worktree: &str,
+    model: Option<&str>,
+) -> Result<(), String> {
     let Some(root) = root else {
-        return pi(read, ".pi/agent", worktree, Location::Hosted);
+        return pi(read, ".pi/agent", worktree, Location::Hosted, model);
     };
     // A failed read names the path the provider was asked for, which the
     // refusal's `file=`, Pi's own path, does not.
@@ -132,7 +138,7 @@ pub fn hosted_pi(read: Read, root: Option<&PiRoot>, worktree: &str) -> Result<()
             }
         })
     };
-    pi(&through, root.home, worktree, Location::Hosted)
+    pi(&through, root.home, worktree, Location::Hosted, model)
 }
 
 /// The Pi roots a hosted lane's provider named on its `create` line
@@ -181,6 +187,112 @@ fn read_local(path: &str) -> Result<Option<String>, String> {
     }
 }
 
+fn pi_settings(read: Read, file: &str) -> Result<Option<Value>, String> {
+    let unreadable = |cause: String| format!("pi-settings-unreadable file={file} cause={cause}");
+    let Some(text) = read(file).map_err(unreadable)? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| unreadable(e.to_string()))
+}
+
+fn pi_model_policy(settings: Option<&Value>, model: Option<&str>) -> Result<(), String> {
+    const SETTING: &str = "subagentRefusedModelSelectors";
+    let Some((selector, rules)) = model.zip(settings.and_then(|doc| {
+        doc.pointer("/kendex/extensionManager/config/@vanillagreen~1pi-agents-tmux")?
+            .get(SETTING)?
+            .as_str()
+    })) else {
+        return Ok(());
+    };
+    let selector = selector
+        .rsplit_once(':')
+        .filter(|(_, effort)| {
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                .iter()
+                .any(|level| level.eq_ignore_ascii_case(effort))
+        })
+        .map_or(selector, |(model, _)| model);
+    let rejected = rules
+        .split(',')
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+        .find(|rule| {
+            *rule == selector
+                || rule
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| selector.starts_with(prefix))
+        });
+    match rejected {
+        Some(rule) => Err(format!(
+            "model-resolution: refused=model-rejected selector={selector} rejected={rule} setting={SETTING}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Read the user policy from the Pi root the lane's prepared launch uses.
+pub fn local_pi_model(home: &Path, model: Option<&str>) -> Result<(), String> {
+    if model.is_none() {
+        return Ok(());
+    }
+    let file = home.join("settings.json");
+    let settings = pi_settings(&read_local, &file.to_string_lossy())?;
+    pi_model_policy(settings.as_ref(), model)
+}
+
+/// Resolve Pi's native session setting before spelling the explicit flag.
+/// A worktree-local setting may select a directory inside that worktree.
+pub(crate) fn pi_session_dir(home: &Path, cwd: &Path) -> crate::Result<PathBuf> {
+    let unreadable = || crate::Error::refused("pi-session-setting-unreadable", &[]);
+    let setting = |path: &Path| {
+        Ok::<_, crate::Error>(
+            pi_settings(&read_local, path.to_str().ok_or_else(unreadable)?)
+                .map_err(|_| unreadable())?
+                .and_then(|doc| doc.get("sessionDir")?.as_str().map(str::to_owned)),
+        )
+    };
+    let normalize = |path: &Path| {
+        let absolute = cwd.join(path);
+        let mut normal = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                Component::ParentDir => {
+                    normal.pop();
+                }
+                part => normal.push(part),
+            }
+        }
+        normal
+    };
+    let expand = |path: &Path| {
+        let expanded = match path.strip_prefix("~") {
+            Ok(rest) => std::env::home_dir().ok_or_else(unreadable)?.join(rest),
+            Err(_) => path.to_owned(),
+        };
+        Ok(normalize(&expanded))
+    };
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|dir| !dir.is_empty())
+    {
+        return expand(Path::new(&dir));
+    }
+    if let Some(dir) = setting(&cwd.join(".pi/settings.json"))?.filter(|dir| !dir.is_empty()) {
+        let dir = expand(Path::new(&dir))?;
+        if !dir.starts_with(cwd) {
+            return Err(crate::Error::refused(
+                "pi-project-session-dir-outside-worktree",
+                &[],
+            ));
+        }
+        return Ok(dir);
+    }
+    if let Some(dir) = setting(&home.join("settings.json"))?.filter(|dir| !dir.is_empty()) {
+        return expand(Path::new(&dir));
+    }
+    Ok(crate::session::pi_default_session_dir(home, cwd))
+}
+
 /// Pi's rules over its user settings under `root` and the worktree's
 /// project settings, then the first pi-hooks carrier those files load, the
 /// project's before the user's. Compaction is on unless the user file turns
@@ -189,21 +301,18 @@ fn read_local(path: &str) -> Result<Option<String>, String> {
 /// `context_window` on the hook payloads, its manifest lists the lane mail
 /// wake, and the entry's saved selection, as a project amendment of the
 /// user's entry leaves it, loads the wake.
-fn pi(read: Read, root: &str, worktree: &str, location: Location) -> Result<(), String> {
+fn pi(
+    read: Read,
+    root: &str,
+    worktree: &str,
+    location: Location,
+    model: Option<&str>,
+) -> Result<(), String> {
     let user = format!("{root}/settings.json");
     let project = format!("{worktree}/.pi/settings.json");
-    let parsed = |file: &str| -> Result<Option<Value>, String> {
-        let unreadable =
-            |cause: String| format!("pi-settings-unreadable file={file} cause={cause}");
-        let Some(text) = read(file).map_err(unreadable)? else {
-            return Ok(None);
-        };
-        serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|e| unreadable(e.to_string()))
-    };
-    let user_doc = parsed(&user)?;
-    let project_doc = parsed(&project)?;
+    let user_doc = pi_settings(read, &user)?;
+    pi_model_policy(user_doc.as_ref(), model)?;
+    let project_doc = pi_settings(read, &project)?;
     let enabled = |doc: &Option<Value>| {
         doc.as_ref()
             .and_then(|d| d.get("compaction")?.get("enabled")?.as_bool())
@@ -1001,7 +1110,8 @@ mod tests {
                     &|path| planted(&files, path),
                     "/root",
                     "/wt",
-                    Location::Local
+                    Location::Local,
+                    None
                 )
                 .map_err(cause_free),
                 want,
@@ -1025,7 +1135,8 @@ mod tests {
                 hosted_pi(
                     &|path| planted(&files, path),
                     PiRoot::hosted(Some("/root"), None).as_ref(),
-                    "/wt"
+                    "/wt",
+                    None
                 )
                 .map_err(cause_free),
                 Err(want.to_owned())
@@ -1098,7 +1209,8 @@ mod tests {
                 hosted_pi(
                     &|path| planted(&files, path),
                     PiRoot::hosted(Some(read_root), Some(home)).as_ref(),
-                    "/wt"
+                    "/wt",
+                    None
                 ),
                 want,
                 "{name}"

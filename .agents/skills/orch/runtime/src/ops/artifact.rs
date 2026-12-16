@@ -2397,10 +2397,17 @@ fn protected_policy(
                     _ => Ok(anchored),
                 };
             }
-            let environment: Vec<_> = [shared_settings::ENV_FILE_KEY, shared_settings::HOME_KEY]
-                .into_iter()
-                .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
-                .collect();
+            let environment: Vec<_> = [
+                shared_settings::ENV_FILE_KEY,
+                shared_settings::HOME_KEY,
+                shared_settings::CONFIG_HOME_KEY,
+                shared_settings::REAL_HOME_KEY,
+                agent_runtime::confine::CONFINED_VAR,
+                shared_settings::LANE_USER_SETTINGS_FILE_KEY,
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+            .collect();
             let keys = shared_settings::Keys {
                 read: &[],
                 load: &[KEY],
@@ -2937,6 +2944,21 @@ fn select_receipt(
         0 => Ok((bare, None)),
         1 => Ok((candidates.remove(0), None)),
         _ => Err(refuse("receipt-ambiguous", format!("{candidates:?}"))),
+    }
+}
+
+/// Whether the round's dev return stands: the receipt `checkpoint_head`
+/// reads.
+pub(super) fn returned(settings: &Settings, id: &Identity) -> Result<bool> {
+    identity(id)?;
+    let (file, _) = select_receipt(settings, id, None)?;
+    match fs::symlink_metadata(&file) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(refuse(
+            "checkpoint-receipt",
+            format!("{}: {e}", file.display()),
+        )),
     }
 }
 

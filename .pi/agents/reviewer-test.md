@@ -2,7 +2,7 @@
 name: reviewer-test
 description: "Test protection and cost reviewer. Repairs needed evidence, suggests removal of tests with no protection, and accepts justified omissions."
 tags: review, testing
-deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent, question, tasks_write
+deny-tools: delegate_subagent, question, tasks_write
 model: standard:high
 effort: high
 color: blue

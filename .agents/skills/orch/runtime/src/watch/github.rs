@@ -226,8 +226,9 @@ const GH_AUTH_LADDER: &str = ".agents/skills/github/scripts/gh-auth-ladder";
 /// How long the ladder's bounded probes may take together.
 const GH_AUTH_LADDER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The two token variables as the ladder leaves them. An empty value is one
-/// gh reads as unset (gh 2.103.3), so a pair masks an inherited token.
+/// The ladder returns GH_TOKEN and GITHUB_TOKEN without a host. For a named
+/// host it also returns GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN.
+/// An empty value masks an inherited token (gh 2.103.3 reads it as unset).
 pub type Credential = Vec<(String, OsString)>;
 
 /// `credential` as the runner's environment pairs.
@@ -248,22 +249,44 @@ pub fn select_sign_in(project: &Path, current: &[(String, OsString)]) -> Result<
     select_sign_in_bounded(project, current, GH_AUTH_LADDER_TIMEOUT)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the watch's run of the github skill's credential ladder through the one runner, at its start and on a refused sign-in"
-)]
+pub(crate) fn select_sign_in_for_host(
+    project: &Path,
+    current: &[(String, OsString)],
+    hostname: &str,
+) -> Result<Credential> {
+    run_sign_in_ladder(project, current, GH_AUTH_LADDER_TIMEOUT, Some(hostname))
+}
+
 fn select_sign_in_bounded(
     project: &Path,
     current: &[(String, OsString)],
     bound: Duration,
 ) -> Result<Credential> {
+    run_sign_in_ladder(project, current, bound, None)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the watch's run of the github skill's credential ladder through the one runner, at its start and on a refused sign-in"
+)]
+fn run_sign_in_ladder(
+    project: &Path,
+    current: &[(String, OsString)],
+    bound: Duration,
+    hostname: Option<&str>,
+) -> Result<Credential> {
     let env = credential_env(current);
+    let project_root = project.display().to_string();
+    let mut args = vec!["--project", project_root.as_str()];
+    if let Some(hostname) = hostname {
+        args.extend(["--hostname", hostname]);
+    }
     let out = agent_runtime::host::run_tagged_in(
         "watch",
         "gh-auth-ladder",
         &project.join(GH_AUTH_LADDER),
         "select",
-        &["--project", &project.display().to_string()],
+        &args,
         agent_runtime::host::Place {
             cwd: None,
             env: &env,
@@ -273,15 +296,28 @@ fn select_sign_in_bounded(
     if !out.status.success() {
         let stderr = agent_runtime::host::stderr_text(&out);
         let line = stderr.lines().last().unwrap_or_default();
-        return Err(refused(
-            "auth-failed",
-            &[("service", "github"), ("detail", line)],
-        ));
+        let mut fields = vec![("service", "github"), ("detail", line)];
+        if hostname.is_some()
+            && let Some(cause) =
+                line.strip_prefix("gh-auth-ladder: auth-failed ")
+                    .and_then(|record| {
+                        record
+                            .split_ascii_whitespace()
+                            .find_map(|field| field.strip_prefix("auth-cause="))
+                    })
+        {
+            fields.push(("auth-cause", cause));
+        }
+        return Err(refused("auth-failed", &fields));
     }
     Ok(agent_runtime::host::stdout_text(&out)
         .lines()
         .filter_map(|line| line.split_once('='))
-        .filter(|(name, _)| matches!(*name, "GH_TOKEN" | "GITHUB_TOKEN"))
+        .filter(|(name, _)| {
+            matches!(*name, "GH_TOKEN" | "GITHUB_TOKEN")
+                || (hostname.is_some()
+                    && matches!(*name, "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN"))
+        })
         .map(|(name, value)| (name.to_owned(), value.into()))
         .collect())
 }

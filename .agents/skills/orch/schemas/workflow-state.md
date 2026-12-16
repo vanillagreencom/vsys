@@ -79,7 +79,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `rebase_map` | object | `record-push` | Pre-rebase SHA to post-rebase SHA, or `dropped`, read from the worktree's `kendex-rebase-map`. |
 | `restacks` | number | `record-push` | Restack hops reconciled. |
 | `restack_landing` | object | `record-push` | The guarded restack's starting commit, round and time. The push consumes it with the rebase map. |
-| `push_attempt` | object | `record-push` | The latest push attempt, written with its ID before the sender starts. |
+| `push_attempt` | object | `record-push` | The latest push attempt, written with its ID before the sender starts. A branch request with `pr_number` records `branch_pull: {number, worktree}` for its pre-send check against the live pull request. |
 | `push_attempt_history` | object | `record-push` | Prior attempts keyed by ID, available for explicit retry. |
 | `restack_skips` | object[] | `record-pr-progress` step `restack-skip` or `record-push` after confirmed conflict reuse | `{head, condition, validated_head, paths}` per skipped re-test. Conflict reuse adds `conflict: {base, run_dir}` with the published candidate's pinned base and the original validation's run directory. |
 | `pr_order` | string | `record-pr-progress` step `order` | When the lane opens its pull request: `review-first`, `open-first`, `open-first-returned`, `open-first-pushed`, `push-first`, `push-first-returned` or `push-first-pushed`. |
@@ -96,7 +96,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `pr_review` | object | `verify-review` | The review gate's record: its mode, per head SHA, and its last verdict, as [gates.md § The review call](../references/gates.md#the-review-call) and [§ Copilot requests](../references/gates.md#copilot-requests) read it. |
 | `handoff` | object | `record-handoff`, `resume-handoff` | [§ Handoff](#handoff). |
 | `model_checks`, `lane_session`, `model_reset` | object | `state model-check`, the turn end | [§ Model checks](#model-checks). |
-| `finding_occurrences` | object | `state init`, `state findings record`, `dev-return check` | [§ Finding occurrences](#finding-occurrences). |
+| `finding_occurrences` | object | `state init`, `state findings record`, `record-round` step `completed`, `dev-return check` | [§ Finding occurrences](#finding-occurrences). |
 | `closed_out_at` | string | `state remove` in a confined lane | The UTC time the lane's close-out ran, [§ Item close-out](#item-close-out). |
 | `close_out_delivery` | object or null | `state remove` in a confined lane | The repository `repo` and pull request number `pr` passed as `--merged OWNER/REPO#NUMBER` after verification. |
 | `close_out_attempt` | string or null | `state remove` in a confined lane | The launch intent ID in the worker's launch context. |
@@ -180,6 +180,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 
 - `begin-round {kind, body_revision?, group?, exception?, checkpoint_base?}` opens a `dev` or `review` entry in the same write as the token.
 - A round records the item's `tier` at its start when set. On a `small` to `standard` route change, `record-route` preserves the source tier on the current accepted dev round if that round predates tier stamping. A first-cycle review's `record-round {step: delegated, round: review, review_range: {base, head}}` records its concrete range and `delegated_at` on that stage.
+- `record-round` step `completed` writes `review_completion` on the review stage with the original round token. Its `assignments` preserve the checked evidence; `finding_count` is the recorded count or `null` for unread. A legacy stage without `review_completion` is unread. See [§ Record verified findings](#record-verified-findings).
 - `begin-round` closes every earlier open entry of the kind at the new start, with `superseded: true`.
 - `body_revision` is the item body's `updatedAt` as the caller read it. The reply's `body_moved` is `true` where it is later than the kind's previous recorded revision.
 - `group` is `{n, of}`.
@@ -343,8 +344,8 @@ The writers:
 - A Claude adoption records the rows file it locates as `session_rows` and creates that file's directory, so the session's hook writes its rows from its next event.
 - A Claude adoption that names no posture records the mode its harness last stated in the pane's session rows for the conversation it names, in Claude's permission words.
   - With no mode read, it records `permission_unread` with the cause and no `permission`.
-  - The causes are `rows-unrecorded` (no rows file, or no row in it opening a conversation or stating a mode), `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` and `mode-unknown`.
-  - A later row stating a mode clears every cause but `conversation-mismatch`, whose conversation is no longer the session's: the session is adopted or registered again.
+  - The causes are `rows-unrecorded` (no file or no relevant opening row or mode), `rows-owner-unread`, `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` and `mode-unknown`.
+  - A later row from the controller's process can establish a mode. A different conversation requires adoption or registration again.
   - With no mode read and no rows file located because the git roots of the harness's directory are unread, the adoption is refused with `checkout-unresolved` and writes nothing.
 - A Claude adoption whose host gives no directory to find the rows in, with no `/proc` and the request naming no `cwd`, records no rows file and takes the launch-words posture below, as before the mode was read.
   - A posture read, an adoption into Codex, Copilot or Pi, and a confirmed succession drop `permission_unread`.
@@ -353,9 +354,11 @@ The writers:
 
 A succession, a resume and the watch's recovery decide a Claude controller's posture on the mode its session rows last stated in the current conversation, mapped onto `extra_args`. A Codex, Copilot or Pi controller keeps its stored posture.
 
+In tmux, an opening row or a stated mode counts only when its `harness_pid` and `harness_start` match the controller's process. A row stamped by another process is ignored. If a legacy row could affect the conversation or mode and its writer cannot be proved, the reader reports `rows-owner-unread` until it can establish a current mode. Herdr uses its existing file binding.
+
 A Claude controller whose rows state no mode keeps its stored posture in two cases, each only when the record carries no `permission_unread`:
 
-- no rows file is recorded or found, or its rows hold no opening row and no stated mode;
+- no rows file is recorded or found, or its rows hold no relevant opening row or stated mode;
 - the window is the first `startup` of the record's conversation.
 
 Every other reading with no mode refuses `permission-unread` with its cause, before any walk or account pick, whatever the record holds:
@@ -363,9 +366,9 @@ Every other reading with no mode refuses `permission-unread` with its cause, bef
 - `rows-unrecorded` or `mode-unreported` where the record carries `permission_unread`;
 - `mode-unreported` for a resume or clear window that states no mode;
 - `conversation-mismatch` for a window another conversation opened;
-- `rows-file-unreadable`, `mode-unknown` and `checkout-unresolved`.
+- `rows-owner-unread`, `rows-file-unreadable`, `mode-unknown` and `checkout-unresolved`.
 
-A conversation cleared with `/clear` reads `conversation-mismatch` until the controller is registered or adopted again, since only a confirmed transfer or an adoption rewrites the record's `session_id`. A rows file with no opening row, written by a hook whose directory appeared after its session started, reads the mode its rows last stated for the record's conversation.
+A conversation cleared with `/clear` reads `conversation-mismatch` until the controller is registered or adopted again, since only a confirmed transfer or an adoption rewrites the record's `session_id`. Without an eligible opening row, as when the hook's directory appeared after the session started, the reader takes the last eligible mode for the recorded conversation.
 
 `watch` names the fleet watch a confirmed `start-controller` launched or found claimed. The watch's claim `oversee-watch.pid`, beside the fleet record, stays the watch's liveness record.
 
@@ -409,6 +412,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `touched` | The array of included path identities. |
 | `touched_excluded` | The optional array of releases after narrowing. |
 | `touched_checkout` | Physical edit permissions that differ from the canonical path set. |
+| `refused_path_ask` | The normalized `paths` and `in_scope` of an addition refused for overlap. The heartbeat checks them when judging a relaunch. A later admitted addition or a replacement launch path set clears this field. |
 | `carrier_shared` | Entries the carrier holds alongside a carried item, under `touched`, `in_scope` or `checkout`. |
 | `paths_admitted_at` | The last admission time in epoch seconds, keyed by path identity. |
 | `in_scope` | Shared paths left out of the overlap judgement. See [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) for admission inputs and publication checks. |
@@ -446,6 +450,7 @@ The members' rules, in the table's order:
 - `checkout_common`: a launch writes it on a new record or a changed `mail_root`; a relaunch over the same `mail_root` keeps it.
 - `checkout_common`: it is absent where admission read no checkout, where the launch reads no settings or grants, and where the folder lies under another `.git`, the lane's root or a folder the lane's grants make writable.
 - `checkout_common`: the close removes a clean, merged worktree only from the main checkout of this folder, else of the overseer's own.
+- A local launch intent keeps its admitted physical root in `launch_checkout` and its common Git directory when trusted. Admission preserves available checkout evidence for older seat views before the launch can replace the item marker. Close checks the original view and uses worktree mailbox recovery when release can move the mailbox. A close with an unproved location or an unresolved held mailbox leaves cleanup pending.
 - `surface`: a record a harness's own launcher runs carries another, which `record-surface-lane` steps `create` and `merge` write.
 - `allow_all`: whether a Copilot lane's line grants the full allow-all mode; it is null on every other harness.
 - `class_missed`, `{class, cause, at}`, stands after a `no_landing` close retired an attempt below `standard`. While it stands, no launch below `standard` runs the item.
@@ -497,7 +502,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
 | Operation intents, `intents[]` | The watch, the effect journal and detached jobs. | [§ Prune](#prune). |
-| Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | Leaves with the lane's worktree. |
+| Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | [§ Item close-out](#item-close-out) preserves it until the worktree leaves. |
 | Lane mailbox, `tmp/lane-mail/[ISSUE_ID]/` | The lane and the overseer, through `lane-mail`, whose `--help` defines the envelope. | No retention removes it. |
 | Overseer mailbox, `tmp/lane-mail/overseer/` | The overseer, the owner relay and peers, through `lane-mail`. | Each retention pass runs `lane-mail compact --item overseer` before its prune. |
 | Overseer session rows in the overseer mailbox: `session-[SERVER_PID]-[PANE].jsonl` for a tmux pane, `session-hc-[HASH].jsonl` or `session-hc-managed-[HASH].jsonl` for an engine terminal | The watch, registration, adoption and succession. | [§ Prune](#prune). |
@@ -522,7 +527,7 @@ The records' rules, in the table's order:
 - The item's record can leave once every lane record of the item qualifies for pruning.
 - The fleet's first lane record stays because the report can read it for the fleet start.
 - Lane status file: its shape is [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive)'s.
-- Lane status file: the item's close-out removes one standing directly in the state directory.
+- Lane status file: [§ Item close-out](#item-close-out) states what the close preserves.
 - Lane mailbox: `worktree remove` moves it to the main checkout's `tmp/lane-mail/` (`worktree remove --help`).
 - Lane mailbox: the close-out archives it and removes nothing.
 - Overseer mailbox: a refused compaction fails the pass; the prune still runs.
@@ -554,7 +559,7 @@ The duty removes only these:
 
 - An item's record under the lane-record rules above.
 - An item's record no lane record names, last written past the retention. It stays while it names a linked worktree that stands, by its `worktree` or by its `branch` checked out there.
-- A closed intent row with a readable `completed_at` past the retention, a settled notice and no standing obligations. A lane intent stays while the lane relies on its launch or close, its launch is queued, its relaunch marker stands or another intent for that item remains open. A controller intent stays while the watch baseline refers to its transfer or a controller operation is open or pending. The start that published the current controller stays for takeover's resume proof. A live handoff caller also keeps its intent. The watch's own settled controller intents follow the controller rules.
+- A closed intent row with a readable `completed_at` past the retention, a settled notice and no standing obligations. A lane intent stays while the lane relies on its launch or close, its launch is queued, its relaunch marker stands or another intent for that item remains open. A launch that recorded a seat view stays until its rollback removes the view or a confirmed close establishes cleanup. Rollback records `seat_view_cleaned` in the launch observation. Close records it on the launch row. A controller intent stays while the watch baseline refers to its transfer or a controller operation is open or pending. The start that published the current controller stays for takeover's resume proof. A live handoff caller also keeps its intent. The watch's own settled controller intents follow the controller rules.
 - The removed intent's `intents/[ID].pane`, `intents/[ID].request` and `intents/[ID].job`. The row and all three paths stay while any of those files is within the retention or the job cannot be confirmed gone. A `.notice` belongs to the notice sender.
 - An owner progress report last written past the retention and sent. `report write` keeps its delivery attempt, `MM-DD-HH-MM.notice.json`, beside the report until the owner's notice is sent or none is owed; a report with its attempt standing stays.
 - At the watch's duty only, a scratch entry nothing uses, as [§ Scratch](#scratch) states.
@@ -617,6 +622,7 @@ The watch's own logs:
 These stay:
 
 - The item's lane mailbox, the fleet record and the watch's records.
+- The lane status file, `tmp/lane-status-[ITEM].md` in its worktree, including when a caller names that worktree's linked `tmp` as the state directory.
 - A caller's own entry whose name holds the key: a file that begins with `[ITEM]-` or `[ITEM]_`, and any other folder, such as `[ITEM]-final/` or `final-[ITEM]/`.
 - A lane's round artifacts, which live under its worktree's `tmp/` and leave with the worktree.
 
@@ -709,7 +715,9 @@ This is the admission and completion contract for a review producer that feeds a
      .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file [ARTIFACT_PATH] --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
      ```
 
-   - Keep the caller's own acceptance checks and failure route.
+   - Keep the caller's own acceptance checks, including any required process exit, and failure route.
+   - Keep `checked` from each `ok: true` reply only after the caller accepts it. Match its `path` and `agent` to the exact assignment. A second-opinion report uses its assigned path and the caller's `external` or `local` role, not the agent name in the report. Keep one accepted reply per assignment, including on revalidation.
+   - `checked` identifies the parsed report by `path`, reviewed `head`, reported `agent`, reported `round_id` when present, and `identity` (POSIX checksum and byte length). Its `finding_count` counts the checked `blockers` and `suggestions`, not questions or recurrence annotations. Only explicit empty finding arrays without a declared measurement failure or degraded advisory coverage supply zero. An accepted report without that evidence or a finding supplies `null`. The check echoes `coverage: "degraded"` for an advisory shortfall, even when the report has findings.
    - Only accepted evidence supplies findings.
    - Keep each finding's original path, batch token, boundary, array and index through disposition, even after another batch starts.
    - A native report's `qa_metadata.review_round_id` must match its assigned token; a dry-run report uses `null`.
@@ -720,7 +728,7 @@ This is the admission and completion contract for a review producer that feeds a
    1. Apply the caller's finding-disposition pass, Step 0 first.
    2. Include each verified true finding that survived Step 0, including one tracked instead of fixed. False claims, questions and Step 0 exclusions add no record. An accepted clean batch is `{"records": []}`.
    3. On a dry run, report the proposed observations and unavailable provenance, then stop this recording step.
-   4. Write the batch file below with the harness file tool from every accepted source. Write it before display deduplication, fix delegation, issue filing, empty-result exit or return, reply-only and bounded confirming passes included.
+   4. Write the batch below from every accepted source. Write it before display deduplication, fix delegation, issue filing, empty-result exit or return, reply-only and bounded confirming passes included.
 
 ```json
 {"records":[{"kind":"review","location":"src/x.rs (`f`)","owner":"src/shared.rs (`rule`)","priority":2,"source":{"round_id":"R","artifact":"tmp/review-reviewer-correctness-T.json","array":"blockers","index":0,"identity":["artifact","tmp/review-reviewer-correctness-T.json","blockers",0]}}]}
@@ -738,17 +746,29 @@ The batch's identity rules:
 - An unavailable round, class or native binding sets `"unknown": true` and leaves that observation out; the other bound records stay.
 - With none bound, the batch is `{"unknown":true,"records":[]}`.
 
-Outside dry-run, record it:
+Outside dry-run, put the batch in the existing completion request file, as `batch` in:
 
-```bash
-.agents/skills/orch/scripts/orch-runtime state findings record --item [ISSUE_ID] [BATCH_FILE]
+```json
+{"op":"record-round","step":"completed","round_id":"R","batch":{"records":[]},"assignments":[{"agent":"reviewer-correctness","path":"[ASSIGNED_ARTIFACT_PATH]","checked":null}]}
 ```
 
+- List all expected fresh assignments for this pass, including unresolved ones. Set `path` to `null` if no path was assigned. Use `checked: null` for a failed or unread assignment. Leave tier-kept results with their original batch.
+- Copy each accepted `checked` object unchanged. Do not reread the report to produce it or count its findings again.
+- Complete each pass under its own token. Use the panel's token for its second opinion. Complete a native domain and synthesis pass together under its triage token; complete a focused verification collected through `review-pr.md` under its verification token, with its own dispositions, even when it finds nothing.
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [COMPLETION_FILE]
+```
+
+- This write saves the round count and verified occurrences together. A positive count stands even if another assignment is unread. Zero requires at least one accepted explicit empty report and a readable count from every expected fresh assignment. No assignments, a missing count, or an unread assignment without a positive result leaves the count unread.
+- Replaying accepted evidence does not increment the round count. A conflicting completion leaves the original completion intact.
 - The recorder keeps the first source provenance.
 - A known identity under the same class adds nothing, even after a new round token or a native retriage.
 - A known identity under another class refuses: none of the batch lands, and coverage stays unknown.
 - A refused record is unread coverage.
 - Record an unknown batch through the caller's route before any later query claims complete coverage.
+
+`orch-runtime state findings record --item [ISSUE_ID] [BATCH_FILE]` still accepts the occurrence batch alone. It records no review count.
 
 `orch-runtime dev-return check` records a schema-valid receipt's validation refusals the same way, a failed original and its recovery separately:
 

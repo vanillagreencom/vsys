@@ -132,6 +132,7 @@ pub enum Said {
     /// Whether the call runs under the lane's own harness process could not
     /// be read, with the reader's cause word.
     LaneProcess(&'static str),
+    LaneLeadUnjudged,
     /// The lane record could not be bound to the lead's new session.
     LaneSessionUnbound,
     /// The reader's peek ended other than with its answer: its exit status,
@@ -198,6 +199,10 @@ pub enum Said {
     /// Whether a live watch holds the fleet could not be settled from the
     /// watch's claim at this path; the cause follows.
     FleetState(PathBuf),
+    /// The overseer mailbox's lines were handed over, and the fleet record
+    /// at this path no longer binds this session or holds an open transfer
+    /// by the time its cursor would move.
+    AckHeld(PathBuf),
     /// Nothing can wake the bound controller; the start command follows.
     WakeUnarmed,
     /// The bound controller's follow runs, but its harness starts no turn on
@@ -505,6 +510,7 @@ impl Said {
             Said::ReaderUnsettled => ("reader", "unsettled".to_owned()),
             Said::LaneRecord => ("lane-record", "unread".to_owned()),
             Said::LaneProcess(cause) => ("lane-process", format!("unread cause={cause}")),
+            Said::LaneLeadUnjudged => ("lane-lead", "unread".to_owned()),
             Said::LaneSessionUnbound => ("lane-session", "unbound".to_owned()),
             Said::Inbox(status) => ("inbox", status.clone()),
             Said::InboxHeader => ("inbox", "header".to_owned()),
@@ -529,6 +535,7 @@ impl Said {
             Said::JarvisUnjudged(gap) => gap.key(),
             Said::OverseerUnread { count, .. } => ("unread", count.to_string()),
             Said::FleetState(path) => ("fleet-state", path.display().to_string()),
+            Said::AckHeld(path) => ("ack-held", path.display().to_string()),
             Said::WakeUnarmed => ("wake", "unarmed".to_owned()),
             Said::WakeUnwatched => ("wake", "unwatched".to_owned()),
             Said::WakeUnjudged { gap, value } => (gap, value.clone()),
@@ -686,6 +693,7 @@ impl Said {
             Said::ReaderUnsettled => "the lane mailbox has a to-lane.jsonl and the settings that name its reader could not be read, so whatever it holds cannot be handed over:".to_owned(),
             Said::LaneRecord => "the lane's record in the fleet state names the one session the lane's mail is handed to, and it could not be read, so nothing of the lane's mail is handed over or judged here and none is marked read; the cause follows:".to_owned(),
             Said::LaneProcess(_) => "whether this call runs under the lane's own harness process could not be read, so it is judged as the lane's lead".to_owned(),
+            Said::LaneLeadUnjudged => "this hook could not verify the lane lead, so it skips lead mail, rows and handoff. The cause follows:".to_owned(),
             Said::LaneSessionUnbound => "this session started in place of the one the lane's record names, in the lane's own harness process, and the record could not be bound to it, so the watch reads the lane's context as another session's until a later start or a relaunch binds it; the session goes on as the lane's lead. The writer's words follow:".to_owned(),
             Said::Inbox(status) => format!(
                 "the lane mailbox reader exited {status}, so whether messages are waiting is unknown:"
@@ -785,6 +793,7 @@ impl Said {
                 }
                 text
             }
+            Said::AckHeld(_) => "the fleet record named above no longer binds this session, or a transfer of the controller opened, so the overseer mailbox's lines handed over here stay unread for the session the record binds next".to_owned(),
             Said::FleetState(_) => "the checkout's overseer mailbox holds a file, and whether a live watch holds the fleet state and reads it could not be settled from the watch's claim named above, so the mailbox is neither read here nor passed as read; the cause follows:".to_owned(),
             Said::WakeUnarmed => "the registered session has no running wake process; arm it before ending the turn:".to_owned(),
             Said::WakeUnwatched => "the registered session's follow runs, but this harness starts no turn on a background process's output, so the watch cannot wake this session once its turn ends; hold the follow inside the turn, polling it until oversight stops, or say in this turn that the session is unwatched:".to_owned(),

@@ -1,6 +1,7 @@
 //! The `agent-runtime` command: the versioned boundary other languages and
 //! hosts speak to the library through. Every verb but `session model`
-//! (lines of its own) prints one JSON reply on stdout; a refusal also
+//! (lines of its own) and `copilot-token` (the token alone) prints one JSON
+//! reply on stdout; a refusal also
 //! prints one keyed line on stderr and exits 1. A
 //! usage error prints `agent-runtime: usage` and clap's message on stderr
 //! and exits 2, clap's own convention, with no reply: there was no request
@@ -85,6 +86,19 @@ enum Verb {
         /// The Copilot model id.
         #[arg(long)]
         model: String,
+    },
+    /// Print the token the Copilot seat's login holds, alone on stdout, for
+    /// a confined Copilot launch line to hand the harness as
+    /// COPILOT_GITHUB_TOKEN outside the wrapper.
+    ///
+    /// The token is read from the seat's config.json or its keyring login.
+    /// A seat whose login yields none prints `agent-runtime:
+    /// copilot-token-unread` with its status and cause on stderr, nothing
+    /// on stdout, and exits 1.
+    CopilotToken {
+        /// The absolute path to the Copilot home whose login is read.
+        #[arg(long)]
+        home: PathBuf,
     },
     /// Print the settings and question-tool arguments for an unattended launch.
     ///
@@ -396,6 +410,37 @@ fn session_verb(op: SessionOp) -> Result<serde_json::Value> {
     std::process::exit(answer.exit_code());
 }
 
+/// `copilot-token`: the token alone on stdout in place of the JSON reply,
+/// since the launch line takes the whole of stdout as the variable's value.
+/// A refusal names the seat and why on stderr, never a value, and leaves
+/// stdout empty, which the line's emptiness check stops on.
+fn copilot_token(home: &Path) -> Result<serde_json::Value> {
+    match accounts::listing::copilot_token(Harness::Copilot, &home.display().to_string()) {
+        Ok(token) => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(token.as_bytes());
+            let _ = out.flush();
+            std::process::exit(0);
+        }
+        Err(unread) => {
+            let error = Error::refused(
+                launch::COPILOT_TOKEN_UNREAD,
+                &[
+                    ("home", &home.display().to_string()),
+                    ("status", unread.status),
+                    ("cause", &unread.why),
+                ],
+            );
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                protocol::diagnostic_line(&error)
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 /// The hand-over's verbs, each over the controller record `--record` names.
 #[derive(Subcommand)]
 enum ControllerOp {
@@ -443,6 +488,9 @@ enum ControllerOp {
         /// `AGENT_RUNTIME_CONTROLLER_PREFERENCE`.
         #[arg(long, conflicts_with = "recover")]
         preference: Option<String>,
+        /// Omit this account directory from this choice. Repeat for more.
+        #[arg(long, conflicts_with_all = ["recover", "resume"])]
+        omit_account: Vec<String>,
         /// The recorded controller's own launch continuing its native
         /// session, for a start once the session running it ended.
         #[arg(long, conflicts_with_all = ["predecessor", "handoff", "preference"])]
@@ -847,10 +895,11 @@ enum AccountsOp {
         /// lanes are charged; orch's own fleet where unset.
         #[arg(long)]
         record: Option<PathBuf>,
-        /// Print the launch prefix, `VAR=<config dir>`, and exit by the
-        /// answer's exit in place of the reply: the room check a consumer's
-        /// `SECOND_OPINION_<NAME>_ROOM_CMD` runs. An inherited Claude OAuth
-        /// token uses the matching host room reading and needs no prefix.
+        /// Print the launch prefix, `VAR=<config dir>`, for the
+        /// `SECOND_OPINION_<NAME>_ROOM_CMD` room check. Use exit 0 for
+        /// ordinary room, exit 6 for paced room, and the answer's exit
+        /// for refusals. An inherited Claude OAuth token uses the matching
+        /// host room reading and needs no prefix.
         #[arg(long)]
         env: bool,
     },
@@ -981,7 +1030,7 @@ impl AccountSettings {
         let controller = settings::ControllerSettings::read(&values);
         let loaded = AccountSettings {
             skipped,
-            accounts: settings::AccountSettings::read(&values),
+            accounts: settings::AccountSettings::read_without_policy(&values),
             state: settings::account_state_dir(&values),
             home: values.get(settings::HOME_KEY).map(str::to_owned),
             copilot_home: values.get(COPILOT_HOME_KEY).map(str::to_owned),
@@ -995,17 +1044,27 @@ impl AccountSettings {
             tokens: controller.account_tokens,
             project: roots.project,
         };
-        // Every verb reads the account keys first: a value outside its form
-        // refuses before anything is read.
-        loaded.accounts.get()?;
         loaded.state.get()?;
         Ok(loaded)
     }
 
+    fn accounts_with_policy(&self) -> Result<settings::Judged<settings::AccountSettings>> {
+        let environment: Vec<_> = std::env::vars_os().collect();
+        let path = settings::account_policy_file(&environment);
+        let values = settings::account_policy(path.as_deref(), &self.project, &environment, true)?;
+        let accounts = self.accounts.get()?.with_policy(&values)?;
+        Self::tell_settings_skipped(&values.skipped());
+        Ok(settings::Judged { read: Ok(accounts) })
+    }
+
     /// Says the load's notices on stderr.
     fn tell_skipped(&self) {
+        Self::tell_settings_skipped(&self.skipped);
+    }
+
+    fn tell_settings_skipped(skipped: &[String]) {
         let mut stderr = std::io::stderr().lock();
-        for line in &self.skipped {
+        for line in skipped {
             let _ = writeln!(stderr, "{line}");
         }
     }
@@ -1095,8 +1154,9 @@ fn account_env_refusal(harness: Harness, answer: &str, exit: i32, cause: Option<
 }
 
 fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
-    let loaded = AccountSettings::load()?;
+    let mut loaded = AccountSettings::load()?;
     loaded.tell_skipped();
+    loaded.accounts = loaded.accounts_with_policy()?;
     let env = loaded.env();
     let now = clock::Clock::wall(&clock::SystemClock)
         .duration_since(std::time::UNIX_EPOCH)
@@ -1214,10 +1274,7 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                 now,
             )?;
             if text {
-                // The text form a room check reads: the variable the harness
-                // launches its account under and the directory, on stdout at
-                // exit 0; any other answer its keyed line on stderr at the
-                // answer's exit.
+                // The room check reads the launch prefix for any picked lane.
                 if let accounts::PickAnswer::Lane(judged) = &answer {
                     let model = request.model.as_deref();
                     let variable = if named.is_pi_codex_model(model.unwrap_or_default())
@@ -1233,16 +1290,15 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                         variable,
                         judged.row.config_dir
                     );
-                } else {
-                    let reply = answer.reply();
-                    account_env_refusal(
-                        named,
-                        reply["answer"].as_str().unwrap_or("unjudged"),
-                        answer.exit(),
-                        None,
-                    );
+                    std::process::exit(answer.env_exit());
                 }
-                std::process::exit(answer.exit());
+                let reply = answer.reply();
+                account_env_refusal(
+                    named,
+                    reply["answer"].as_str().unwrap_or("unjudged"),
+                    answer.exit(),
+                    None,
+                );
             }
             Ok(answer.reply())
         }
@@ -3218,6 +3274,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             Ok(serde_json::Value::Array(rows))
         }
         Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
+        Verb::CopilotToken { home } => copilot_token(&home),
         Verb::UnattendedWords {
             harness,
             controller,
@@ -4070,6 +4127,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             last,
             handoff,
             preference,
+            omit_account,
             resume,
         } => {
             let Some(cwd) = cwd.filter(|_| !resume) else {
@@ -4082,7 +4140,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             let now = clock::Clock::wall(&clock::SystemClock)
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let accounts_env = loaded.accounts.env();
+            let ordinary_accounts = loaded.accounts.env();
             // The choice judges no rate mark of its own: the marks are the
             // opener's, so the wall a rate projects is never reached here.
             let no_wall = settings::Judged::of("wall-minutes", Ok(0));
@@ -4092,38 +4150,54 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                 ..loaded.controller.clone()
             });
             let choosing = controller::successor::Choosing {
-                accounts: loaded.accounts.env(),
+                accounts: ordinary_accounts,
                 launch: &loaded.launch,
                 controller: called.as_ref().unwrap_or(&loaded.controller),
                 wall_minutes: &no_wall,
+                omit_accounts: &omit_account,
             };
-            let project = loaded.accounts.project.clone();
+            let project = &loaded.accounts.project;
+            let policy = std::cell::OnceCell::new();
+            let pick_env = || -> Result<accounts::Env<'_>> {
+                let accounts = match policy.get() {
+                    Some(accounts) => accounts,
+                    None => {
+                        let accounts = loaded.accounts.accounts_with_policy()?;
+                        policy.get_or_init(|| accounts)
+                    }
+                };
+                Ok(accounts::Env {
+                    accounts,
+                    ..ordinary_accounts
+                })
+            };
             let mut walk = |request: &accounts::walk::WalkRequest| {
                 accounts::here::walk(
-                    &accounts_env,
-                    &project,
+                    &pick_env()?,
+                    project,
                     Some(&record),
                     request,
                     Some(&loaded.launch),
                     now,
                 )
             };
-            let pick_env = loaded.accounts.env();
-            let mut pick =
-                |request: &accounts::PickRequest, _: Option<&str>| match accounts::here::pick(
-                    &pick_env,
-                    &project,
-                    Some(&record),
-                    request,
-                    accounts::Naming::Judge,
-                    None,
-                    now,
-                ) {
-                    Ok(answer) => answer,
-                    Err(e) => accounts::PickAnswer::Unjudged {
-                        cause: e.to_string(),
-                    },
-                };
+            let mut pick = |request: &accounts::PickRequest, _: Option<&str>| match pick_env()
+                .and_then(|env| {
+                    accounts::here::pick(
+                        &env,
+                        project,
+                        Some(&record),
+                        request,
+                        accounts::Naming::Judge,
+                        None,
+                        now,
+                    )
+                }) {
+                Ok(answer) => answer,
+                Err(e) => accounts::PickAnswer::Unjudged {
+                    cause: e.to_string(),
+                },
+            };
             let ground = controller::successor::Ground {
                 walk: &mut walk,
                 pick: &mut pick,

@@ -121,12 +121,16 @@ pub struct LaunchLane {
     /// and reads no launch blocker of its item. On this machine its
     /// confinement binds the checkout read-only bar its `tmp` scratch; on
     /// an ssh host only `record-push` refuses its push, and a direct `git
-    /// push` passes. Read only where the launch is judged, a first launch or
-    /// one over a `done` record, and recorded as `read_only`; a relaunch
-    /// takes the record's and ignores this one. A cloud session, or a local
-    /// harness this machine cannot confine, refuses `read-only-unconfined`.
-    #[serde(default)]
-    pub read_only: bool,
+    /// push` passes. A retained read-only record needs an explicit false
+    /// and fresh writing admission to lift the hold. A cloud session, or
+    /// a local harness this machine cannot confine, refuses
+    /// `read-only-unconfined`.
+    #[serde(
+        default,
+        deserialize_with = "LaunchLane::deserialize_read_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_only: Option<bool>,
     /// The opening instruction, read by the harness at its start. Not a
     /// record field: the effect carries it to the launch, and the
     /// admission reads the paths it names.
@@ -203,25 +207,35 @@ impl LaunchLane {
         self.host().is_some_and(|host| host != CLOUD_KIND)
     }
 
+    pub(crate) fn local_copilot(&self) -> bool {
+        self.host().is_none() && Harness::parse(&self.harness) == Some(Harness::Copilot)
+    }
+
     /// Why the launch's harness runs outside this machine's confinement,
     /// `None` where it runs inside: a hosted or cloud lane runs under its
-    /// host's, and a local one under agent-runtime's answer for its harness
-    /// here.
-    pub(crate) fn unconfined_cause(&self) -> Result<Option<String>> {
+    /// host's, and a local one under the launch's answer for its harness
+    /// here, with Copilot's capability read before the transition.
+    pub(crate) fn unconfined_cause(
+        &self,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<Option<String>> {
         if self.host().is_some() {
             return Ok(Some("hosted".to_owned()));
         }
-        Ok(
-            match confine::answer(confine::Host::this(), Harness::named(&self.harness)?) {
-                confine::Answer::Confined => None,
-                confine::Answer::Unconfined { cause } => Some(
-                    serde_json::to_value(cause)?
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                ),
-            },
-        )
+        let harness = Harness::named(&self.harness)?;
+        let answer = copilot.map_or_else(
+            || confine::answer(confine::Host::this(), harness),
+            confine::CopilotLaunch::confinement,
+        );
+        Ok(match answer {
+            confine::Answer::Confined => None,
+            confine::Answer::Unconfined { cause } => Some(
+                serde_json::to_value(cause)?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        })
     }
 
     /// Why nothing holds a read-only launch to shipping no repository
@@ -230,14 +244,49 @@ impl LaunchLane {
     /// `record-push` refuses its publishing modes, an advisory hold a
     /// direct `git push` passes, and a local one is held by this machine's
     /// confinement.
-    fn read_only_unheld_cause(&self) -> Result<Option<String>> {
+    fn read_only_unheld_cause(
+        &self,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<Option<String>> {
         if self.kind() == CLOUD_KIND {
             return Ok(Some("cloud".to_owned()));
         }
         match self.host() {
             Some(_) => Ok(None),
-            None => self.unconfined_cause(),
+            None => self.unconfined_cause(copilot),
         }
+    }
+
+    /// Keep omission distinct from false while requiring a boolean when
+    /// the request names the field.
+    fn deserialize_read_only<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<bool>, D::Error> {
+        bool::deserialize(deserializer).map(Some)
+    }
+
+    /// A retained record can lift its hold only on an explicit request.
+    pub(super) fn judged_read_only(
+        &self,
+        recorded: Option<&Lane>,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<bool> {
+        let read_only = recorded
+            .filter(|lane| lane.status != LaneStatus::Done)
+            .map_or(self.read_only == Some(true), |lane| {
+                lane.read_only && self.read_only != Some(false)
+            });
+        if read_only && let Some(cause) = self.read_only_unheld_cause(copilot)? {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "read-only-unconfined",
+                &[
+                    ("item", &self.item),
+                    ("harness", &self.harness),
+                    ("cause", &cause),
+                ],
+            )));
+        }
+        Ok(read_only)
     }
 
     /// The host kind the record carries: the request's word, else the one
@@ -347,9 +396,21 @@ impl LaunchLane {
             (Some(_), None) | (None, Some(_)) => None,
         };
         pair.ok_or_else(|| {
+            let accepted = [
+                ModelClass::Top,
+                ModelClass::Standard,
+                ModelClass::Light,
+                ModelClass::Fast,
+            ]
+            .map(ModelClass::word)
+            .join(",");
             Error::from(agent_runtime::Error::refused(
                 "launch-class-missing",
-                &[("item", &self.item), ("harness", &self.harness)],
+                &[
+                    ("item", &self.item),
+                    ("harness", &self.harness),
+                    ("accepted", &accepted),
+                ],
             ))
         })
     }
@@ -471,28 +532,54 @@ impl CloseOwnedResources {
     }
 }
 
-/// A close of kind `asked` over the open intent on `item` refuses
-/// `close-kind-differs` in the `close-lane` preflight, which can retry the
-/// open intent's teardown plan. `close-owned-resources` judges the preserve
-/// handoff in its own transition before persisting a keep intent.
-pub(crate) fn refuse_other_close(
+/// A close of another kind can hand an eligible preservation refusal to a
+/// keep. The transition repeats that check under the fleet lock.
+pub(crate) fn preservation_keep_handoff<'a>(
     path: &Path,
-    intents: &[Intent],
-    item: &str,
+    doc: &Document,
+    intents: &'a [Intent],
+    lane: &Lane,
     asked: CloseKind,
-) -> Result<()> {
+    env: &Env,
+) -> Result<Option<&'a str>> {
     let Some(intent) = intents
         .iter()
-        .find(|i| i.target == item && i.open())
+        .find(|i| i.target == lane.item && i.open())
         .filter(|i| i.op == EffectOp::CloseResources)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let open = CloseKind::of(LaneMembers::of(path, intent)?.close.as_ref());
     if open == asked {
-        return Ok(());
+        return Ok(None);
+    }
+    if can_replace_held_close(path, doc, lane, intent, open, asked, env)? {
+        return Ok(Some(&intent.id));
     }
     Err(close_kind_differs(intent, open, asked))
+}
+
+fn can_replace_held_close(
+    path: &Path,
+    doc: &Document,
+    lane: &Lane,
+    intent: &Intent,
+    open: CloseKind,
+    asked: CloseKind,
+    env: &Env,
+) -> Result<bool> {
+    Ok(open == CloseKind::Full
+        && asked == CloseKind::Keep
+        && lane.provider_hosted()
+        && intent.outcome == Outcome::Unconfirmed
+        && crate::effects::preservation_held(&intent.target, intent.observation.as_ref())?
+        && LaneObligationRecord::of(path, intent)?.is_none_or(|owed| owed.mail_power.is_none())
+        && (intent.owner == env.owner
+            || matches!(agent_runtime::effects::owner(intent), Reading::Gone))
+        && matches!(
+            intent_lane(path, doc, intent, None)?,
+            IntentTarget::Current { .. }
+        ))
 }
 
 fn close_kind_differs(intent: &Intent, open: CloseKind, asked: CloseKind) -> Error {
@@ -579,6 +666,15 @@ pub struct CloseIdentity {
     pub(crate) box_gap_comment: Option<state::BoxGapComment>,
     #[serde(skip)]
     pub(crate) retry_close: Option<String>,
+    /// The open close intent whose sandbox the fleet reconcile proved gone,
+    /// named by the watch's resume: only that close may take the recorded
+    /// `waits-for-watch` handoff (`effects::close_resumes`). Read from a
+    /// `close-lane` request, never written into a record.
+    #[serde(default, skip_serializing)]
+    pub(crate) watch_resume: Option<String>,
+    /// The preservation refusal observed before the keep took ownership.
+    #[serde(skip)]
+    pub(crate) replace_preservation: Option<String>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -1639,13 +1735,8 @@ fn launch_idle(lane: &Lane, ids: &Identities) -> Result<()> {
     no_live_harness(lane, ids)
 }
 
-pub(super) fn launch_lane(
-    path: &Path,
-    doc: &mut Document,
-    r: &LaunchLane,
-    env: &Env,
-    host: &Host,
-) -> Result<Report> {
+/// The request's stated fields can be judged before running any local CLI.
+pub(super) fn check_launch_fields(r: &LaunchLane) -> Result<(Harness, &str)> {
     // A lane runs in a tmux window, on this machine or over ssh, or as a
     // cloud session; a kind nothing builds or another surface is refused
     // before any intent persists.
@@ -1680,6 +1771,18 @@ pub(super) fn launch_lane(
     // The repository a lane records reaches `repos/<repo>/` paths and a
     // provider's clone: one GitHub never issues is refused before any intent.
     launch_repo(r.repo.as_deref())?;
+    Ok((harness, kind))
+}
+
+pub(super) fn launch_lane(
+    path: &Path,
+    doc: &mut Document,
+    r: &LaunchLane,
+    env: &Env,
+    host: &Host,
+    copilot: Option<&confine::CopilotLaunch>,
+) -> Result<Report> {
+    let (harness, kind) = check_launch_fields(r)?;
     let cloud = kind == CLOUD_KIND;
     // The cap the request's kind is bounded by: a cloud session the cloud
     // cap, every other lane the lane cap, judged here before the transition
@@ -1792,25 +1895,10 @@ pub(super) fn launch_lane(
     if let (Some(index), Some(ids)) = (position, &own) {
         launch_idle(&lanes[index], ids)?;
     }
-    // A read-only lane holds no path, which stands only where something
-    // holds it to shipping no change, on an ssh host `record-push` alone: a
-    // launch nothing holds would ship one under an empty touched set. It is
-    // decided where the launch is judged: a relaunch keeps the record's,
-    // so a writing record never turns read-only over the set it holds.
-    let read_only = match relaunch {
-        Some(index) => lanes[index].read_only,
-        None => r.read_only,
-    };
-    if read_only && let Some(cause) = r.read_only_unheld_cause()? {
-        return Err(Error::from(agent_runtime::Error::refused(
-            "read-only-unconfined",
-            &[
-                ("item", &r.item),
-                ("harness", &r.harness),
-                ("cause", &cause),
-            ],
-        )));
-    }
+    let read_only = r.judged_read_only(record, copilot)?;
+    let writing_relaunch = relaunch
+        .map(|index| &lanes[index])
+        .filter(|lane| lane.read_only && !read_only);
     // The admission judgement, under the same launch lock and before the
     // account's room and the cap, so one transition admits, joins or
     // refuses with one cause: a first launch is judged on its item, its
@@ -1831,19 +1919,62 @@ pub(super) fn launch_lane(
         alert_verdicts: &[],
         triage_decisions: None,
     };
-    let (mut judged, checkout_common, relaunch_scope) = match admission::judge_launch(
-        path,
-        &lanes,
-        &intents,
-        &Admission {
-            alert_verdicts: state::alert_verdicts(doc),
-            triage_decisions: doc.get("triage_decisions"),
-            ..candidate
-        },
-        relaunch.map(|index| &lanes[index]),
-        env,
-        host,
-    )? {
+    let inputs = Admission {
+        alert_verdicts: state::alert_verdicts(doc),
+        triage_decisions: doc.get("triage_decisions"),
+        ..candidate
+    };
+    let judgement = if let Some(previous) = writing_relaunch {
+        let checkout = previous
+            .extra
+            .get("checkout")
+            .and_then(Value::as_str)
+            .or(previous.mail_root.as_deref());
+        let repo = previous.repo.as_deref();
+        let retained_host = previous.mail_host();
+        let retained_kind = previous
+            .kind
+            .as_deref()
+            .unwrap_or(if retained_host.is_some() {
+                "ssh"
+            } else {
+                "local"
+            });
+        if retained_host != r.host()
+            || retained_kind != kind
+            || checkout != Some(r.mail_root.as_str())
+            || matches!((repo, candidate.repo), (Some(old), Some(new)) if !old.eq_ignore_ascii_case(new))
+        {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "writing-relaunch-checkout-changed",
+                &[("item", &r.item)],
+            )));
+        }
+        admission::judge_writing_relaunch(
+            path,
+            &lanes,
+            &intents,
+            &Admission {
+                tracker: candidate.tracker.or(previous.tracker.as_deref()),
+                repo: candidate.repo.or(repo),
+                ..inputs
+            },
+            previous,
+            env,
+            host,
+        )?
+    } else {
+        admission::judge_launch(
+            path,
+            &lanes,
+            &intents,
+            &inputs,
+            relaunch.map(|index| &lanes[index]),
+            env,
+            host,
+        )?
+    };
+    let (mut judged, checkout_common, relaunch_scope) = match judgement {
         admission::LaunchJudgement::First(mut judged) => {
             let common = judged.checkout_common.take();
             (Some(judged), common, None)
@@ -1913,8 +2044,18 @@ pub(super) fn launch_lane(
         admission::tier_judged(&r.item, tier.tier, judged, Path::new(&r.mail_root), host)?;
     }
     let at = env.iso();
+    let mut previous_admission = None;
     let index = match position {
         Some(index) => {
+            if let Some(settings) = host.accounts {
+                preserve_view_checkouts(
+                    path,
+                    doc,
+                    &lanes[index],
+                    &intents,
+                    &settings.roots.common,
+                )?;
+            }
             // The relaunch patch: what this launch knows, over a record that
             // keeps every other field (its first `launched_at` included, the
             // fleet start the watch reads), `desktop` among them. `prepare`
@@ -1994,21 +2135,13 @@ pub(super) fn launch_lane(
             if r.desktop {
                 record::set(lane, "desktop", true);
             }
-            if read_only {
-                record::set(lane, "read_only", true);
-            } else {
-                record::delete(lane, "read_only");
-            }
             record::set(lane, "session_since", at.as_str());
             record::set(lane, "running_at", Value::Null);
             record::set(lane, "status", LaneStatus::Preparing.word());
             record::delete(lane, state::UNSTARTED);
             // What this launch states of the lane, over what the record
             // keeps: a grant judged now, and the lineage where the record
-            // binds none. A relaunch keeps the
-            // first launch's tier, since its brief opens the workflow with
-            // `start` whatever tier the item runs at; a launch over a `done`
-            // record opens the item's next phase, whose brief states its own.
+            // binds none.
             if allow_all.is_some() {
                 record::set(lane, "allow_all", allow_all);
             }
@@ -2018,8 +2151,6 @@ pub(super) fn launch_lane(
             if relaunch.is_none() {
                 record::delete(lane, TMUX_REACH);
                 record::delete(lane, LEGACY_TMUX_REACH);
-                record::set(lane, "tier", tier.tier);
-                record::set(lane, "tier_inputs", tier.inputs());
                 record::set(lane, state::PHASE_SINCE, at.as_str());
                 if let Some(Value::Object(previous_cycle)) = lane.get_mut("cycle") {
                     record::set(previous_cycle, "delivery_historical", true);
@@ -2041,8 +2172,22 @@ pub(super) fn launch_lane(
             record::delete(lane, "wall_slot");
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
+            let before = (writing_relaunch.is_some() && r.hosted()).then(|| lane.clone());
+            if read_only {
+                record::set(lane, "read_only", true);
+            } else {
+                record::delete(lane, "read_only");
+            }
             if let Some(judged) = &judged {
+                record::set(lane, "tier", tier.tier);
+                record::set(lane, "tier_inputs", tier.inputs());
                 admission::record(path, doc, index, judged)?;
+            }
+            if let Some(before) = before {
+                previous_admission = Some(PreviousAdmission::changed(
+                    before,
+                    lane_doc_mut(path, doc, index)?,
+                ));
             }
             index
         }
@@ -2080,14 +2225,19 @@ pub(super) fn launch_lane(
         }
     };
     let mut intent = new_intent(EffectOp::LaunchSession, &r.item, env)?;
-    record::set(
-        lane_doc_mut(path, doc, index)?,
-        state::LAUNCH_ATTEMPT,
-        intent.id.as_str(),
-    );
+    let lane = lane_doc_mut(path, doc, index)?;
+    record::set(lane, state::LAUNCH_ATTEMPT, intent.id.as_str());
+    let launch_checkout = (kind == "local").then(|| state::LaunchCheckout {
+        root: crate::archive::resolve(Path::new(&r.mail_root)),
+        common: lane
+            .get(CHECKOUT_COMMON)
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
+    });
     LaneMembers {
         lane_since: Some(at),
         selection: Some(r.selection(position.is_some(), class)),
+        launch_checkout,
         exclude_account: r
             .exclude_account
             .as_deref()
@@ -2105,6 +2255,20 @@ pub(super) fn launch_lane(
     if let Some(root) = kept {
         record::set(&mut intent.extra, KEPT_ROOT, root);
     }
+    if let Some(previous) = previous_admission {
+        record::set(
+            &mut intent.extra,
+            WRITING_RELAUNCH,
+            serde_json::to_value(previous)?,
+        );
+    }
+    if let Some(copilot) = copilot {
+        record::set(
+            &mut intent.extra,
+            COPILOT_LAUNCH,
+            serde_json::to_value(copilot)?,
+        );
+    }
     push_intent(path, doc, &intent)?;
     Ok(Report::LaunchLane(Box::new(LaneLaunched {
         lane: lane_at(path, doc, index)?,
@@ -2113,9 +2277,37 @@ pub(super) fn launch_lane(
     })))
 }
 
+fn preserve_view_checkouts(
+    path: &Path,
+    doc: &mut Document,
+    lane: &Lane,
+    intents: &[Intent],
+    overseer: &Path,
+) -> Result<()> {
+    for (row, intent) in record::array_mut(path, doc, "intents")?
+        .iter_mut()
+        .zip(intents)
+    {
+        if intent.op == EffectOp::LaunchSession
+            && intent.target == lane.item
+            && intent
+                .extra
+                .get(state::LAUNCH_CHECKOUT)
+                .is_none_or(Value::is_null)
+            && let Some(view) = state::pending_seat_view(intent)
+            && let Some(checkout) = state::LaunchCheckout::legacy(lane, overseer, intent, view)
+            && let Some(row) = row.as_object_mut()
+        {
+            record::set(row, state::LAUNCH_CHECKOUT, serde_json::to_value(checkout)?);
+        }
+    }
+    Ok(())
+}
+
 const TMUX_REACH: &str = "tmux_reach";
 const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
 pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
+pub(crate) const COPILOT_LAUNCH: &str = "copilot_launch";
 
 /// The exact endpoint a live lane's confirmed launch saved: the one reading
 /// of `tmux_reach`. A `done` row names none; a value that does not decode
@@ -2241,6 +2433,41 @@ fn server_in_receipt(opened: &TmuxOpened) -> Option<agent_runtime::host::Server>
 /// The launch intent's member naming the root a relaunch's failure gives
 /// back to the record ([`kept_root`]).
 const KEPT_ROOT: &str = "kept_mail_root";
+
+/// An admitted hosted writing relaunch needs its retained sandbox.
+pub(crate) const WRITING_RELAUNCH: &str = "writing_relaunch_admission";
+pub(crate) const WRITING_RELAUNCH_SANDBOX_ABSENT: &str = "writing-relaunch-sandbox-absent";
+pub(crate) const HOST_START_REFUSED: &str = "refused";
+
+#[derive(Serialize, Deserialize)]
+struct PreviousAdmission {
+    restore: Document,
+    remove: Vec<String>,
+}
+
+impl PreviousAdmission {
+    /// Keep only the fields the writing admission changed so a launch that
+    /// fails to take up the retained sandbox can require admission again.
+    fn changed(mut before: Document, after: &Document) -> Self {
+        let remove = after
+            .keys()
+            .filter(|&key| !before.contains_key(key))
+            .cloned()
+            .collect();
+        before.retain(|key, value| after.get(key) != Some(value));
+        Self {
+            restore: before,
+            remove,
+        }
+    }
+
+    fn restore(self, lane: &mut Document) {
+        for key in self.remove {
+            record::delete(lane, &key);
+        }
+        lane.extend(self.restore);
+    }
+}
 
 /// The failed launch outcome's member a hosted relaunch's own run writes
 /// where it took up the sandbox the record's confirmed root stands in and
@@ -2592,7 +2819,16 @@ pub(super) fn close_owned_resources(
     }
     let mut open = journal::intents_matching(path, doc, Intent::open)?;
     let mut superseded = None;
-    match open_intent(&open, EffectOp::CloseResources, &r.item)? {
+    let standing = open_intent(&open, EffectOp::CloseResources, &r.item)?;
+    if let Some(expected) = r
+        .identity
+        .as_ref()
+        .and_then(|id| id.replace_preservation.as_deref())
+        && !matches!(&standing, Standing::Same(intent) if intent.id == expected)
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
+    match standing {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
             let asked = r.kind();
@@ -2607,23 +2843,7 @@ pub(super) fn close_owned_resources(
                     effect: Effect::Reconciled { intent },
                 });
             }
-            if kind != CloseKind::Full
-                || asked != CloseKind::Keep
-                || !lane.provider_hosted()
-                || intent.outcome != Outcome::Unconfirmed
-                || !crate::effects::preservation_held(&intent.target, intent.observation.as_ref())?
-                || LaneObligationRecord::of(path, &intent)?
-                    .is_some_and(|owed| owed.mail_power.is_some())
-            {
-                return Err(close_kind_differs(&intent, kind, asked));
-            }
-            if (intent.owner != env.owner
-                && !matches!(agent_runtime::effects::owner(&intent), Reading::Gone))
-                || !matches!(
-                    intent_lane(path, doc, &intent, None)?,
-                    IntentTarget::Current { .. }
-                )
-            {
+            if !can_replace_held_close(path, doc, &lane, &intent, kind, asked, env)? {
                 return Err(close_kind_differs(&intent, kind, asked));
             }
             // Judge the recovery admission against the intents the handoff
@@ -2689,9 +2909,11 @@ pub(super) fn close_owned_resources(
             .and_then(state::CloseAttempt::merge_recovery)
             .is_none()
     {
-        return Err(
-            agent_runtime::Error::refused("merge-proof-missing", &[("item", &r.item)]).into(),
-        );
+        return Err(agent_runtime::Error::refused(
+            "close-out-owed",
+            &[("item", &r.item), ("route", "close-lane")],
+        )
+        .into());
     }
     // A recovery ground retires the lane for the record's own relaunch,
     // which meets the holders of its paths standing now: judged here, by
@@ -3482,6 +3704,7 @@ impl LaneOutcome {
 }
 
 pub(crate) const PRIVATE_SETTINGS_BINDS: &str = "private_settings_binds";
+pub(crate) const PI_SESSION_DIR: &str = "pi_session_dir";
 /// The canonical bind destination and its [device, inode] at launch.
 pub(crate) type SettingsBind = (PathBuf, [u64; 2]);
 
@@ -3570,18 +3793,20 @@ pub(super) fn record_launch_outcome(
             record::delete(lane, state::RESTART_CLOSED);
             record::set(lane, "running_at", at);
             record::set(lane, "launch", serde_json::to_value(&r.launch)?);
+            record::delete(lane, PI_SESSION_DIR);
             if local
                 && let Some(launch) = &r.launch
-                && let Some(opened) = intent
-                    .phase
-                    .as_ref()
-                    .and_then(Phase::opened)
-                    .and_then(|opened| opened.tmux())
-                && launch_names_opening(launch, opened)
-                && let Some(server) = server_in_receipt(opened)
+                && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
+                && let Some(tmux) = opened.tmux()
+                && launch_names_opening(launch, tmux)
             {
-                record::set(lane, TMUX_REACH, serde_json::to_value(server)?);
-                record::delete(lane, LEGACY_TMUX_REACH);
+                if let Some(server) = server_in_receipt(tmux) {
+                    record::set(lane, TMUX_REACH, serde_json::to_value(server)?);
+                    record::delete(lane, LEGACY_TMUX_REACH);
+                }
+                if let Some(dir) = &opened.pi_session_dir {
+                    record::set(lane, PI_SESSION_DIR, serde_json::to_value(dir)?);
+                }
             }
             if let Some(position) = members.session_rows_at_launch {
                 record::set(lane, "session_rows_at_launch", position);
@@ -3662,6 +3887,25 @@ pub(super) fn record_launch_outcome(
             let kept =
                 record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
+            let start = r
+                .observation
+                .as_ref()
+                .and_then(|o| o.get("host_start"))
+                .and_then(Value::as_str);
+            let start_failed = matches!(
+                start,
+                Some(HOST_START_REFUSED | crate::watch::hosted::ITEM_UNKNOWN)
+            );
+            // The hosted launch records a phase before asking for start or
+            // create. Before that point, or after a definitive start
+            // refusal, the next attempt must judge writing admission and
+            // find the retained sandbox again.
+            if (intent.phase.is_none() || start_failed)
+                && let Some(previous) =
+                    record::field::<PreviousAdmission>(path, &intent.extra, WRITING_RELAUNCH)?
+            {
+                previous.restore(lane);
+            }
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
@@ -3884,6 +4128,21 @@ pub(super) fn record_close_outcome(
         members
             .delivery_key(lane.repo.as_deref())
             .map_err(|key| agent_runtime::Error::refused(key, &[("item", &intent.target)]))?;
+        if let Some(cleaned) = r
+            .observation
+            .as_ref()
+            .and_then(|o| o[state::CLEANED_SEAT_VIEWS].as_array())
+        {
+            for row in record::array_mut(path, doc, "intents")? {
+                if row["op"] == EffectOp::LaunchSession.word()
+                    && row["target"] == intent.target
+                    && cleaned.contains(&row["id"])
+                    && let Some(row) = row.as_object_mut()
+                {
+                    record::set(row, state::SEAT_VIEW_CLEANED, true);
+                }
+            }
+        }
     }
     if members
         .close
@@ -5547,6 +5806,7 @@ mod tests {
                 home: None,
                 home_implicit: false,
                 hosted_mail_root: None,
+                pi_session_dir: None,
             },
             identity: None,
         };

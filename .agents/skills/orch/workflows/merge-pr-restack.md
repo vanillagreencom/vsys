@@ -17,7 +17,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
 1. **Unarm the PR before any push.**
 
-   - Read its node id and live arm with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json id,autoMergeRequest`.
+   - Read its node id, base branch and live arm with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json id,baseRefName,autoMergeRequest`. Keep the PR number and base branch for the publication reply in step 3.
    - Where `autoMergeRequest` is set, first disable auto-merge with `github.sh merge-queue-mutation disablePullRequestAutoMerge [PR_NODE_ID]`.
    - Then read the PR's `mergeQueueEntry` with the GraphQL query of [merge-contracts.md § Entry-ahead wait](../references/merge-contracts.md#entry-ahead-wait), given this PR's number and its repository's owner and name.
    - Where the entry is non-null, call `github.sh merge-queue-mutation dequeuePullRequest [PR_NODE_ID]`.
@@ -30,7 +30,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - No issue worktree hands back.
-   - Before rebasing anything, check whether a fix round is in flight and record the landing's starting head. Write `[WT_PATH]/tmp/restack-live-round-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "check-live-round", "worktree": "[WT_PATH]", "landing": true}`, then send it:
+   - Before rebasing anything, [check whether a build or fix round is live](../schemas/dev-round.md#immutability-and-the-live-round) and record the landing's starting head. Write `[WT_PATH]/tmp/restack-live-round-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "check-live-round", "worktree": "[WT_PATH]", "landing": true}`, then send it:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-live-round-[ISSUE].json
@@ -71,25 +71,37 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    - A nonzero exit or a reply with `result.validation.status=unproved` hands back with that reply.
    - With `status=reused`, keep the validation's `run_dir` as `[RUN_DIR]` and go to step 3. Reuse proves a clean merge of the validated tree onto the newer base matched the candidate tree.
-   - With `status=exact`, keep the validation's `run_dir` as `[RUN_DIR]` and record the validated head below.
-   - With `status=owed`, or after continuing a conflict, run validation:
+   - With `status=exact`, keep the validation's `run_dir` as `[RUN_DIR]` and read its record below. Both `exact` and `reused` use the existing run.
+   - With `status=owed`, or after continuing a conflict, the caller opens and admits one conflict validation run:
 
-   ```bash
-   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict
-   ```
+     1. From the controller checkout, read the item's `/worktree` and `/branch` with `orch-runtime state get --item [ISSUE]`. Read the checked-out branch with `git -C [WT_PATH] symbolic-ref --short HEAD`. If either item field is blank, bind them with `orch-runtime op --item [ISSUE] --request-json '{"op":"record-route","worktree":"[WT_PATH]","branch":"[BRANCH]"}'`, using the checked-out `[BRANCH]`. Require both item fields to match the checkout before proceeding.
+     2. Write `{"op":"begin-round","kind":"dev"}` to `[WT_PATH]/tmp/restack-conflict-round-[ISSUE].json` with the harness file tool and send it:
 
-   - A run that CI admits with a declared selector can narrow from the newest other head with a standing conflict pass in this worktree. The start records `restack-conflict-source=` only when it narrows from that pass. When no earlier pass stands and merge-group CI admits the run, the start traces the candidate back through the guarded rewrite map until a hop does not link. The source is the head before the oldest linked rewrite. With no linked hop, the run keeps the whole-branch selection.
-   - The narrowed run compares the resolved tree with the tree `git merge-tree --write-tree` writes for that source merged onto `[RESTACK_BASE]`, committed on `[RESTACK_BASE]`. The run records the comparison as `class-base`. If it launches the selector, it gives the selector the changed paths and sets `DEV_VALIDATE_BASE` to that comparison. The class and docs verdict stay the whole branch's against `[RESTACK_BASE]`. When the trees match and no paths changed, the run starts no worker checks and records `verdict=pending` for required CI.
+        ```bash
+        [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-conflict-round-[ISSUE].json
+        ```
+
+     3. On a successful begin reply, bind `[CONFLICT_ROUND_ID]` to `.result.report.round_id`. Write `{"op":"record-validation-admission","round_id":"[CONFLICT_ROUND_ID]"}` to the same request path and send it with the same command. Bind `[RUN_ID]` to `.result.report.run_id`. If admission fails, close the round as `fail` under **Wait and record** and hand back the refusal.
+     4. Start the admitted conflict run using this command. The caller owns the start and its record.
+
+        ```bash
+        [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict --run-id [RUN_ID]
+        ```
+
+   - A run that merge-group CI admits with a declared selector can narrow from the newest other head with a standing conflict pass in this worktree. The start records `restack-conflict-source=` only when it narrows from that pass. When no earlier pass stands, the start traces the candidate back through the guarded rewrite map until a hop does not link. The source is the head before the oldest linked rewrite. With no linked hop, the run keeps the whole-branch selection.
+   - The narrowed run compares the resolved tree with the tree `git merge-tree --write-tree` writes for that source merged onto `[RESTACK_BASE]`, committed on `[RESTACK_BASE]`. The run records the comparison as `class-base`. The class and docs verdict stay the whole branch's against `[RESTACK_BASE]`.
    - The run keeps the whole-branch selection when neither source is available, when a read the narrowing makes fails, or when a path the trial merge conflicts on is not among the changed paths. A run that falls back to local validation keeps it too.
-   - The selected checks still run on the combined tree, and required CI and the merge queue still prove the whole of it. When a narrowed pass cites an earlier conflict pass, publication requires that earlier pass to still stand.
+   - When the pinned base requires merge-group CI and its queue-only policy defers the selector, the entry runs no selector and records `verdict=pending` with `queue-deferred` set to the comparison commit. Otherwise a CI-admitted selector receives the chosen comparison as `DEV_VALIDATE_BASE` and that comparison's changed paths. When the narrowed trees match and no paths changed, it starts no worker checks. A narrowed worker pass that cites an earlier conflict pass requires that pass to still stand at publication.
 
-   Without a selector, when required merge-group CI admits the pinned base and the project declares a range command, the entry runs that command over the whole branch against `[RESTACK_BASE]`. The worker pass covers the exact candidate and leaves the merge group's checks pending. The entry uses the project's local validation route when CI cannot cover the candidate or no worker command is declared.
+   Without a selector, required merge-group CI takes the checks over the whole branch when it admits the pinned base. The entry records that base as `queue-deferred` and runs no local command.
 
-   Follow the common wait and record steps below. When a CI-admitted run launches the selector, the selector runs its worker checks and leaves required CI pending. If the entry cannot build or verify the selector's merge-group context, it stops before launching the selector. Advance to step 3 only when a successful record names `[RESTACK_HEAD]` as `head=` and `[RESTACK_TREE]` as `tree=`.
+   Required pull-request CI and changes outside required CI coverage use the ordinary branch check over the pinned base. With required pull-request CI and no selector, the entry runs no local command, writes `ci-event=pull_request` in the run's `start` file and reports CI pending. A declared selector uses the ordinary preview to decide whether its checks run. When CI does not cover the class, the selector runs if its preview selects all lanes. Otherwise the entry runs the range command where declared or the full check.
 
-   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head through clean retries and later conflicts. It supplies a clean retry's candidate pass, which the retry reuses only when the proof check answers `status=reused`. A `status=owed` answer, for example after the source's declared validation command changes, runs validation again.
+   Follow the common wait and record steps below. The merge queue checks the whole combined tree. If the entry cannot build or verify the merge-group context, it stops before launching the selector.
 
-   **Clean restack.** With no conflict file, resolve `[BASE_BRANCH]` and read the mode a range run in the worktree records:
+   After a qualifying exact worker pass under **Wait and record**, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Leave the saved marker as it stands for a `queue-deferred` record, an unscoped pull-request CI pending record, or a scoped `class-uncovered` pass. Keep any saved head through clean retries and later conflicts. It supplies a clean retry's candidate pass, which the retry reuses only when the proof check answers `status=reused`. A `status=owed` answer, for example after the source's declared validation command changes, runs validation again.
+
+   **Clean restack.** For PR delivery with no conflict file, try step 3 with `queue_only: true` before resolving the validation mode. On `selector-worker-unproved cause=queue-only-ineligible`, continue here. For ordinary clean validation, resolve `[BASE_BRANCH]` and read the mode a range run in the worktree records:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/resolve-base-branch [WT_PATH]
@@ -109,6 +121,15 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - A non-zero exit from `resolve-base-branch`, `--resolve-mode` or the `--record` read below hands back with that command's stderr and pushes nothing.
+
+   **Queue-only target.** Where required merge-group CI covers the change and the target branch is queue-only, the entry refuses each restack start below that has no `--run-id` as `queue-only-unadmitted`, whatever its mode, and records nothing. On that refusal, the restack validation is the round's admitted start. Open and admit a round as the conflict route's steps 1 to 3 do, binding `[CONFLICT_ROUND_ID]` and `[RUN_ID]`, then start it:
+
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --run-id [RUN_ID] --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH]
+   ```
+
+   - It previews the declared selector, records required CI as pending and runs no local check. Follow **Wait and record** below.
+   - Add no `--restack`. Step 3's push refuses a `--restack` record as `selector-worker-unproved cause=unproved`.
 
    **`validate-mode=ci`.** A covered clean restack records required CI as pending and starts no local command. Step 4's exact-head CI wait proves the published head. Record the pending run through the validation entry:
 
@@ -139,24 +160,26 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode range --base origin/[BASE_BRANCH]
    ```
 
-   **Wait and record.** The restack starts carry no `--run-id`. The entry records the run as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for work with no admission.
+   **Wait and record.** A conflict start and a queue-only target's start carry their admitted `--run-id`. The other restack starts use the [work with no admission route](../../dev/SKILL.md#long-running-validation).
 
-   - Bind `[RUN_DIR]` to the run's `run-dir=` line.
-   - A start that exits 3 printed `state=running`: its wait budget passed while the run continues. Follow it with `orch-runtime validate entry --wait --run-dir [RUN_DIR]` until it prints `state=done`. Poll as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for the harness.
-   - A start refused as `run-live` ran nothing. Take that refusal's route in [validation.md § Run-live refusal](../../dev/references/validation.md#run-live-refusal), then repeat the same start.
-   - Once the run ends, read its head and times:
+   - If the start printed `run-dir=`, bind its value as `[RUN_DIR]`. A `queue-only-unadmitted` refusal takes **Queue-only target** above. Any other terminal start refusal goes directly to the failure route below.
+   - A start that exits 3 printed `state=running`. Follow it with `orch-runtime validate entry --wait --run-dir [RUN_DIR]` until it reports a terminal result. Poll as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for the harness.
+   - A start refused as `run-live` ran nothing. Take that refusal's route in [validation.md § Run-live refusal](../../dev/references/validation.md#run-live-refusal), then repeat the same start with the same admission.
+   - Once the run ends, or for an existing `status=exact` run, read its head and times:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir [RUN_DIR]
    ```
 
-   Route the result:
+   Choose `[OUTCOME]` and the next step before closing any round this invocation opened:
 
-   - A successful start or wait with a `validate-mode=ci verdict=pending` record goes on to step 3. Required CI still owes its result.
-   - For a local run, require a successful start or wait and a record with `verdict=pass`.
-   - Every other result pushes nothing and hands back with the verdict and the run's log path: `FAILING` (a stall among them), `no-verdict`, or a record at `state=lost`. Like a fix round's red verdict, it ends the workflow with no second run. The PR stays unarmed from step 1, and the cycle never reaches step 4.
+   - For a conflict record, require `head=[RESTACK_HEAD]` and `tree=[RESTACK_TREE]`. A conflict record with `validate-mode=range ci-fallback=selection-unread` sets `[OUTCOME]` to `fail` and hands back with the record and log path, even if it reports `verdict=pass`.
+   - A qualifying record has `validate-mode=ci verdict=pending` or a local `verdict=pass`. A new run must also have a successful start or wait. Set `[OUTCOME]` to `pass` and go to step 3 after closing any round opened here. Required CI still owes its result where the record says `pending`.
+   - A terminal refusal, failed record read, candidate mismatch, `FAILING`, `no-verdict` or `state=lost` sets `[OUTCOME]` to `fail`. Keep the PR unarmed. After closing any round opened here, restart step 2 on the new base for `read=restack-ci-base`. Hand back every other failure with its refusal or verdict and its log path where a run started.
 
-3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`, then send:
+   If this invocation opened `[CONFLICT_ROUND_ID]`, send `{"op":"reconcile-round","round_id":"[CONFLICT_ROUND_ID]"}` using the conflict round request path above. If a run is still running, wait for its terminal result and reconcile again. A reconciliation refusal or unreadable run hands back. Once all runs in that round have ended, send `{"op":"accept-result","round_id":"[CONFLICT_ROUND_ID]","outcome":"[OUTCOME]"}` using the same path and command. Require the round close to succeed before following the next step. The direct close uses the validation record without a dev receipt.
+
+3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. Add `"queue_only": true` for step 2's first try. Omit it after ordinary validation. Send the request:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-[ISSUE].json
@@ -168,13 +191,16 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-conflict-push-[ISSUE].json
    ```
 
-   - Never skip this step, and never replace it with another push: this request alone reconciles the SHAs the item recorded before the restack, and records the run as the item's restack `validate` stage.
-   - While the conflict file stands, an ordinary branch push or an unproved candidate returns `restack-conflict-validation` before transport. Resume at step 2 with the PR unarmed. The candidate needs a passing worker run on its pinned base or equivalent proof from the saved validated head. The publication request checks the proof again before contacting the remote.
-   - Where the worktree declares both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, a branch request with no conflict file sends only the exact head the admitted worker's result, or a complete proof, authorizes over the base it lands on. The publisher's runtime reads that result from the item's record and sends the head as a candidate, which never rebases. Otherwise it refuses `selector-worker-unproved` before transport, changing no record:
+   - Use this request for every restack push. It reconciles the SHAs the item recorded before the restack and records the restack `validate` stage where a run applies.
+   - While the conflict file stands, an ordinary branch push or an unproved candidate returns `restack-conflict-validation` before transport. Resume at step 2 with the PR unarmed. The candidate needs a passing worker run on its pinned base, equivalent proof from the saved validated head, or required CI pending for its exact head, tree and pinned base. Scoped pull-request and `class-uncovered` results require the controller-admitted `validate` stage for their run. The `class-uncovered` selector proves only its exact comparison. With `ci-fallback=selection-unread`, publication requires complete proof from the controller-admitted stage. A standalone merge-group selector record needs live merge-group admission. For pending CI, publication rechecks the trusted validation declaration and the committed tree's admission at the pinned base. A pull-request CI pending record requires the declaration still to omit a selector. A successful publication leaves the required CI result pending.
+   - A branch request with no conflict file automatically sends an eligible queue-only candidate at its exact head. The publisher checks the live required context and merge queue, the fetched base's queue policy, and the admitted deferral for the same branch changes. The transport requires a clean merge with the fetched tip and keeps the lease.
+   - If the transport reports `worktree-push-queue-candidate-base-moved`, the publisher rechecks the policy and the same deferral against the new tip and retries without a restack or validation run. Hand back if the publisher still reports that refusal or reports `worktree-push-queue-candidate-base-unverified`.
+   - A `queue_only: true` request that returns `selector-worker-unproved cause=queue-only-ineligible` sends nothing. Continue step 2 at **Clean restack** with ordinary validation.
+   - On the ordinary route, where the candidate's judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)), its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, a branch request sends only the exact head the admitted worker's result or a complete proof authorizes over the base it lands on. The publisher reads that result from the item's record and sends the head as a candidate without rebasing. A deferral requires live CI admission even at its recorded comparison. When the strict checks refuse, route `selector-worker-unproved` before transport:
      - With `cause=base-behind`, the head does not contain the base's tip. A caller outside this workflow restacks through steps 1-3. Within it, return to step 2 with the PR unarmed.
      - With `cause=unproved`, a caller whose tier delegates dev rounds takes [Validation-only publication round](submit-pr.md#validation-only-publication-round) for the refusal's `head=` and `base=`, then sends the same request again. A micro caller takes its own [§ Escape](micro.md#escape) instead.
-     - Any other cause hands back with the refusal.
-   - A `worktree-push-candidate-base-conflict` refusal sends nothing. Keep any conflict file, leave the PR unarmed and return to step 2 to restack against the new base. A `worktree-push-candidate-conflict` refusal hands back with the changed checkout and keeps any conflict file.
+     - Any other cause, `cause=declaration-conflict` among them, hands back with the refusal.
+   - A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal sends nothing. Keep any conflict file, leave the PR unarmed and return to step 2 to restack against the new base. A `worktree-push-candidate-conflict` refusal hands back with the changed checkout and keeps any conflict file.
    - A fresh branch or checkpoint push is a request to publish the current checkout. Bind the intended branch ref and the selected remote's effective push URLs for this workflow. On exit 0, read `result.attempt`. Require `outcome: confirmed` and require its `commit`, `ref` and `repositories` to match the head, branch ref and destination this step needs. After a push-time rebase use the reconciled checkout head for the match.
    - On exit 75, save `result.attempt.id` and hand back the result with its cause and `overseer` route. An explicit retry uses the request below. It reads the recorded destination again even after a prior confirmation. It returns the original attempt ID, its live outcome and the saved commit. It sends nothing.
    - Advance on a confirmed result that matches this workflow's publication. A confirmed older publication or exit 1 with `not-landed` settles the named attempt. A fresh request through the usual gates publishes the current checkout. On an unresolved result give the attempt ID to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). If a post-send refusal reports `attempt-id`, retain it with the refusal and recover that attempt before deciding to send again.
@@ -194,7 +220,9 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    jq -er '.result.attempt | select(.outcome == "confirmed") | .commit | strings' "[PUSH_REPLY]"
    ```
 
-   A matching retry imports the bound pending run for this item and commit. For conflict resolution, require the confirmation's commit to equal `[RESTACK_HEAD]`. With an exact pass, if `result.stage` does not name `[RUN_DIR]`, use the `record-restack-validation` request below to import that run. Require its reply to name the run. Remove the conflict file and return to the caller. For merge, take step 4.
+   For a clean restack, a matched confirmation with `result.validation.required_ci=pending`, a `result.validation.head` equal to the published commit and a nonempty `result.validation.run_dir` carries the admitted deferral for that send. Return `[PUSH_REPLY]` and any PR number and base branch from step 1 to submit, or go to step 4 for merge. Required CI still owes its result.
+
+   A matching retry imports the bound pending run for this item and commit. For conflict resolution, require the confirmation's commit to equal `[RESTACK_HEAD]`. With an exact pass or pending required CI, if `result.stage` does not name `[RUN_DIR]`, use the `record-restack-validation` request below to import that run. Require its reply to name the run. Remove the conflict file and return to the caller. For merge, take step 4.
 
    With reuse, the push records the original worker run and the candidate's skip together. If the reply does not name `[RUN_DIR]` as its stage, recover the same attempt with the retry request and match its confirmation as above. When that confirmation omits the stage, verify the recorded skip and stage:
 
@@ -277,6 +305,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - Where required CI takes the head, the entry records CI pending and runs nothing. Otherwise it runs the project's local validation route: the range command where declared, else the full battery, and a docs-only branch's docs command.
+   - A `queue-only-unadmitted` refusal takes step 2's **Queue-only target** route with `--base [PREPARED_BASE]`.
    - Follow step 2's wait and record reads, and route the result as step 2 does. A record for a head other than `[PREPARED_HEAD]` hands back with the run's verdict, head and log path.
    - Import the run and repeat `read-proof` as the range route above does. Resume on `complete`, or on `pending` after a `validate-mode=ci` record.
 

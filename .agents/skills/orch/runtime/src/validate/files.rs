@@ -36,6 +36,16 @@ pub fn fields(path: &Path) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
+/// The provider's reported target, kept apart from the routing fields in start.
+pub(super) const HOST_TARGET: &str = "host-target";
+
+pub(super) fn host_target_word(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 /// The battery's selection line opens with this, its own form: a refusal or
 /// notice of the entry also opens `validate:` and can land in a run's log
 /// after it.
@@ -247,6 +257,9 @@ impl RunFile {
         let complete = paths.is_some() && cmd.is_some();
         let paths = paths.unwrap_or_default();
         let paths: Vec<_> = paths.lines().map(str::to_owned).collect();
+        let queue_deferred = (!self.get("restack-conflict-base").is_empty()
+            && !self.get("queue-deferred").is_empty())
+        .then(|| self.get("queue-deferred").to_owned());
         let proof = Proof {
             tree: self.get("tree").into(),
             head: self.get("head").into(),
@@ -270,8 +283,9 @@ impl RunFile {
             class_base: (!self.get("class-base").is_empty()).then(|| self.get("class-base").into()),
             ci_fallback: (!self.get("ci-fallback").is_empty())
                 .then(|| self.get("ci-fallback").into()),
-            ci_event: None,
-            queue_deferred: None,
+            ci_event: (queue_deferred.is_some() && !self.get("ci-event").is_empty())
+                .then(|| self.get("ci-event").to_owned()),
+            queue_deferred,
             class_fallback: None,
             reused: (!self.get("pass-run").is_empty()).then(|| Reused::PassRun {
                 run_dir: self.get("pass-run").into(),
@@ -324,8 +338,22 @@ impl RunFile {
         for key in ["scoped", "ci-fallback", "host"] {
             self.append(&mut line, key);
         }
+        match fs::read_to_string(self.dir.join(HOST_TARGET)) {
+            Ok(text) => {
+                let target = text.strip_suffix('\n').unwrap_or(&text);
+                if !host_target_word(target) {
+                    return Err(unreadable(HOST_TARGET, self.dir.display()));
+                }
+                line.push_str(&format!(" {HOST_TARGET}={target}"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unreadable(HOST_TARGET, e)),
+        }
         if self.get("ci-event") == "merge_group" {
             self.append(&mut line, "ci-event");
+        }
+        if !self.get("restack-conflict-base").is_empty() {
+            self.append(&mut line, "queue-deferred");
         }
         let mut slow: Vec<String> = Vec::new();
         for warning in self.warnings()?.lines() {
@@ -459,7 +487,7 @@ pub fn stages(worktree: &Path) -> Result<Vec<Stage>> {
 
 pub enum LastPass {
     Pass(RunFile),
-    Red(PathBuf),
+    Red { dir: PathBuf, cause: &'static str },
     None,
 }
 impl LastPass {
@@ -479,23 +507,22 @@ impl LastPass {
                 ),
                 0,
             ),
-            Self::Red(dir) => (format!("last-pass=red run-dir={}", dir.display()), 1),
+            Self::Red { dir, .. } => (format!("last-pass=red run-dir={}", dir.display()), 1),
             Self::None => ("last-pass=none".into(), 1),
         }
     }
 }
 
 pub fn last_pass(worktree: &Path) -> Result<LastPass> {
-    let mut found = None;
+    let mut local_pass = None;
+    let mut latest_pass = None;
+    let mut unordered_pass = false;
     let mut red = None;
     let mut unknown = None;
     for run in runs(worktree)? {
         let Ok(mode) = mode(run.get("validate-mode")) else {
             continue;
         };
-        if is_ci_only(mode, run.get("scoped") == "true") {
-            continue;
-        }
         let no_finding = || {
             let prefix = run.get("finding-prefix");
             !prefix.is_empty()
@@ -508,29 +535,48 @@ pub fn last_pass(worktree: &Path) -> Result<LastPass> {
                 && outcome == Some(StageOutcome::NoVerdict)
                 && no_finding());
         let start = run.get("start").parse::<u64>();
-        if !passed {
+        if passed {
+            let Ok(start) = start else {
+                unordered_pass = true;
+                continue;
+            };
+            latest_pass = latest_pass.max(Some(start));
+            if mode != ValidateMode::Ci
+                && !run.get("tree").is_empty()
+                && !run.get("head").is_empty()
+                && local_pass.as_ref().is_none_or(|(old, _)| start > *old)
+            {
+                local_pass = Some((start, run));
+            }
+        } else if !is_ci_only(mode, run.get("scoped") == "true") {
             match start {
-                Ok(start) => red = Some((start, run.dir)),
+                Ok(start) => red = red.max(Some((start, run.dir))),
                 Err(_) => unknown = Some(run.dir),
             }
-        } else if mode != ValidateMode::Ci
-            && !run.get("tree").is_empty()
-            && !run.get("head").is_empty()
-            && let Ok(start) = start
-            && found.as_ref().is_none_or(|(old, _)| start > *old)
-        {
-            found = Some((start, run));
         }
     }
     if let Some(dir) = unknown {
-        return Ok(LastPass::Red(dir));
+        return Ok(LastPass::Red {
+            dir,
+            cause: "red-order-unproved",
+        });
     }
+    // CI can put an older red run in context, but cannot restore a local
+    // pass that the red run already invalidated.
+    let pass_start = local_pass.as_ref().map(|(start, _)| *start).or(latest_pass);
     if let Some((start, dir)) = red
-        && found.as_ref().is_none_or(|(pass, _)| start >= *pass)
+        && pass_start.is_none_or(|pass| start >= pass)
     {
-        return Ok(LastPass::Red(dir));
+        let cause = if unordered_pass || latest_pass == Some(start) || pass_start == Some(start) {
+            "red-order-unproved"
+        } else if latest_pass.is_some_and(|pass| start > pass) {
+            "newer-red"
+        } else {
+            "red-run"
+        };
+        return Ok(LastPass::Red { dir, cause });
     }
-    Ok(found
+    Ok(local_pass
         .map(|(_, run)| LastPass::Pass(run))
         .unwrap_or(LastPass::None))
 }

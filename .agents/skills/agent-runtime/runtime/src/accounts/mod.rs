@@ -201,6 +201,13 @@ pub struct AccountRow {
     pub binding_bucket: Option<String>,
     pub binding_resets_at: Option<String>,
     pub model_buckets: Vec<ModelBucket>,
+    /// Each labelled model window at or past the bound, with its
+    /// percentage and reset, on a row whose windows decide its verdict
+    /// (`listing::finish`); a grant, a credit balance or an ended plan
+    /// carries none. Such a window walls a lane on a model its label names
+    /// and a lane that names no model, until its reset, while the row's own
+    /// reading can read room.
+    pub walled_models: Vec<ModelBucket>,
     /// The rate the listing measured on its binding bucket, in points a
     /// minute, where its `usage_rate_state` is `measured`.
     pub usage_rate_pct_per_min: Option<f64>,
@@ -210,7 +217,7 @@ pub struct AccountRow {
     session_age_s: Option<f64>,
     pub credits: Option<Value>,
     /// The pool the row spends: `plan` where the listing named none,
-    /// `copilot`, `api-credit` or `cloud-credit` for a grant.
+    /// `copilot`, `gateway`, `api-credit` or `cloud-credit` for a grant.
     pub pool: String,
     pub plan_ends: PlanEnd,
     pub reserved: bool,
@@ -301,6 +308,14 @@ pub fn names(alias: &str, config_dir: &str, name: &str) -> bool {
 }
 
 impl AccountRow {
+    fn bills(&self, harness: Harness, pool: &str) -> bool {
+        self.harness == harness
+            && match (self.pool.as_str(), pool) {
+                ("api-credit" | "gateway", _) | (_, "api-credit" | "gateway") => self.pool == pool,
+                _ => true,
+            }
+    }
+
     /// The number of lanes the provider reports across repositories.
     pub fn provider_lanes(&self) -> Option<u32> {
         self.provider_lanes
@@ -318,22 +333,25 @@ impl AccountRow {
         let harness = Harness::parse(raw.get("harness").and_then(Value::as_str)?)?;
         let alias = text(raw, "alias");
         let config_dir = text(raw, "config_dir");
-        let model_buckets = raw
-            .get("model_buckets")
-            .and_then(Value::as_array)
-            .map(|buckets| {
-                buckets
-                    .iter()
-                    .filter_map(|b| {
-                        Some(ModelBucket {
-                            label: string(b, "label"),
-                            pct: number(b, "pct")?,
-                            resets_at: string(b, "resets_at"),
+        let buckets = |key: &str| -> Vec<ModelBucket> {
+            raw.get(key)
+                .and_then(Value::as_array)
+                .map(|buckets| {
+                    buckets
+                        .iter()
+                        .filter_map(|b| {
+                            Some(ModelBucket {
+                                label: string(b, "label"),
+                                pct: number(b, "pct")?,
+                                resets_at: string(b, "resets_at"),
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let model_buckets = buckets("model_buckets");
+        let walled_models = buckets(WALLED_MODELS);
         let retire = listing::retire_date(settings, &alias, &config_dir);
         let excluded = listing::excluded(settings, &alias, &config_dir);
         let usage_age_s = number(raw, "usage_age_s");
@@ -350,6 +368,7 @@ impl AccountRow {
             binding_bucket: string(raw, "binding_bucket"),
             binding_resets_at: string(raw, "binding_resets_at"),
             model_buckets,
+            walled_models,
             usage_rate_pct_per_min: (string(raw, "usage_rate_state").as_deref()
                 == Some("measured"))
             .then(|| number(raw, "usage_rate_pct_per_min"))
@@ -540,20 +559,29 @@ impl AccountRow {
         self.status == "rate_limited" && self.refused_endpoint.as_deref() == Some("usage")
     }
 
-    /// The label of the window the listing rated, its binding bucket's:
-    /// where that bucket is `model`, the label of the last of its model
-    /// windows at the greatest rounded percentage, never the listing's
-    /// `model_label`, which is the greatest raw percentage and can name the
-    /// other window of a tie; none otherwise, since a shared window
-    /// carries no label.
-    fn rated_label(&self) -> Option<&str> {
-        if self.binding_bucket.as_deref() != Some("model") {
-            return None;
-        }
+    /// The label of the window the row's `model_pct` reads, the last of its
+    /// model windows at the greatest rounded percentage, never the
+    /// listing's `model_label`, which is the greatest raw percentage and
+    /// can name the other window of a tie.
+    fn fullest_label(&self) -> Option<&str> {
         self.model_buckets
             .iter()
             .max_by(|a, b| a.pct.total_cmp(&b.pct))
             .and_then(|bucket| bucket.label.as_deref())
+    }
+
+    /// The labels of [`AccountRow::walled_models`] as the roster line
+    /// prints them, comma-separated, each one token so the line keeps
+    /// splitting on spaces (the judge's label match reads letters and
+    /// digits alone, `norm`); `None` where no labelled window is walled.
+    pub fn walled_labels(&self) -> Option<String> {
+        let labels: Vec<String> = self
+            .walled_models
+            .iter()
+            .filter_map(|window| window.label.as_deref())
+            .map(|label| label.split_whitespace().collect::<Vec<_>>().join("_"))
+            .collect();
+        (!labels.is_empty()).then(|| labels.join(","))
     }
 
     /// The field text both the roster line and the `account` event print.
@@ -562,8 +590,11 @@ impl AccountRow {
             .raw
             .get("paced_headroom_pct")
             .map_or_else(String::new, |pct| format!(" paced_headroom_pct={pct}"));
+        let walled = self
+            .walled_labels()
+            .map_or_else(String::new, |labels| format!(" {WALLED_MODELS}={labels}"));
         format!(
-            "{} config_dir={} harness={} through={} status={} verdict={} headroom_pct={}{paced} binding_bucket={} binding_resets_at={}",
+            "{} config_dir={} harness={} through={} status={} verdict={} headroom_pct={}{paced} binding_bucket={} binding_resets_at={}{walled}",
             self.alias,
             self.config_dir,
             self.harness,
@@ -818,9 +849,7 @@ impl Roster {
     /// Whether an account bills the harness and pool a pick would judge
     /// (`owed_wall`'s roster check).
     pub fn bills(&self, billed: Harness, pool: &str) -> bool {
-        self.rows
-            .iter()
-            .any(|r| r.harness == billed && ((r.pool == "api-credit") == (pool == "api-credit")))
+        self.rows.iter().any(|row| row.bills(billed, pool))
     }
 }
 
@@ -1192,6 +1221,10 @@ fn prefer(own: AccountRow, provider: AccountRow, billed: Harness, model: &str) -
 fn unmeasured_row(dir: &str, pool: &str, settings: &AccountSettings) -> AccountRow {
     let (through, detail) = match pool {
         "api-credit" => ("local", "no provider API-credit row"),
+        "gateway" => (
+            "local",
+            "no provider row measures the vercel-ai-gateway budget",
+        ),
         "copilot" => (
             "stated",
             "no lane host row and no AGENT_RUNTIME_COPILOT_POOL entry reads a Copilot pool for this account",
@@ -1238,7 +1271,8 @@ fn unmeasured_row(dir: &str, pool: &str, settings: &AccountSettings) -> AccountR
 
 /// A launch whose model's provider nothing bills ([`Harness::billed`]'s
 /// `None`: a Pi model naming no provider, or one other than
-/// `pi-claude/`, `openai-codex/`, `github-copilot/` and `anthropic/`) is
+/// `pi-claude/`, `openai-codex/`, `github-copilot/`, `anthropic/` and
+/// `vercel-ai-gateway/`) is
 /// refused at exit 5 in both forms before any row is read, since nothing
 /// measures what it spends and an unmeasured pool is never room. The chooser's answer
 /// carries the chooser's refusal; the named answer carries none
@@ -1527,6 +1561,16 @@ fn whole_credit_count(value: &Value) -> Option<u64> {
 /// [`WINDOWS`] is a window shared by every model.
 pub(crate) const MODEL: &str = "model";
 
+/// The row field holding [`AccountRow::walled_models`].
+const WALLED_MODELS: &str = "walled_models";
+
+/// Whether every model spends a model-scoped window: one with no label,
+/// since a window nobody can name may wall any model. The listing binds an
+/// account's own reading on these beside the shared windows.
+fn every_model_spends(label: Option<&str>) -> bool {
+    label.is_none()
+}
+
 /// The 5-hour window, which can stop a session hours before any plan
 /// window. A launch projects it. A controller's own question and a supplied
 /// Claude row in `accounts judge` read its current figure. The Codex
@@ -1562,7 +1606,8 @@ fn max_binding(bindings: Vec<Binding>) -> Option<Binding> {
 /// the shared windows of [`WINDOWS`] and the model-scoped windows whose
 /// label names the model (a trailing `[1m]` dropped, the normalized
 /// spellings contained either way; a window with no label counts for every
-/// model); with none, the reader's own binding bucket.
+/// model); with none, the fullest of the reader's own binding bucket and
+/// every scoped window, since that lane may run on any model.
 fn model_binding(row: &AccountRow, model: Option<&str>) -> Option<Binding> {
     if row.plan_ended() {
         return Some(Binding {
@@ -1576,15 +1621,24 @@ fn model_binding(row: &AccountRow, model: Option<&str>) -> Option<Binding> {
         return None;
     }
     if model.is_none_or(str::is_empty) {
-        return row
+        // The reader binds on the windows every model spends, and no
+        // labelled window binds it, so its own binding carries no label.
+        let own = row
             .headroom_pct
             .zip(row.binding_bucket.clone())
             .map(|(headroom, bucket)| Binding {
                 bucket,
                 pct: 100.0 - headroom,
                 resets_at: row.binding_resets_at.clone(),
-                label: row.rated_label().map(str::to_owned),
+                label: None,
             });
+        // A grant's or a balance's credits bind the row whatever its
+        // windows read (`listing::finish`), so no scoped window displaces
+        // them.
+        if own.as_ref().is_some_and(|own| wall_rank(&own.bucket) == 0) {
+            return own;
+        }
+        return max_binding(own.into_iter().chain(model_buckets(row, None)).collect());
     }
     max_binding(plan_windows(row, model, false))
 }
@@ -1592,10 +1646,9 @@ fn model_binding(row: &AccountRow, model: Option<&str>) -> Option<Binding> {
 /// The plan windows of a measured row a lane on `model` spends, each of
 /// which can stop it: the shared windows of [`WINDOWS`] and the model
 /// windows [`model_buckets`] names. With no model, the launch checks every
-/// scoped window and the aggregate. A rounded tie can pair the aggregate's
-/// reset with another scope's label, so only that pair matches the roster's
-/// measured rate. A named model under the floor ([`lane_binding`]) also
-/// checks the aggregate.
+/// scoped window and the aggregate, under its fullest window's label. A
+/// named model under the floor ([`lane_binding`]) also checks the
+/// aggregate.
 fn plan_windows(row: &AccountRow, model: Option<&str>, floor: bool) -> Vec<Binding> {
     if !row.measured() {
         return Vec::new();
@@ -1611,7 +1664,7 @@ fn plan_windows(row: &AccountRow, model: Option<&str>, floor: bool) -> Vec<Bindi
                 pct: number(&row.raw, w.field)?,
                 resets_at: resets(w.bucket),
                 label: (w.bucket == MODEL)
-                    .then(|| row.rated_label())
+                    .then(|| row.fullest_label())
                     .flatten()
                     .map(str::to_owned),
             })
@@ -1637,11 +1690,12 @@ fn model_buckets(row: &AccountRow, model: Option<&str>) -> Vec<Binding> {
         .iter()
         .filter(|bucket| {
             model.as_ref().is_none_or(|model| {
-                bucket.label.as_deref().map(norm).is_none_or(|label| {
-                    !label.is_empty()
-                        && !model.is_empty()
-                        && (label.contains(model) || model.contains(&label))
-                })
+                every_model_spends(bucket.label.as_deref())
+                    || bucket.label.as_deref().map(norm).is_some_and(|label| {
+                        !label.is_empty()
+                            && !model.is_empty()
+                            && (label.contains(model) || model.contains(&label))
+                    })
             })
         })
         .map(|bucket| Binding {
@@ -1778,15 +1832,14 @@ impl Projection {
 }
 
 /// Whether the window a lane is judged on is the one the reader rated: the
-/// reader's binding bucket, at its
-/// reset, under its label, compared in the normalized spelling; a window
-/// with no label matches only a window with none. Two model windows at
-/// one reset are two windows, and the reader's measured rate is the one
-/// the label names.
+/// reader's binding bucket, at its reset, with no label, since the reader
+/// rates only windows every model spends ([`every_model_spends`]). Two
+/// model windows at one reset are two windows, and a labelled one is
+/// never the one the reader's measured rate is for.
 fn same_window(row: &AccountRow, binding: &Binding) -> bool {
     row.binding_bucket.as_deref() == Some(binding.bucket.as_str())
         && row.binding_resets_at == binding.resets_at
-        && row.rated_label().map(norm) == binding.label.as_deref().map(norm)
+        && binding.label.is_none()
 }
 
 /// Sessions charged by the projection, the occupancy at the sample and
@@ -2364,6 +2417,15 @@ impl PickAnswer {
         }
     }
 
+    /// Exit status for the second-opinion room check's `--env` form.
+    pub fn env_exit(&self) -> i32 {
+        if matches!(self, Self::Lane(judged) if judged.pace().is_some()) {
+            6
+        } else {
+            self.exit()
+        }
+    }
+
     /// The reply a caller reads: the answer's word, the exit it maps to,
     /// and the record or the counts `agent-runtime accounts pick` prints.
     pub fn reply(&self) -> Value {
@@ -2394,10 +2456,15 @@ impl PickAnswer {
             PickAnswer::Retired { judged, .. } => ("retired", judged.record()),
             PickAnswer::Excluded(j) => ("excluded", j.record()),
             PickAnswer::Unmeasured(j) => ("unmeasured", j.record()),
-            PickAnswer::ProviderUnmeasured { harness, model, .. } => (
-                "unmeasured",
-                json!({"harness": harness, "model": model, "refusal": {"cause": "provider-unmeasured", "retry_at": Value::Null}}),
-            ),
+            PickAnswer::ProviderUnmeasured { harness, model, .. } => {
+                let mut record = json!({"harness": harness, "model": model, "refusal": {"cause": "provider-unmeasured", "retry_at": Value::Null}});
+                if harness.pool(model) == "gateway"
+                    && let Some((provider, _)) = model.split_once('/')
+                {
+                    record["provider"] = json!(provider);
+                }
+                ("unmeasured", record)
+            }
             PickAnswer::Unbilled { harness, model } => {
                 ("unmeasured", json!({"harness": harness, "model": model}))
             }
@@ -2476,6 +2543,12 @@ impl FleetFacts {
     }
 }
 
+struct Judgment {
+    measured: Judged,
+    standing: Standing,
+    cloud_repo_unset: bool,
+}
+
 /// Judge one row for `req`: the one limit every pick, handoff mark and
 /// overseer mark is held to. The bound is the request's, or the setting,
 /// on every account. A lane or overseer launch charges the candidate plus
@@ -2490,7 +2563,7 @@ fn judge(
     settings: &AccountSettings,
     today: &str,
     now: u64,
-) -> Judged {
+) -> Judgment {
     let max_pct = req.bound().unwrap_or(settings.max_pct);
     let max = f64::from(max_pct);
     let launch = req.launch();
@@ -2679,15 +2752,20 @@ fn judge(
     );
     let standing = standing_for(row, req, today);
     let credits = reads == Reads::Credits && standing == Standing::Open;
-    let verdict = match standing {
+    let verdict = match &standing {
         Standing::Reserved => "reserved",
         Standing::Retired { .. } => "retired",
         Standing::EndUnread { .. } => "plan-end-invalid",
         Standing::Open => reads.verdict(),
     };
-    let verdict = match &facts.cloud_repo {
-        Some(admitted) if !admitted.contains(&row.config_dir) => "cloud-repo-unset",
-        Some(_) | None => verdict,
+    let cloud_repo_unset = facts
+        .cloud_repo
+        .as_ref()
+        .is_some_and(|admitted| !admitted.contains(&row.config_dir));
+    let verdict = if cloud_repo_unset {
+        "cloud-repo-unset"
+    } else {
+        verdict
     };
     let refused_relaunch = facts.relaunch && row.status == "rate_limited";
     // Only a window wall's room is judged by its age. On a refused lane
@@ -2757,7 +2835,7 @@ fn judge(
         }
         row.detail = Some(detail);
     }
-    Judged {
+    let measured = Judged {
         row,
         verdict: verdict.to_owned(),
         wall,
@@ -2770,6 +2848,11 @@ fn judge(
         score,
         qualifying: None,
         usage_stale: stale.is_some(),
+    };
+    Judgment {
+        measured,
+        standing,
+        cloud_repo_unset,
     }
 }
 
@@ -2855,8 +2938,7 @@ fn resolved(
 /// Whether a resolved row is billed under the launch's harness `billed`
 /// and spends the request's pool.
 fn candidate(row: &AccountRow, billed: Harness, req: &PickRequest) -> bool {
-    let api_credit = req.harness.pool(req.model.as_deref().unwrap_or("")) == "api-credit";
-    row.harness == billed && ((row.pool == "api-credit") == api_credit)
+    row.bills(billed, req.harness.pool(req.model.as_deref().unwrap_or("")))
 }
 
 /// The resolved rows a choice among accounts for `req` judges: the
@@ -2892,7 +2974,7 @@ pub fn judge_one(
     settings: &AccountSettings,
     now: u64,
 ) -> Judged {
-    let mut judged = judge(row, req, facts, settings, &today(now), now);
+    let mut judged = judge(row, req, facts, settings, &today(now), now).measured;
     if left_out(row, req) {
         judged.verdict = EXCLUDED.to_owned();
     }
@@ -2955,11 +3037,9 @@ pub fn pick(
     };
     let rows = &rows;
     let pool = req.harness.pool(model);
-    let api_credit = pool == "api-credit";
-    // A pool nobody measured is a read to repair, never a window to wait
-    // out: the API grant's and the Pi Copilot pool's answer alike. A pool
-    // whose every row was left out by name is a pool with no candidate.
-    let grant_pool = api_credit || (req.harness == Harness::Pi && pool == "copilot");
+    // The named Pi pools need a reading specific to the model's provider.
+    let provider_pool =
+        req.harness == Harness::Pi && matches!(pool, "api-credit" | "copilot" | "gateway");
     if let Some(lane) = &req.lane {
         let canon = wall::canon(lane);
         return match rows
@@ -2967,7 +3047,7 @@ pub fn pick(
             .find(|r| r.canon == canon && candidate(r, billed, req))
         {
             Some(row) => named(row, req, naming, facts, settings, now),
-            None if grant_pool => named(
+            None if provider_pool => named(
                 &unmeasured_row(lane, pool, settings),
                 req,
                 naming,
@@ -2980,7 +3060,13 @@ pub fn pick(
     }
     let candidates = rows.iter().filter(|r| candidate(r, billed, req)).count();
     let judged: Vec<Judged> = choosable(rows, billed, req)
-        .map(|r| judge(r, req, facts, settings, &today, now))
+        .map(|row| {
+            let judgment = judge(row, req, facts, settings, &today, now);
+            if !judgment.cloud_repo_unset {
+                retirement_notice(&judgment.measured.row, &judgment.standing);
+            }
+            judgment.measured
+        })
         .collect();
     let mut room: Vec<_> = judged
         .iter()
@@ -3033,7 +3119,7 @@ pub fn pick(
     }
     let walled: Vec<&Judged> = judged.iter().filter(|j| j.verdict == "walled").collect();
     let unmeasured = judged.iter().filter(|j| j.verdict == "unmeasured").count() as u32;
-    if grant_pool && walled.is_empty() && (candidates == 0 || unmeasured > 0) {
+    if provider_pool && walled.is_empty() && (candidates == 0 || unmeasured > 0) {
         return PickAnswer::ProviderUnmeasured {
             harness: req.harness,
             model: model.to_owned(),
@@ -3146,12 +3232,17 @@ fn named(
         Naming::Person => exclude_lane(row, req),
     };
     let today = today(now);
-    let mut judged = judge(row, req, facts, settings, &today, now);
+    let Judgment {
+        mut measured,
+        standing,
+        ..
+    } = judge(row, req, facts, settings, &today, now);
     if refused {
-        judged.verdict = EXCLUDED.to_owned();
-        return PickAnswer::Excluded(judged);
+        measured.verdict = EXCLUDED.to_owned();
+        return PickAnswer::Excluded(measured);
     }
-    named_answer(judged, req, &today)
+    retirement_notice(&measured.row, &standing);
+    named_answer(measured, standing)
 }
 
 /// A named Pi root's answer from its unmeasured row and Pi's read of its key:
@@ -3196,8 +3287,8 @@ fn keyed(answer: PickAnswer, key: &ProviderKey) -> PickAnswer {
 /// where the word refused it (an end nobody can read is no verdict, so it
 /// is unjudged with the cause), else the windows' answer by
 /// `agent-runtime accounts pick --account`'s exits.
-fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
-    match standing_for(&judged.row, req, today) {
+fn named_answer(judged: Judged, standing: Standing) -> PickAnswer {
+    match standing {
         Standing::Reserved => PickAnswer::Reserved(judged),
         Standing::Retired { date, source } => PickAnswer::Retired {
             judged,
@@ -3214,6 +3305,19 @@ fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
             _ => PickAnswer::Walled(judged),
         },
     }
+}
+
+fn retirement_notice(row: &AccountRow, standing: &Standing) {
+    use std::io::Write as _;
+    let Standing::Retired { date, source } = standing else {
+        return;
+    };
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "agent-runtime: account-retired account={} ends={date} source={}",
+        row.alias,
+        source.stated_by()
+    );
 }
 
 #[cfg(test)]
