@@ -315,14 +315,17 @@ checkpoint_url_is_public() {
      "$1" =~ ^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+$ ]]
 }
 
-release_review_checkpoint() { # ITEM REPO REF TIP DESTINATION
+release_round_checkpoint() { # ITEM REPO REF TIP DESTINATION
   local repo="$2" ref="$3" tip="$4" url="$5" wt="$CALLER_ROOT"
-  local lower="" fetch_url="" fetch_slug="" push_slug="" rows="" reason="" prefix=""
+  local lower="" fetch_url="" fetch_slug="" push_slug="" rows="" reason="" round=""
   local LC_ALL=C
   lower="$(tr '[:upper:]' '[:lower:]' <<<"$1")" || return 1
-  prefix="refs/heads/recovery/$lower-review-"
-  [[ "$ref" == "$prefix"?* && "${ref#"$prefix"}" =~ ^[A-Za-z0-9._-]+$ &&
-     "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  case "$ref" in
+    "refs/heads/recovery/$lower-review-"?*) round="${ref#"refs/heads/recovery/$lower-review-"}" ;;
+    "refs/heads/recovery/$lower-save-"?*) round="${ref#"refs/heads/recovery/$lower-save-"}" ;;
+    *) return 1 ;;
+  esac
+  [[ "$round" =~ ^[A-Za-z0-9._-]+$ && "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
   if ! checkpoint_url_is_public "$url"; then
     reason=destination-url-refused
   elif ! declare -F kendex_github_run_bounded >/dev/null || ! read_committed_unexport ||
@@ -437,6 +440,19 @@ release_scratch() {
 release_scratch_remove() {
   [[ -z "${RELEASE_SCRATCH:-}" ]] || rm -rf -- "${RELEASE_SCRATCH:?}"
 }
+
+queue_candidate_base_reading() ( # BRANCH BASE HEAD
+  local RELEASE_SCRATCH="" RELEASE_EMPTY_TREE=""
+  if ! release_scratch; then
+    release_scratch_remove
+    return 1
+  fi
+  trap release_scratch_remove EXIT
+  # The managed exception relies on the common checkout's live rules and
+  # committed history. Lane settings cannot supply a driver for this trial.
+  base_reading "$PROJECT_ROOT" "$1" "$2" --fresh "$3" isolated_git --git-dir="$RELEASE_SCRATCH"
+  printf '%s\n' "$BASE_READING"
+)
 
 # Sets BASE_HOLDS to whether the commit BASE holds the work of the commit TIP,
 # judged in the release's scratch repository: held where TIP is an ancestor
@@ -746,7 +762,7 @@ restack_state_get() {
 
 clear_restack_push_authorization() {
   local wt="$1" key=""
-  for key in remote branch expectedRemoteOid originalHead baseOid authorizedHead pending stateToken mode; do
+  for key in remote branch expectedRemoteOid originalHead baseOid authorizedHead mappedHead pending stateToken mode; do
     git -C "$wt" config --worktree --unset-all "kendex-restack.$key" >/dev/null 2>&1 || true
   done
 }
@@ -754,20 +770,15 @@ clear_restack_push_authorization() {
 record_pending_restack_authorization() {
   local wt="$1" remote="$2" branch="$3" expected_oid="$4"
   local original_head="$5" base_oid="$6"
-  local previous_remote="" previous_branch="" previous_expected="" previous_authorized="" state_token=""
+  local previous_authorized="" previous_mapped="" state_token=""
 
   # Per-worktree config makes the authorization durable across a paused rebase
   # while tying it to this exact checkout. Partial writes fail closed because
   # authorization is valid only when every field and authorizedHead agree.
   git -C "$PROJECT_ROOT" config extensions.worktreeConfig true
-  previous_remote="$(restack_state_get "$wt" remote)"
-  previous_branch="$(restack_state_get "$wt" branch)"
-  previous_expected="$(restack_state_get "$wt" expectedRemoteOid)"
-  previous_authorized="$(restack_state_get "$wt" authorizedHead)"
-  if [[ "$previous_remote" != "$remote" || "$previous_branch" != "$branch" || "$previous_expected" != "$expected_oid" ]] || \
-     [[ -z "$previous_authorized" ]] || \
-     ! git -C "$wt" merge-base --is-ancestor "$previous_authorized" "$original_head"; then
-    previous_authorized=""
+  if restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid" "$original_head"; then
+    previous_authorized="$(restack_state_get "$wt" authorizedHead)" || return 1
+    previous_mapped="$(restack_state_get "$wt" mappedHead)" || return 1
   fi
   clear_restack_push_authorization "$wt"
   git -C "$wt" config --worktree kendex-restack.remote "$remote"
@@ -779,7 +790,10 @@ record_pending_restack_authorization() {
   state_token="$(git -C "$wt" hash-object --stdin <<<"$remote:$branch:$expected_oid:$original_head:$base_oid:$$:$RANDOM")"
   git -C "$wt" config --worktree kendex-restack.stateToken "$state_token"
   if [[ -n "$previous_authorized" ]]; then
-    git -C "$wt" config --worktree kendex-restack.authorizedHead "$previous_authorized"
+    git -C "$wt" config --worktree kendex-restack.authorizedHead "$previous_authorized" || return 1
+    if [[ "$previous_mapped" == "$previous_authorized" ]]; then
+      git -C "$wt" config --worktree kendex-restack.mappedHead "$previous_mapped" || return 1
+    fi
   fi
 }
 
@@ -800,6 +814,61 @@ cancel_pending_restack_authorization() {
   git -C "$wt" config --worktree --unset-all kendex-restack.mode >/dev/null 2>&1 || true
 }
 
+restack_map_covers_remote_tip() {
+  local wt="$1" expected_oid="$2" map_file=""
+  map_file="$(restack_rebase_map_file "$wt")" || return 1
+  awk -v expected="$expected_oid" -v marker="$RESTACK_HOP_MARK" '
+    $0 == marker { hop = 1; next }
+    hop && NF == 3 && $1 == "rebase-map:" && $2 == expected &&
+      ($3 == "dropped" || (length($3) == length(expected) && $3 ~ /^[0-9a-f]+$/)) { covered = 1 }
+    END { if (!covered) exit 1 }
+  ' "$map_file" 2>/dev/null
+}
+
+# record-push consumes the map before transport, so its proof stays with the
+# authorization. Older records can still prove coverage from a retained map.
+restack_has_map_proof() {
+  local wt="$1" expected_oid="$2" authorized_head="$3" mapped_head=""
+  mapped_head="$(restack_state_get "$wt" mappedHead)" || return 1
+  [[ -n "$authorized_head" && "$mapped_head" == "$authorized_head" ]] ||
+    restack_map_covers_remote_tip "$wt" "$expected_oid"
+}
+
+# Git resolves the previous reflog position with a warning if its new OID
+# differs from the amend's old OID. Refuse that edge even if both resolve.
+restack_authorized_head_reaches() {
+  local wt="$1" expected_oid="$2" authorized_head="$3" head="$4"
+  local reflog="" selector="" candidate="" action="" index=""
+  local resolved="" predecessor="" amendments="" rewritten=""
+
+  [[ -n "$authorized_head" ]] || return 1
+  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$head" 2>/dev/null && return 0
+  restack_has_map_proof "$wt" "$expected_oid" "$authorized_head" || return 1
+  reflog="$(git -C "$wt" reflog show --no-show-signature --format='%gD%x09%H%x09%gs' 'HEAD@{0}' 2>&1)" || return 1
+  while IFS=$'\t' read -r selector candidate action; do
+    [[ "$action" == 'commit (amend): '* ]] || continue
+    [[ "$selector" =~ ^HEAD@\{([0-9]+)\}$ ]] || return 1
+    index="${BASH_REMATCH[1]}"
+    resolved="$(git -C "$wt" rev-parse "HEAD@{$index}^{commit}" "HEAD@{$((index + 1))}^{commit}" 2>&1)" || continue
+    [[ "$resolved" == "$candidate"$'\n'* ]] || continue
+    predecessor="${resolved#*$'\n'}"
+    [[ "${#predecessor}" == "${#authorized_head}" && "$predecessor" =~ ^[0-9a-f]+$ ]] || continue
+    amendments="$predecessor $candidate"$'\n'"$amendments"
+  done <<<"$reflog"
+  rewritten="$(awk -v authorized="$authorized_head" '
+    BEGIN { reached[authorized] = 1 }
+    $1 in reached {
+      reached[$2] = 1
+      print $2
+    }
+  ' <<<"$amendments")" || return 1
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    git -C "$wt" merge-base --is-ancestor "$candidate" "$head" 2>/dev/null && return 0
+  done <<<"$rewritten"
+  return 1
+}
+
 restack_original_head_authorized() {
   local wt="$1" expected_oid="$2" original_head="$3" pending="$4"
   local authorized_head=""
@@ -813,9 +882,7 @@ restack_original_head_authorized() {
     return 0
   fi
   authorized_head="$(restack_state_get "$wt" authorizedHead)"
-  [[ -n "$authorized_head" ]] || return 1
-  git -C "$wt" cat-file -e "${authorized_head}^{commit}" 2>/dev/null || return 1
-  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$original_head"
+  restack_authorized_head_reaches "$wt" "$expected_oid" "$authorized_head" "$original_head"
 }
 
 restack_push_authorization_matches() {
@@ -827,17 +894,15 @@ restack_push_authorization_matches() {
   stored_expected="$(restack_state_get "$wt" expectedRemoteOid)"
   authorized_head="$(restack_state_get "$wt" authorizedHead)"
 
-  [[ -n "$authorized_head" ]] || return 1
   [[ "$stored_remote" == "$remote" && "$stored_branch" == "$branch" ]] || return 1
   [[ "$stored_expected" == "$expected_oid" ]] || return 1
-  git -C "$wt" cat-file -e "${authorized_head}^{commit}" 2>/dev/null || return 1
-  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$head"
+  restack_authorized_head_reaches "$wt" "$expected_oid" "$authorized_head" "$head"
 }
 
 finalize_pending_restack_authorization() {
   local wt="$1" remote="$2" branch="$3" live_expected_oid="$4"
   local stored_remote="" stored_branch="" stored_expected="" original_head="" base_oid=""
-  local current_head="" pending=""
+  local current_head="" pending="" authorized_head="" mapped_head=""
 
   stored_expected="$(restack_state_get "$wt" expectedRemoteOid)"
   pending="$(restack_state_get "$wt" pending)"
@@ -875,9 +940,16 @@ finalize_pending_restack_authorization() {
     return 1
   fi
 
-  current_head="$(git -C "$wt" rev-parse HEAD)"
+  current_head="$(git -C "$wt" rev-parse HEAD)" || return 1
   if [[ -n "$stored_expected" ]]; then
-    git -C "$wt" config --worktree kendex-restack.authorizedHead "$current_head"
+    authorized_head="$(restack_state_get "$wt" authorizedHead)" || return 1
+    mapped_head="$(restack_state_get "$wt" mappedHead)" || return 1
+    if restack_has_map_proof "$wt" "$stored_expected" "$authorized_head"; then
+      git -C "$wt" config --worktree kendex-restack.mappedHead "$current_head" || return 1
+    elif [[ -n "$mapped_head" ]]; then
+      git -C "$wt" config --worktree --unset-all kendex-restack.mappedHead || return 1
+    fi
+    git -C "$wt" config --worktree kendex-restack.authorizedHead "$current_head" || return 1
   else
     clear_restack_push_authorization "$wt"
     return 0
@@ -889,17 +961,149 @@ finalize_pending_restack_authorization() {
   git -C "$wt" config --worktree --unset-all kendex-restack.mode >/dev/null 2>&1 || true
 }
 
+restack_recovery_hint() {
+  local wt="$1" remote="$2" branch="$3" expected_oid="$4" authorized_head=""
+  if authorized_head="$(restack_state_get "$wt" authorizedHead)" &&
+     [[ -n "$authorized_head" && "$(restack_state_get "$wt" remote)" == "$remote" &&
+        "$(restack_state_get "$wt" branch)" == "$branch" &&
+        "$(restack_state_get "$wt" expectedRemoteOid)" == "$expected_oid" ]]; then
+    echo "Save your changes and restore the recorded restack head $authorized_head before running worktree create <ID> --restack." >&2
+  else
+    echo "Recover the remote-only commits from '$remote/$branch' before running worktree create <ID> --restack." >&2
+    if [[ "$remote" == origin ]]; then
+      printf 'If this is a rebuilt park commit, run: worktree recover-park %q %q\n' "$wt" "$expected_oid" >&2
+    fi
+  fi
+}
+
+# Use the original parent so recovery cannot retire earlier remote-only work.
+# Each path the park changed must hold the park's whole tree entry at the
+# local head, so a later edit of a parked path goes to the manual route.
+park_content_carried() ( # WT PARK LOCAL_HEAD
+  local wt="$1" park="$2" head="$3" parents="" parent="" commits="" scratch="" path="" rc=0
+  local -a history=(git_stored_history --no-lazy-fetch -C "$wt") parked=()
+  # Plumbing compares mode, type and object id, and reads no diff.* config or
+  # .gitmodules ignore setting that could hide an entry.
+  local -a entries=(--literal-pathspecs diff-tree -r -z --name-only --no-renames --ignore-submodules=none)
+  # A UTF-8 locale makes read lose a name that ends mid-character, or the
+  # name after it.
+  export LC_ALL=C
+  parents="$("${history[@]}" rev-list --parents -n 1 "$park")" || return 1
+  parent="${parents#"$park "}"
+  [[ "$parent" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$parent" != "$park" ]] || return 1
+  "${history[@]}" merge-base --is-ancestor "$parent" "$head" || return 1
+  "${history[@]}" merge-base --is-ancestor "$park" "$head" || rc=$?
+  [[ "$rc" == 1 ]] || return 1
+  # A predecessor reached only through a merged side branch is not this
+  # branch's rebuild of the park.
+  commits="$("${history[@]}" rev-list --first-parent --ancestry-path "$parent..$head")" || return 1
+  [[ "${commits%%$'\n'*}" == "$head" ]] || return 1
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/worktree-park.XXXXXX")" || return 1
+  trap 'rm -rf -- "${scratch:?}"' EXIT
+  "${history[@]}" "${entries[@]}" "$parent" "$park" >"$scratch/parked" || return 1
+  while IFS= read -r -d '' path; do parked+=("$path"); done <"$scratch/parked"
+  ((${#parked[@]})) || return 1
+  # Any entry at or under a parked path differs from the park, including a
+  # directory that replaced a file the park deleted.
+  "${history[@]}" "${entries[@]}" --quiet "$park" "$head" -- "${parked[@]}"
+)
+
+park_recovery_refused() { # CAUSE DETAIL [EXPLANATION]
+  local cause="$1"
+  shift
+  worktree_message "park-$cause" "$@" >&2
+}
+
+recover_park() { # WT PARK
+  local wt="$1" park="$2" branch="" head="" ref="" backup="" fetch="" target="" rows="" repo="" current=""
+  local issue="" owner="" lease_owner=""
+  [[ "$park" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+    { park_recovery_refused sha-required "$park" "Pass the full park commit SHA."; return 1; }
+  require_non_main_project_worktree "$wt" "recover a parked branch" || return 1
+  ref="$(git -C "$wt" symbolic-ref --quiet HEAD)" && [[ "$ref" == refs/heads/?* ]] ||
+    { park_recovery_refused branch-refused "$wt" "Select a checked-out item branch."; return 1; }
+  branch="${ref#refs/heads/}"
+  declare -F kendex_github_run_bounded >/dev/null ||
+    { park_recovery_refused github-unavailable github "Install the github skill to recover a parked branch."; return 1; }
+  resolve_default_branch && [[ "$branch" != "$DEFAULT_BRANCH" && "$branch" != recovery/* ]] ||
+    { park_recovery_refused branch-refused "$wt" "Select a checked-out item branch."; return 1; }
+  acquire_issue_claim_lock "$branch" || return 1
+  issue="$(recorded_worktree_issue "$wt")" || issue=""
+  owner="$(issue_session_owner "$issue")" || return 1
+  # The tree records a lower-case issue, while its lease keeps the caller's
+  # spelling. Use the recorded lease owner only when it names that issue.
+  if [[ -n "$owner" && -x "$SESSION_GUARD" ]]; then
+    lease_owner="$("$SESSION_GUARD" status "$wt" --owner-only --repo "$PROJECT_ROOT" 2>/dev/null)" || true
+    if [[ "$(issue_branch_name "$lease_owner")" == "$(issue_branch_name "$owner")" ]]; then owner="$lease_owner"; fi
+  fi
+  reuse_respects_session_lease "$wt" "$owner" || return "$ACTIVE_WORK_EXIT"
+  backup="refs/heads/recovery/$branch-park-${park:0:12}"
+  head="$(git_stored_history -C "$wt" rev-parse --verify "HEAD^{commit}")" &&
+    [[ "$(git -C "$wt" symbolic-ref --quiet HEAD)" == "$ref" ]] ||
+    { park_recovery_refused head-unread "$wt"; return 1; }
+
+  # Match the forge that answers PRs and saves the ref to the effective Git
+  # destination. A split or rewritten origin must not retire a different repo.
+  if ! github_ownership_repo || ! read_committed_unexport ||
+     ! bind_origin_push "$wt" checkpoint 2>/dev/null ||
+     ! fetch="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --all origin 2>/dev/null)" ||
+     [[ "$fetch" != "$ORIGIN_PUSH_URL" ]] ||
+     ! target="$(git() { printf '%s\n' "$fetch"; }; kendex_github_origin_candidate "$wt" effective)" ||
+     [[ "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$target")" != "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$GITHUB_ORIGIN_REPO")" ]]; then
+    park_recovery_refused origin-unbound "$branch" "Origin must fetch and push to the selected GitHub repository."
+    return 1
+  fi
+  repo="${GITHUB_ORIGIN_REPO#*/}"
+  rows="$(origin_push_refs "$wt" "$ref")" || { park_recovery_refused ref-unread "$ref"; return 1; }
+  [[ "$rows" == "$park"$'\t'"$ref" ]] ||
+    { park_recovery_refused remote-moved "origin/$branch" "The origin branch does not point directly at the requested park commit."; return 1; }
+  if ! git_stored_history --no-lazy-fetch -C "$wt" cat-file -e "$park^{commit}"; then
+    origin_push_git "$wt" fetch --no-tags --no-write-fetch-head -- "$ORIGIN_PUSH_ENDPOINT" "$park" ||
+      { park_recovery_refused commit-unread "$park"; return 1; }
+  fi
+  park_content_carried "$wt" "$park" "$head" ||
+    { park_recovery_refused content-unproved "$park" "Could not prove that the local branch carries the park commit and its predecessor."; return 1; }
+  open_pr_for_branch "$branch" || { park_recovery_refused pr-unread "$branch"; return 1; }
+  [[ -z "$GITHUB_ANSWER" ]] ||
+    { park_recovery_refused pr-open "$branch" "Close the open pull request before retiring its branch."; return 1; }
+  rows="$(origin_push_refs "$wt" "$backup" "$ref")" || { park_recovery_refused ref-unread "$backup"; return 1; }
+  case "$rows" in
+    "$park"$'\t'"$ref"|"$park"$'\t'"$backup"$'\n'"$park"$'\t'"$ref"|"$park"$'\t'"$ref"$'\n'"$park"$'\t'"$backup") ;;
+    *) park_recovery_refused ref-changed "$branch" "The park or recovery ref changed."; return 1 ;;
+  esac
+  current="$(git -C "$wt" show-ref --verify --hash "$ref")" && [[ "$current" == "$head" ]] ||
+    { park_recovery_refused local-moved "$ref" "The local head moved after the content proof."; return 1; }
+  if [[ "$rows" == "$park"$'\t'"$ref" ]] &&
+     ! github_read gh api --hostname "$GITHUB_ORIGIN_HOST" --method POST "repos/$repo/git/refs" -f "ref=$backup" -f "sha=$park" >/dev/null; then
+    park_recovery_refused save-unconfirmed "$backup" "GitHub did not confirm creation of the recovery ref."
+    return 1
+  fi
+  # https://docs.github.com/en/rest/git/refs#create-a-reference
+  # A successful POST alone is not a proof that the remote advertises the saved commit.
+  rows="$(origin_push_refs "$wt" "$backup")" &&
+    [[ "$rows" == "$park"$'\t'"$backup" ]] ||
+    { park_recovery_refused save-unverified "$backup" "The parked branch was kept because its recovery ref could not be verified."; return 1; }
+  current="$(git -C "$wt" show-ref --verify --hash "$ref")" && [[ "$current" == "$head" ]] ||
+    { park_recovery_refused local-moved "$ref" "The local head moved after the content proof."; return 1; }
+  if ! LC_ALL=C delete_origin_ref "$wt" "$ref" "$park" bound ||
+     [[ "$DELETE_OUTPUT" != *$'-\t:'"$ref"$'\t[deleted]'* ]]; then
+    park_recovery_refused retire-unconfirmed "$backup" "The recovery ref is saved. Could not confirm retirement under the park commit lease."
+    printf '%s\n' "$DELETE_OUTPUT" >&2
+    return 1
+  fi
+  worktree_message park-recovered "${backup#refs/heads/}" "Recovered the parked commit. Retry worktree create <ID> --restack."
+}
+
 prepare_restack_authorization() {
   local wt="$1" remote="$2" branch="$3" expected_oid="$4" base_oid="$5"
   local original_head=""
 
-  original_head="$(git -C "$wt" rev-parse HEAD)"
+  original_head="$(git -C "$wt" rev-parse HEAD)" || return 1
   if [[ -n "$expected_oid" ]] && \
      ! git -C "$wt" merge-base --is-ancestor "$expected_oid" "$original_head" && \
-     ! restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid"; then
-    clear_restack_push_authorization "$wt"
+     ! restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid" "$original_head"; then
     worktree_message restack-remote-uncontained "$remote/$branch" "Error: Remote '$remote/$branch' points at $expected_oid, which is not contained in local branch '$branch'." >&2
-    echo "Fetch and rebase/merge '$remote/$branch' before using create --reuse/--restack." >&2
+    restack_recovery_hint "$wt" "$remote" "$branch" "$expected_oid"
     return 1
   fi
 
@@ -963,8 +1167,8 @@ $local_changes"
 # Sets LEASE_EXPECTED_OID and REPUBLISH_REWRITE for the push arm. An empty
 # OID requires an absent remote branch. Exact change comparison permits recovery
 # after a bare rebase without accepting work the local branch lacks.
-remote_ref_lease_oid() {
-  local wt="$1" remote="$2" branch="$3"
+remote_ref_lease_oid() { # WT REMOTE BRANCH [FETCH_ROOT]
+  local wt="$1" remote="$2" branch="$3" fetch_root="${4:-$1}"
   local remote_head_ref="refs/heads/$branch"
   local remote_tracking_ref="refs/remotes/$remote/$branch"
   local expected_oid=""
@@ -978,7 +1182,7 @@ remote_ref_lease_oid() {
 
   if [[ -z "$expected_oid" && "$remote" != "origin" ]]; then
     fetch_err="$(mktemp "${TMPDIR:-/tmp}/worktree-lease-fetch.XXXXXX")"
-    if git_with_github_https_auth -C "$wt" fetch "$remote" "+${remote_head_ref}:${remote_tracking_ref}" >/dev/null 2>"$fetch_err"; then
+    if git_with_github_https_auth -C "$fetch_root" fetch "$remote" "+${remote_head_ref}:${remote_tracking_ref}" >/dev/null 2>"$fetch_err"; then
       expected_oid="$(git -C "$wt" show-ref --verify --hash "$remote_tracking_ref" 2>/dev/null || true)"
     else
       fetch_status=$?
@@ -1008,8 +1212,7 @@ remote_ref_lease_oid() {
       REPUBLISH_REWRITE=true
     else
       worktree_message push-remote-uncontained "$remote/$branch" "Error: Remote '$remote/$branch' points at $expected_oid, which is not contained in local branch '$branch'." >&2
-      echo "Fetch and integrate '$remote/$branch' before retrying worktree push." >&2
-      echo "For a base rewrite, use worktree create <ID> --restack or worktree create <ID> --reuse, then worktree push." >&2
+      restack_recovery_hint "$wt" "$remote" "$branch" "$expected_oid"
       return 1
     fi
   fi
@@ -1105,10 +1308,10 @@ push_trace_hook_rejected() { # TRACE_FILE
 # managed callers consume the new classification.
 send_push_transport() (
   local output="" trace="" status=0
-  local -a machine=() checkpoint=()
-  if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+  local -a machine=() ref_only=()
+  if [[ -n "$PUSH_CHECKPOINT_REF" || "$PUSH_NUMBERED_PR" == true || "$PUSH_QUEUE_CANDIDATE" == true ]]; then
     # A repository's tag and submodule settings must not widen the send.
-    checkpoint=(--no-follow-tags --recurse-submodules=no)
+    ref_only=(--no-follow-tags --recurse-submodules=no)
   fi
   if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
     machine=(--porcelain)
@@ -1121,13 +1324,15 @@ send_push_transport() (
   output="$(
     LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push \
       ${machine[@]+"${machine[@]}"} ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} \
-      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${checkpoint[@]+"${checkpoint[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
+      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${ref_only[@]+"${ref_only[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
   )" || status=$?
   [[ "$status" != 0 ]] || return 0
   if [[ -n "$PUSH_TO_BASE" ]] && push_output_lease_rejected "$output" base; then
     worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
   elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
     worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
+  elif [[ -n "$PUSH_CHECKPOINT_LEASE" ]] && push_output_lease_rejected "$output"; then
+    worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The save ref does not hold the commit last confirmed there: it is absent or names another commit." >&2
   elif [[ -n "$PUSH_CHECKPOINT_REF" ]] && push_output_lease_rejected "$output"; then
     worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The recovery checkpoint already names a different commit." >&2
   elif push_output_lease_rejected "$output"; then
@@ -1439,13 +1644,50 @@ append_rebase_hop() {
   printf '%s\n%s\n' "$RESTACK_HOP_MARK" "$map_lines" >>"$REBASE_HOP_FILE"
 }
 
+# The hop for a clean restack that replays no branch commit, printed as map
+# lines, when the map's last hop dropped the branch's tip; nothing otherwise.
+# An all-dropped hop names no commit it landed on, so orch binds that landing
+# from the branch reflog, which holds only while the drop is the branch's
+# latest move. This hop maps the move's start to the new head and drops the
+# same commits again, so the dropped tip stays the source orch walks back to,
+# and a hop carried here ends at the next move's start and carries on. The
+# start is taken as the drop's landing unproved: no supported route moves the
+# branch between the two without ending the carry, since a commit leaves a
+# range to map and a push consumes the hop.
+carried_drop_hop() {
+  local wt="$1" start="$2" map_file="" head="" line="" new="" hop="" dropped=""
+  map_file="$(restack_rebase_map_file "$wt")" || return 1
+  [[ -e "$map_file" ]] || return 0
+  head="$(git -C "$wt" rev-parse --verify HEAD)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "$RESTACK_HOP_MARK") hop="" ;;
+      "rebase-map: "*) hop="$hop$line"$'\n' ;;
+    esac
+  done <"$map_file" || return 1
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    new="${line##* }"
+    case "$new" in
+      dropped) dropped="$dropped$line"$'\n' ;;
+      "$start") ;;
+      *) return 0 ;;
+    esac
+  done <<<"$hop"
+  [[ "${hop%$'\n'}" == *" dropped" ]] || return 0
+  printf 'rebase-map: %s %s\n%s' "$start" "$head" "$dropped"
+}
+
 # A completed guarded restack rewrote the same branch commits a push
-# auto-rebase rewrites, so it reports the same map from the same emitter.
-# `baseOid` is the new base, so `baseOid..originalHead` holds exactly the
-# branch's own commits as they stood before the rewrite — the set the push
-# path snapshots as `origin/<default>..HEAD` — and `baseOid..HEAD` holds them
-# after it. Both keys are read here because
-# finalize_pending_restack_authorization unsets them.
+# auto-rebase rewrites, so it reports their map from the push path's emitter.
+# A restack that replays no branch commit can instead carry an earlier hop
+# that dropped the branch's tip, which the push path never builds;
+# `carried_drop_hop` alone decides whether there is one. `baseOid` is the
+# new base, so `baseOid..originalHead` holds exactly the branch's own commits
+# as they stood before the rewrite — the set the push path snapshots as
+# `origin/<default>..HEAD` — and `baseOid..HEAD` holds them after it. Both
+# keys are read here because finalize_pending_restack_authorization unsets
+# them.
 #
 # The map goes to stderr, not stdout: `create --reuse/--restack` hands its
 # caller the worktree path on stdout and a map printed there would be read as
@@ -1464,7 +1706,8 @@ emit_restack_rebase_map() {
      [[ -z "$base_oid" || -z "$original_head" ]] || \
      ! pre_list="$(git -C "$wt" log --reverse --format='%H %s' "$base_oid..$original_head")" || \
      ! post_list="$(git -C "$wt" log --reverse --format='%H %s' "$base_oid..HEAD")" || \
-     ! map_lines="$(emit_rebase_map "$pre_list" "$post_list")"; then
+     ! map_lines="$(emit_rebase_map "$pre_list" "$post_list")" || \
+     { [[ -z "$pre_list" ]] && ! map_lines="$(carried_drop_hop "$wt" "$original_head")"; }; then
     restack_map_refusal "$wt" restack-map-unreadable "$wt" \
       "Error: Could not map the restacked commits of $wt from its recorded base and original head; no rebase map was reported and no rewritten push was authorized."
     return 1
@@ -1485,7 +1728,8 @@ caller_exported() { # NAME — 0 when the caller exported NAME
   [[ $'\n'"$CALLER_ENV_NAMES"$'\n' == *$'\n'"$1"$'\n'* ]]
 }
 
-# The keys the main checkout's tracked settings files exported, one per line.
+# The keys from user defaults and the main checkout's tracked settings,
+# one per line.
 # Git hands this environment to its hooks, whose settings resolvers read an
 # exported key ahead of the pushed tree's own settings. A layer is told by the
 # names it assigns, never by value: the caller's exports, and any key an
@@ -1494,10 +1738,15 @@ caller_exported() { # NAME — 0 when the caller exported NAME
 # every key the caller did not export.
 committed_settings_keys() (
   name="" file="" rc=0 private="" tracked="" untracked=()
+  _kendex_user_file=""
+  kendex_user_settings_file _kendex_user_file
   kendex_private_env_file private "$PROJECT_ROOT" || exit 1
   while IFS= read -r name; do
     caller_exported "$name" || unset "$name"
   done < <(compgen -e)
+  if [[ -n "$_kendex_user_file" ]]; then
+    kendex_load_settings_file "$_kendex_user_file" -- "${WORKTREE_SETTINGS_NAMES[@]}" || exit 1
+  fi
   for file in kendex.settings.toml .kendex/settings.toml; do
     rc=0
     git -C "$PROJECT_ROOT" ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || rc=$?
@@ -1550,13 +1799,17 @@ parse_push_args() {
   PUSH_SET_UPSTREAM=""
   PUSH_AUTO_REBASE=true
   PUSH_PRESERVE_HEAD=false
+  PUSH_NUMBERED_PR=false
   PUSH_PREPARE_BASE=false
   PUSH_MESSAGE_FILE=""
   PUSH_TO_BASE=""
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
+  PUSH_QUEUE_CANDIDATE=false
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
+  PUSH_CHECKPOINT_SAVE=""
+  PUSH_CHECKPOINT_LEASE=""
   PUSH_ATTEMPT_FILE=""
   local arg_seen=false LC_ALL=C
   while [[ $# -gt 0 ]]; do
@@ -1564,6 +1817,7 @@ parse_push_args() {
       -u|--set-upstream) PUSH_SET_UPSTREAM="-u"; shift ;;
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
       --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
+      --numbered-pr) PUSH_NUMBERED_PR=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
       --record-attempt)
         if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_ATTEMPT_FILE" ]]; then
@@ -1571,25 +1825,37 @@ parse_push_args() {
           return 1
         fi
         PUSH_ATTEMPT_FILE="$2"; shift 2 ;;
-      --publish-candidate)
+      --publish-candidate|--publish-queue-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-candidate-identities "${2:-missing}" "Pass complete head and base commit identities once for candidate publication." >&2
           return 1
         fi
         PUSH_CANDIDATE_HEAD="$2"
         PUSH_CANDIDATE_BASE="$3"
+        if [[ "$1" == --publish-queue-candidate ]]; then PUSH_QUEUE_CANDIDATE=true; fi
         shift 3 ;;
       --checkpoint-ref)
-        if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 ||
-              ! "$2" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-review-[a-z0-9][a-z0-9._-]*$ ||
+        # A ref of both shapes takes the review checkpoint's create-only contract.
+        if [[ "${2:-}" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-review-[a-z0-9][a-z0-9._-]*$ ]]; then
+          PUSH_CHECKPOINT_SAVE=false
+        elif [[ "${2:-}" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-save-[a-z0-9][a-z0-9._-]*$ ]]; then
+          PUSH_CHECKPOINT_SAVE=true
+        fi
+        if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 || -z "$PUSH_CHECKPOINT_SAVE" ||
               ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
            ! git check-ref-format "$2"; then
-          worktree_message push-checkpoint-identity "${2:-missing}" "Pass one review recovery ref and a complete commit identity." >&2
+          worktree_message push-checkpoint-identity "${2:-missing}" "Pass one review or save recovery ref and a complete commit identity." >&2
           return 1
         fi
         PUSH_CHECKPOINT_REF="$2"
         PUSH_CHECKPOINT_HEAD="$3"
         shift 3 ;;
+      --checkpoint-lease)
+        if [[ -n "$PUSH_CHECKPOINT_LEASE" || $# -lt 2 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          worktree_message push-checkpoint-lease "${2:-missing}" "Pass one complete commit identity the save ref last held." >&2
+          return 1
+        fi
+        PUSH_CHECKPOINT_LEASE="$2"; shift 2 ;;
       --message-file)
         if [[ $# -lt 2 || -z "$2" ]]; then
           worktree_message push-message-file missing "Pass a commit message file for base preparation." >&2
@@ -1640,6 +1906,10 @@ parse_push_args() {
     fi
     PUSH_AUTO_REBASE=false
   fi
+  if [[ -n "$PUSH_CHECKPOINT_LEASE" && "$PUSH_CHECKPOINT_SAVE" != true ]]; then
+    worktree_message push-checkpoint-options "${PUSH_CHECKPOINT_REF:-missing}" "Only a save checkpoint ref takes --checkpoint-lease." >&2
+    return 1
+  fi
   if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
     if [[ "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" || -n "$PUSH_CANDIDATE_HEAD" ||
           "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ]]; then
@@ -1650,6 +1920,10 @@ parse_push_args() {
   fi
   if [[ -n "$PUSH_CANDIDATE_HEAD" && ( "$PUSH_AUTO_REBASE" != true || "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ) ]]; then
     worktree_message push-candidate-options "$PUSH_ARG" "Candidate publication cannot combine with no-rebase or base delivery." >&2
+    return 1
+  fi
+  if [[ "$PUSH_QUEUE_CANDIDATE" == true && -z "$PUSH_ATTEMPT_FILE" ]]; then
+    worktree_message push-queue-candidate-options "$PUSH_ARG" "Queue candidate publication requires --record-attempt." >&2
     return 1
   fi
   if [[ -n "$PUSH_MESSAGE_FILE" && "$PUSH_PREPARE_BASE" != true ]]; then
@@ -1694,9 +1968,19 @@ check_shared_publication() ( # CALLBACK WT HEAD REF REPOSITORIES [PREPARED_BASE]
   fi
   request="$(jq -cn --arg worktree "$2" --arg head "$3" --arg ref "$4" \
     --arg repositories "$5" --arg base "${6:-}" --arg destination "$destination" \
+    --argjson numbered_pr "$PUSH_NUMBERED_PR" \
     '{op:"record-push",mode:"check-shared",worktree:$worktree,send:{head:$head,ref:$ref,
       repositories:($repositories | split("\n")),destination:$destination,
-      transport:(if $base == "" then {kind:"branch"} else {kind:"prepared-base",base:$base} end)}}')" || return 1
+      transport:(if $base == "" then {kind:"branch"} else {kind:"prepared-base",base:$base} end)}}
+      | if $numbered_pr then .send.numbered_pr = true else . end')" || return 1
+  if [[ "$PUSH_NUMBERED_PR" == true ]]; then
+    local publisher=""
+    if ! publisher="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>/dev/null)" ||
+       ! github_scope_host "${publisher%%/*}"; then
+      worktree_message push-shared-evidence-unread "$4" "Could not bind the publisher's GitHub host for the numbered pull request." >&2
+      return 1
+    fi
+  fi
   if [[ -n "${ORCH_RUNTIME_BINARY:-}" ]] &&
     answer="$("$ORCH_RUNTIME_BINARY" --state-dir "$state" ${flags[@]+"${flags[@]}"} \
       op --file "$item_file" --request-json "$request")" &&
@@ -1813,30 +2097,36 @@ shared_destination_matches() { # WT PUSH_URLS FETCH_ORIGIN REF
   done <<<"$effective"
 }
 
-push_transport_config() { # CHECKOUT
+push_transport_config() { # CHECKOUT REMOTE
   local status=0
   # These settings select the network route or its peer independently of
   # the effective URL. Hash Git's NUL-delimited values without printing them.
   git -C "$1" config --includes --null --get-regexp \
-    '^(core\.(gitproxy|sshcommand)|ssh\.variant|remote\.origin\.proxy|http\.(.*\.)?(proxy|curloptresolve|followredirects|sslverify|sslcainfo|sslcapath|pinnedpubkey|extraheader))$' ||
+    '^(core\.(gitproxy|sshcommand)|ssh\.variant|http\.(.*\.)?(proxy|curloptresolve|followredirects|sslverify|sslcainfo|sslcapath|pinnedpubkey|extraheader))$' ||
     status=$?
+  [[ "$status" == 0 || "$status" == 1 ]] || return 1
+  status=0
+  git -C "$1" config --includes --null --get-all "remote.$2.proxy" || status=$?
   [[ "$status" == 0 || "$status" == 1 ]]
 }
 
-trusted_push_transport_matches() { # WT REF MODE
-  local status=0 trusted="" effective=""
-  # Unlike an origin URL, the remote's helper and receive-pack overrides
+trusted_push_transport_matches() { # WT REF MODE REMOTE
+  local status=0 trusted="" effective="" option=""
+  # Unlike a remote URL, its helper and receive-pack overrides
   # have no counterpart in push-read-trusted's direct endpoint transport.
   # https://github.com/git/git/blob/v2.56.1/transport.c
-  git -C "$1" config --includes --get-regexp '^remote\.origin\.(vcs|receivepack)$' >/dev/null ||
-    status=$?
-  if [[ "$status" == 0 ]]; then
-    worktree_message "push-$3-transport-untrusted" "$2" "Origin configures a custom transport helper or receive-pack command." >&2
-    return 1
-  fi
+  for option in vcs receivepack; do
+    status=0
+    git -C "$1" config --includes --get-all "remote.$4.$option" >/dev/null || status=$?
+    if [[ "$status" == 0 ]]; then
+      worktree_message "push-$3-transport-untrusted" "$2" "The selected remote configures a custom transport helper or receive-pack command." >&2
+      return 1
+    fi
+    [[ "$status" == 1 ]] || break
+  done
   if [[ "$status" != 1 ]] ||
-     ! trusted="$(push_transport_config "$PROJECT_ROOT" | git hash-object --stdin)" ||
-     ! effective="$(push_transport_config "$1" | git hash-object --stdin)"; then
+     ! trusted="$(push_transport_config "$PROJECT_ROOT" "$4" | git hash-object --stdin)" ||
+     ! effective="$(push_transport_config "$1" "$4" | git hash-object --stdin)"; then
     worktree_message "push-$3-transport-unread" "$2" "Could not read both checkouts' Git transport settings." >&2
     return 1
   fi
@@ -1846,27 +2136,70 @@ trusted_push_transport_matches() { # WT REF MODE
   fi
 }
 
-trusted_push_urls() { # WT REF MODE
-  local wt="" trusted="" effective="" trusted_identities="" effective_identities=""
+trusted_push_urls() { # WT REF MODE [REMOTE]
+  local wt="" trusted="" effective="" trusted_identities="" effective_identities="" remote="${4:-origin}"
   if ! wt="$(canonical_existing_dir "$1")" ||
-     ! trusted="$(push_urls "$PROJECT_ROOT" origin)" ||
-     ! effective="$(push_urls "$wt" origin)"; then
-    worktree_message "push-$3-destination-unread" "$2" "Could not resolve origin's push destinations in both checkouts." >&2
+     ! trusted="$(push_urls "$PROJECT_ROOT" "$remote")" ||
+     ! effective="$(push_urls "$wt" "$remote")"; then
+    worktree_message "push-$3-destination-unread" "$2" "Could not resolve the selected remote's push destinations in both checkouts." >&2
     return 1
   fi
-  trusted_push_transport_matches "$wt" "$2" "$3" || return 1
+  trusted_push_transport_matches "$wt" "$2" "$3" "$remote" || return 1
   # Verify local destinations even when both URLs have the same spelling.
   # Retain the owning checkout's spelling for push-read-trusted.
   if ! trusted_identities="$(push_destination_identities "$PROJECT_ROOT" "$trusted" "$2")" ||
      ! effective_identities="$(push_destination_identities "$wt" "$effective" "$2")"; then
-    worktree_message "push-$3-destination-unread" "$2" "Could not read the local origin push repository." >&2
+    worktree_message "push-$3-destination-unread" "$2" "Could not read the selected local push repository." >&2
     return 1
   fi
   if [[ "$trusted_identities" != "$effective_identities" ]]; then
-    worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
+    worktree_message push-target-mismatch "$2" "The item checkout's push destinations differ from the common checkout's trusted destinations for the selected remote." >&2
     return 1
   fi
   printf '%s\n' "$trusted"
+}
+
+github_push_destination_identity() { # CHECKOUT EFFECTIVE_URL
+  local effective_url="$2" endpoint="${2#*://}" identity="" host=""
+  checkpoint_url_is_public "$effective_url" || return 1
+  endpoint="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${endpoint%%/*}")" || return 1
+  # The forge parser drops the port. Only the standard HTTPS and SSH ports
+  # can stand for the same GitHub repository through this comparison.
+  case "$effective_url" in
+    https://*)
+      endpoint="${endpoint%:443}"
+      [[ "$endpoint" != *:* && "$endpoint" != ssh.github.com ]] || return 1 ;;
+    ssh://*)
+      [[ "$endpoint" != *:* || "$endpoint" == *:22 || "$endpoint" == git@ssh.github.com:443 ]] || return 1 ;;
+  esac
+  identity="$(git() { printf '%s\n' "$effective_url"; }; kendex_github_origin_candidate "$1" effective 2>/dev/null)" || return 1
+  host="${identity%%/*}"
+  kendex_github_cloud_host "$host" || github_enterprise_selected "$host" >/dev/null 2>&1 || return 1
+  LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$identity"
+}
+
+check_queue_candidate_destination() { # WT REF PUSH_URLS
+  local origin="" status=0 url="" origin_identity="" push_identity=""
+  if origin="$(remote_urls "$PROJECT_ROOT" origin)"; then
+    shared_destination_matches "$1" "$3" "$origin" "$2" || status=$?
+  else
+    status=2
+  fi
+  if [[ "$status" == 1 ]] && origin_identity="$(github_push_destination_identity "$PROJECT_ROOT" "$origin")"; then
+    status=0
+    while IFS= read -r url; do
+      if ! push_identity="$(github_push_destination_identity "$1" "$url")" || [[ "$push_identity" != "$origin_identity" ]]; then
+        status=1
+        break
+      fi
+    done <<<"$3"
+  fi
+  case "$status" in
+    0) return 0 ;;
+    1) worktree_message push-queue-candidate-destination-mismatch "$2" "Queue candidate publication must send to the repository that supplied the fetched base." >&2 ;;
+    *) worktree_message push-queue-candidate-origin-unread "$2" "Could not bind the candidate's push destination to the origin fetch repository." >&2 ;;
+  esac
+  return 1
 }
 
 push_remote() { # WT PREFERRED
@@ -2128,6 +2461,7 @@ fetch_ownership_remote() {
 # arrays scanned linearly; it stays tiny (one entry per reachable remote).
 OWNERSHIP_REMOTE_HEAD_NAMES=()
 OWNERSHIP_REMOTE_HEAD_REFS=()
+OWNERSHIP_REMOTE_HEADS_COMPLETE=false
 
 ownership_heads_for_remote() {
   local remote="$1" i
@@ -2142,14 +2476,16 @@ ownership_heads_for_remote() {
 
 discover_ownership_remote_heads() {
   local remotes=()
-  local remote="" output="" have_origin=false i
+  local remote="" output="" configured_remotes="" have_origin=false complete=true i
+  OWNERSHIP_REMOTE_HEADS_COMPLETE=false
+  configured_remotes="$(git -C "$PROJECT_ROOT" remote)" || complete=false
   while IFS= read -r remote; do
     [[ -n "$remote" ]] || continue
     remotes+=("$remote")
     if [[ "$remote" == "origin" ]]; then
       have_origin=true
     fi
-  done < <(git -C "$PROJECT_ROOT" remote)
+  done <<<"$configured_remotes"
   if [[ "$have_origin" != true ]]; then
     worktree_message origin-required "origin" "Error: Remote 'origin' is required for authoritative worktree ownership discovery." >&2
     return 1
@@ -2165,18 +2501,19 @@ discover_ownership_remote_heads() {
         [[ -n "$output" ]] && sed 's/^/  /' <<<"$output" >&2
         return 1
       fi
-      # An unreachable secondary remote cannot receive another session's
-      # pushes, so skipping it cannot hide active ownership; only origin is
-      # authoritative for initial-work claims.
+      # Initial-work claims use origin as their authority. Guarded reuse's
+      # local fast-forward needs the branch tips from every remote.
       worktree_message remote-unreachable "$remote" "warning: skipping unreachable remote '$remote' for ownership discovery" >&2
+      complete=false
       continue
     fi
     OWNERSHIP_REMOTE_HEAD_NAMES+=("$remote")
     OWNERSHIP_REMOTE_HEAD_REFS+=("$output")
   done
+  OWNERSHIP_REMOTE_HEADS_COMPLETE="$complete"
 }
 
-# Explicit owner reuse requires a fresh origin before rebasing.
+# Explicit owner reuse requires a fresh origin before checking the base.
 fetch_origin() {
   fetch_ownership_remote origin
 }
@@ -2291,11 +2628,9 @@ hand_back_unrebased() { # SENTENCE RESTACK_FLAGS [CONFLICT_FILES]
   exit "$REUSE_UNREBASED_EXIT"
 }
 
-# Every reuse exit that hands the tree back without a conflict. Under
-# --keep-on-conflict exit 0 means the head contains the base, so a caller
-# reading the exit alone never takes a kept tree for a rebased one. A merged
-# branch owes no restack and stays 0, and so does a tree --keep-published
-# kept at its published head.
+# Every reuse exit that reaches the base check. A pending restack refuses
+# earlier because its temporary HEAD can already contain the base. Merged
+# branches and trees kept at their published head also exit 0.
 report_reused_worktree() {
   local branch=""
   if [[ "$KEEP_ON_CONFLICT" == true && -z "$REUSE_MERGED_COMMIT" && "$REUSE_KEPT_PUBLISHED" != true ]]; then
@@ -2318,6 +2653,26 @@ report_reused_worktree() {
     printf 'restack-base: %s\n' "$REUSE_BASE_OID" >&2
   fi
   exit 0
+}
+
+fast_forward_reused_worktree() { # TARGET_REF TARGET_OID
+  local ref="$1" tip="$2" output=""
+  if ! output="$(without_committed_settings git -C "$WT_PATH" merge --ff-only "$tip" 2>&1)"; then
+    worktree_message reuse-fast-forward-failed "$ref" "Error: Could not fast-forward '$CURRENT_BRANCH' in $WT_PATH to $tip:" >&2
+    sed 's/^/  git: /' <<<"$output" >&2
+    return 1
+  fi
+  worktree_message reuse-fast-forward "$ref" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $tip." >&2
+}
+
+published_tips_in_base() {
+  local branch="$1" base="$2" remote="" tip=""
+  [[ "$OWNERSHIP_REMOTE_HEADS_COMPLETE" == true ]] || return 1
+  for remote in "${OWNERSHIP_REMOTE_HEAD_NAMES[@]}"; do
+    if tip="$(remote_branch_oid_discovered "$remote" "$branch")" && ! tip_in_base "$tip" "$base"; then
+      return 1
+    fi
+  done
 }
 
 recorded_worktree_issue() { # WT
@@ -2830,16 +3185,20 @@ open_pr_for_branch() {
 # is an unavailable or unreadable lookup. 1 and 2 leave a one-line reason
 # in GITHUB_ANSWER. Exit 0 alone authorizes a delete.
 #
-# A caller supplying a checkout tip asks about its branch on the same
-# repository. Only the branch-ref lookup recognizes fork inspection names.
-merged_pr_for_branch() { # BRANCH [CHECKOUT_TIP]
-  local branch="$1" checkout_tip="${2:-}" tip="${2:-}"
+# The hosted checkout's fallback uses only same-repository PRs.
+# A branch lookup can also resolve a fork inspection name.
+merged_pr_for_branch() { # BRANCH [TIP [same-repository]]
+  local branch="$1" tip="${2:-}" scope="${3:-}"
   local rows="" err_file="" detail="" oid="" number="" seen="" rc=0 origin_status=0
   github_ownership_repo || origin_status=$?
   case "$origin_status" in
     1) GITHUB_ANSWER='origin has no selected GitHub repository'; return 1 ;;
     2) GITHUB_ANSWER="$GITHUB_ORIGIN_ERROR"; return 2 ;;
   esac
+  if ! resolve_default_branch optional; then
+    GITHUB_ANSWER='could not resolve the base branch from GitHub or origin/HEAD'
+    return 2
+  fi
   [[ -n "$branch" ]] || { GITHUB_ANSWER='no branch to look up'; return 2; }
   if ! command -v gh >/dev/null 2>&1; then
     GITHUB_ANSWER='gh is not installed'
@@ -2855,7 +3214,7 @@ merged_pr_for_branch() { # BRANCH [CHECKOUT_TIP]
   # A fork inspection branch is named fork-pr-<n> (see resolve_pr_head), and
   # GitHub files that PR under the contributor's head name, so a --head query
   # can never find it. The number in the name is the lookup key instead.
-  if [[ -z "$checkout_tip" && "$branch" =~ ^fork-pr-([0-9]+)$ ]]; then
+  if [[ "$scope" != same-repository && "$branch" =~ ^fork-pr-([0-9]+)$ ]]; then
     merged_fork_pr_at_tip "${BASH_REMATCH[1]}" "$tip"
     return $?
   fi
@@ -4323,6 +4682,15 @@ guard_new_target_path() {
 }
 
 case "${1:-}" in
+  recover-park)
+    if [[ $# -ne 3 || -z "$2" ]]; then
+      print_recover_park_help >&2
+      exit 1
+    fi
+    WT_PATH="$(resolve_restack_worktree "$2")" || exit 1
+    recover_park "$WT_PATH" "$3"
+    ;;
+
   restack)
     ACTION="${2:-}"
     REPORT_DISPOSITION=false
@@ -4613,6 +4981,11 @@ case "${1:-}" in
       reuse_respects_session_lease "$WT_PATH" "$(issue_session_owner "$ISSUE")" \
         || exit "$ACTIVE_WORK_EXIT"
 
+      if [[ "$KEEP_ON_CONFLICT" == true && "$(restack_state_get "$WT_PATH" pending)" == true ]]; then
+        worktree_message restack-state "path=$WT_PATH reason=pending-restack" >&2
+        hand_back_unrebased "$WT_PATH has a pending restack record. If Git is paused, resolve and stage conflicts before running '$0 restack continue $ISSUE'. If Git has ended the operation, save any detached tip on a recovery branch and check that the recorded branch still points to its pre-restack commit before running '$0 restack abort $ISSUE'. Bring saved resolutions into the item branch before relaunching." ""
+      fi
+
       REUSE_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
       if [[ "$REUSE_CHECKOUT_MODE" != claim && ( "$RESTACK" == true || "$REPLAY" == true ) ]]; then
         require_clean_restack "$WT_PATH" || exit 1
@@ -4632,6 +5005,9 @@ case "${1:-}" in
       REUSE_STATUS="" REUSE_MERGED_COMMIT="" REUSE_BASE_OID="" REUSE_KEPT_PUBLISHED=false
       REUSE_STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$WT_PATH" status --porcelain 2>/dev/null)" || { worktree_message reuse-status-failed "$WT_PATH" "Error: could not read the worktree state before reusing $WT_PATH." >&2; exit 1; }
       if [[ "$REUSE" == true && "$RESTACK" != true && "$REPLAY" != true && -n "$REUSE_STATUS" ]]; then
+        if [[ "$KEEP_ON_CONFLICT" == true && "$REUSE_CHECKOUT_MODE" != claim ]]; then
+          fetch_origin || exit 1
+        fi
         if [[ "$REUSE_CHECKOUT_MODE" == claim || -n "${WORKTREE_SETUP_CMD:-}" ]]; then
           setup_app_worktree "$WT_PATH" true true || exit 1
         fi
@@ -4669,12 +5045,7 @@ case "${1:-}" in
         if [[ -n "$REUSE_EXPECTED_OID" && -z "$REUSE_STATUS" ]] \
           && [[ "$(git -C "$WT_PATH" rev-parse HEAD)" != "$REUSE_EXPECTED_OID" ]] \
           && git -C "$WT_PATH" merge-base --is-ancestor HEAD "$REUSE_EXPECTED_OID" 2>/dev/null; then
-          if ! REUSE_FF_OUTPUT="$(without_committed_settings git -C "$WT_PATH" merge --ff-only "$REUSE_EXPECTED_OID" 2>&1)"; then
-            worktree_message reuse-fast-forward-failed "$REUSE_REMOTE/$CURRENT_BRANCH" "Error: Could not fast-forward '$CURRENT_BRANCH' in $WT_PATH to $REUSE_EXPECTED_OID:" >&2
-            sed 's/^/  git: /' <<<"$REUSE_FF_OUTPUT" >&2
-            exit 1
-          fi
-          worktree_message reuse-fast-forward "$REUSE_REMOTE/$CURRENT_BRANCH" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $REUSE_EXPECTED_OID." >&2
+          fast_forward_reused_worktree "$REUSE_REMOTE/$CURRENT_BRANCH" "$REUSE_EXPECTED_OID" || exit 1
         fi
         REUSE_BASE_OID="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH^{commit}")" || exit 1
         # Read with its status checked: an unread head compared with an
@@ -4686,6 +5057,17 @@ case "${1:-}" in
         fi
         if git -C "$WT_PATH" merge-base --is-ancestor "$REUSE_BASE_OID" HEAD; then
           : # origin/$DEFAULT_BRANCH already contained — nothing to rebase
+        elif [[ "$KEEP_ON_CONFLICT" == true && -z "$REUSE_STATUS" ]] &&
+          tip_in_base "$REUSE_HEAD_OID" "$REUSE_BASE_OID" &&
+          ownership_heads_for_remote "$REUSE_REMOTE" >/dev/null &&
+          published_tips_in_base "$CURRENT_BRANCH" "$REUSE_BASE_OID"; then
+          # There are no item commits to rewrite, including on a remote.
+          # Advance the local tree without creating a restack record.
+          if ! unshadow_tracked_symlink_paths "$WT_PATH" restore ||
+             ! fast_forward_reused_worktree "origin/$DEFAULT_BRANCH" "$REUSE_BASE_OID"; then
+            restore_unshadowed_worktree_setup "$WT_PATH"
+            exit 1
+          fi
         elif merged_branch_commit "$CURRENT_BRANCH"; then
           REUSE_MERGED_COMMIT="$GITHUB_ANSWER"
           # The work landed. A squash merge rewrites the branch into a fresh
@@ -5194,7 +5576,7 @@ case "${1:-}" in
           ;;
       esac
     done
-    if [[ -z "$ARG" ]]; then
+    if [[ -z "$ARG" && ( -z "$REMOVE_RECOVER_MAIL" || "$REMOVE_KEEP_BRANCH" == true ) ]]; then
       worktree_message remove-target-required "target" "Error: remove requires an issue ID or path" >&2
       exit 1
     fi
@@ -5203,6 +5585,11 @@ case "${1:-}" in
     # the folder. The overseer's close of the lane removes it.
     if [[ "${AGENT_RUNTIME_CONFINED:-}" == "1" ]]; then
       echo "worktree-remove: left cause=confined owner=overseer"
+      exit 0
+    fi
+    if [[ -z "$ARG" ]]; then
+      lane_mail_recover "$REMOVE_RECOVER_MAIL" || exit 1
+      worktree_message lane-mail-recovered "$REMOVE_RECOVER_MAIL"
       exit 0
     fi
     # A path-addressed close-out gets its issue from the private Git record,
@@ -5606,7 +5993,22 @@ case "${1:-}" in
     ;;
 
   merged)
-    if [[ "${2:-}" == --checkout ]]; then
+    if [[ "${2:-}" == --branch ]]; then
+      if [[ $# -ne 5 || "${4:-}" != --tip || ! "${5:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+         ! git check-ref-format "refs/heads/${3:-}"; then
+        worktree_message merge-unverified "${3:-}" "Expected merged --branch BRANCH --tip FULL_OID." >&2
+        exit 2
+      fi
+      MERGED_BRANCH="$3"
+      MERGED_TIP="$5"
+      MERGED_RC=0
+      merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" || MERGED_RC=$?
+      case "$MERGED_RC" in
+        0) printf '%s\n' "$MERGED_TIP"; exit 0 ;;
+        1) worktree_message unmerged "$MERGED_BRANCH" "$GITHUB_ANSWER" >&2; exit 1 ;;
+        *) worktree_message merge-unverified "$MERGED_BRANCH" "$GITHUB_ANSWER" >&2; exit 2 ;;
+      esac
+    elif [[ "${2:-}" == --checkout ]]; then
       if [[ $# -ne 3 ]] || ! require_non_main_project_worktree "${3:-}" "check its landing"; then
         exit 2
       fi
@@ -5617,7 +6019,7 @@ case "${1:-}" in
          ! git -C "$3" merge-base --is-ancestor "$MERGED_TIP" "refs/remotes/origin/$DEFAULT_BRANCH"; then
         MERGED_BRANCH="$(git -C "$3" branch --show-current)" || exit 1
         [[ -n "$MERGED_BRANCH" ]] || exit 1
-        merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" || exit 1
+        merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" same-repository || exit 1
       fi
       printf '%s\n' "$MERGED_TIP"
       exit 0
@@ -5739,7 +6141,7 @@ case "${1:-}" in
   _orch-checkpoint-transport)
     [[ $# -eq 6 ]] || exit 1
     validate_issue_id "$2" || exit 1
-    release_review_checkpoint "$2" "$3" "$4" "$5" "$6"
+    release_round_checkpoint "$2" "$3" "$4" "$5" "$6"
     ;;
 
   check)
@@ -5844,6 +6246,10 @@ case "${1:-}" in
     AUTO_REBASE="$PUSH_AUTO_REBASE"
     BASE_DELIVERY=false
     [[ "$PUSH_PREPARE_BASE" != true && -z "$PUSH_TO_BASE" ]] || BASE_DELIVERY=true
+    if [[ "$PUSH_NUMBERED_PR" == true && ( -z "$PUSH_SHARED_CHECK" || "$BASE_DELIVERY" == true || -n "$PUSH_CHECKPOINT_REF" ) ]]; then
+      worktree_message push-numbered-pr-options "$ARG" "A numbered pull request send requires a managed branch publication check." >&2
+      exit 1
+    fi
     if [[ -z "$ARG" ]]; then
       WT_PATH="$PWD"
     elif [[ "$ARG" == */* ]]; then
@@ -5889,7 +6295,9 @@ case "${1:-}" in
     if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ]]; then
       REMOTE=origin
     fi
-    REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
+    REMOTE_ROOT="$WT_PATH"
+    if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then REMOTE_ROOT="$PROJECT_ROOT"; fi
+    REMOTE="$(push_remote "$REMOTE_ROOT" "$REMOTE")"
 
     # An earlier rewrite of this branch may have gone without a derivable map
     # and refused. That rewrite stands, and this run would find the base already
@@ -5953,7 +6361,7 @@ case "${1:-}" in
         # Preparation may proceed without an admitted branch head, but only
         # the ordinary lease proof can authorize recovery after its rewrites.
         remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" 2>/dev/null || true
-      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH"; then
+      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" "$REMOTE_ROOT"; then
         PUSH_LEASE=("--force-with-lease=refs/heads/$CURRENT_BRANCH:$LEASE_EXPECTED_OID")
       else
         exit 1
@@ -5985,12 +6393,30 @@ case "${1:-}" in
             exit 1
           fi
         fi
-        base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
-        if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then
+        PUSH_BASE_REF="origin/$DEFAULT_BRANCH"
+        CANDIDATE_BASE_REFUSED=false
+        if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then
+          PUSH_BASE_REF="$(git -C "$WT_PATH" rev-parse --verify "refs/remotes/origin/$DEFAULT_BRANCH")" || exit 1
+          if [[ "$PUSH_BASE_REF" != "$PUSH_CANDIDATE_BASE" ]]; then
+            # Orch's policy and proof read applies only to its declared tip.
+            worktree_message push-queue-candidate-base-moved "origin/$DEFAULT_BRANCH" "The fetched base $PUSH_BASE_REF differs from $PUSH_CANDIDATE_BASE. Read queue policy and proof again before publication." >&2
+            exit 1
+          fi
+          BASE_READING="$(queue_candidate_base_reading "$DEFAULT_BRANCH" "$PUSH_BASE_REF" "$PUSH_CANDIDATE_HEAD")" || BASE_READING=trial-failed
+          case "$BASE_READING" in
+            contained|merges-cleanly|conflicts) ;;
+            behind) CANDIDATE_BASE_REFUSED=true ;;
+            *)
+              worktree_message push-queue-candidate-base-unverified "$BASE_READING" "Could not confirm the candidate merges cleanly with origin/$DEFAULT_BRANCH under its queue policy. Review the base before publication." >&2
+              exit 1 ;;
+          esac
+        else
+          base_reading "$WT_PATH" "$DEFAULT_BRANCH" "$PUSH_BASE_REF"
+        fi
+        if [[ -n "$PUSH_CANDIDATE_HEAD" && "$PUSH_QUEUE_CANDIDATE" != true ]]; then
           CANDIDATE_BASE_NOW="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH")" || exit 1
           if [[ "$CANDIDATE_BASE_NOW" != "$PUSH_CANDIDATE_BASE" || "$BASE_READING" != contained ]]; then
-            worktree_message push-candidate-base-conflict "origin/$DEFAULT_BRANCH" "The fetched base differs from the declared base or is absent from the candidate. Review and validate again before publication." >&2
-            exit 1
+            CANDIDATE_BASE_REFUSED=true
           fi
         elif [[ -n "$PUSH_TO_BASE" ]]; then
           PUSH_BASE_NOW="$(git -C "$WT_PATH" rev-parse "origin/$DEFAULT_BRANCH")" || exit 1
@@ -6001,6 +6427,10 @@ case "${1:-}" in
         elif [[ "$PUSH_PREPARE_BASE" == true && "$BASE_READING" != contained ]]; then
           # Direct delivery has no merge queue to rebuild the integrated tree.
           BASE_READING=needs-rebase
+        fi
+        if [[ "$CANDIDATE_BASE_REFUSED" == true ]]; then
+          worktree_message push-candidate-base-conflict "origin/$DEFAULT_BRANCH" "The fetched base differs from the declared base or is absent from the candidate. Review and validate again before publication." >&2
+          exit 1
         fi
         if [[ "$BASE_READING" == contained ]]; then
           worktree_message rebase-skipped "$CURRENT_BRANCH" "→ origin/$DEFAULT_BRANCH already contained in $CURRENT_BRANCH; skipping rebase" >&2
@@ -6204,15 +6634,24 @@ case "${1:-}" in
       PUSH_TARGET="${PUSH_CHECKPOINT_REF#refs/heads/}"
       PUSH_REF="$PUSH_CHECKPOINT_HEAD:$PUSH_CHECKPOINT_REF"
       # Git treats a matching destination as up to date before testing the
-      # empty lease. A different destination must never be overwritten.
-      PUSH_LEASE=("--force-with-lease=$PUSH_CHECKPOINT_REF:")
+      # lease. A review ref is create-only; a save ref moves only from the
+      # commit its caller last confirmed there, or is created without one.
+      # A different destination must never be overwritten.
+      PUSH_LEASE=("--force-with-lease=$PUSH_CHECKPOINT_REF:$PUSH_CHECKPOINT_LEASE")
     fi
     SEND_REF="refs/heads/$PUSH_TARGET"
     SEND_REPOSITORIES=""
-    if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+    if [[ "$PUSH_NUMBERED_PR" == true ]]; then
+      SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" numbered-pr "$REMOTE")" || exit 1
+    elif [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then
+      SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" queue-candidate "$REMOTE")" || exit 1
+    elif [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" checkpoint)" || exit 1
     elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" preserve)" || exit 1
+    fi
+    if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then
+      check_queue_candidate_destination "$WT_PATH" "$SEND_REF" "$SEND_REPOSITORIES" || exit 1
     fi
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
       SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1

@@ -17,6 +17,9 @@ Commands:
                    worktree, branch, or PR already exists (create --help)
   restack ACTION   Guardedly continue, skip, or abort a tool-created paused
                    restack (restack --help)
+  recover-park ID|PATH SHA
+                   Save and retire a GitHub park commit rebuilt locally
+                   (recover-park --help)
   list             List all worktrees
   remove ID|PATH   Remove a worktree, clean symlinks, prune its branch
                    (remove --help)
@@ -60,8 +63,9 @@ Path arguments and canonicalization:
   worktrees. Codex app-created worktrees are registered git
   worktrees and are accepted even outside WORKTREE_BASE_DIR.
 
-Configuration (loaded lowest to highest: kendex.settings.toml [env], then
-.kendex/settings.toml [env], then .env.local — later wins, and explicit
+Configuration (loaded lowest to highest: user env.toml [env], then
+kendex.settings.toml [env], .kendex/settings.toml [env], and the private env
+file, .env.local by default — later wins, and explicit
 parent environment beats every project file; use .env.local for secrets or
 personal overrides):
   WORKTREE_BASE_DIR           Parent directory for created worktrees. Relative
@@ -188,6 +192,31 @@ Session guard:
   claiming is the calling workflow's job. The lease is a native git worktree
   lock managed by worktree-session-guard (see its --help for the probe,
   release, sweep, and exit-code contract).
+EOF
+}
+
+print_recover_park_help() {
+  worktree_message help recover-park
+  cat <<'EOF'
+Usage: worktree recover-park <ID|/path> <full-park-sha>
+
+Recover a rebuilt park commit when create --restack refuses with
+worktree-restack-remote-uncontained. Pass the full SHA from that refusal.
+The park commit's predecessor must be on the checked-out branch's
+first-parent line or a direct parent of a commit on it. The head must hold
+every path the park commit changed exactly as the park left it: content,
+mode and type. A parked file edited again after its rebuild is refused.
+Origin must be one GitHub repository with no open PR for the branch.
+The github skill is required. Exit 75 means activity or a session lease
+holds the worktree.
+Creating the recovery ref requires a gh credential with contents-write access.
+
+The command saves recovery/<branch>-park-<short-sha> on GitHub, reads it
+back, then retires the original remote branch under a lease on the supplied
+SHA. The local branch stays in place. After success, run create --restack
+and push for the item. A failed retirement can leave the saved branch on
+GitHub. A retry can use the same saved ref when it still points at the park
+commit.
 EOF
 }
 
@@ -364,11 +393,11 @@ Options:
                   clean tree whose branch is an ancestor of its remote
                   branch, whose commits another machine pushed, first
                   fast-forwards to it (worktree-reuse-fast-forward).
-                  A clean tree at its remote branch's head stays there,
-                  unrebased, until the next push rebases it; --restack,
-                  --replay and --keep-on-conflict without --keep-published
-                  rebase it. Any other clean
-                  tree rebases onto origin/<default>. A clean tree also
+                  With plain --reuse, a clean tree at its published head
+                  stays there until the next push rebases it. Plain reuse
+                  rebases other clean trees onto origin/<default>.
+                  --restack and --replay request a rewrite. See
+                  --keep-on-conflict for guarded reuse. A clean tree also
                   refreshes setup. With
                   WORKTREE_SETUP_CMD set, a dirty tree refreshes setup and
                   runs that command before returning, without rebasing. The
@@ -392,27 +421,26 @@ Options:
                   cherry-pick replay with no rebase porcelain, for execution
                   policies that reject 'git rebase'
   --keep-on-conflict
-                  With --reuse, not --restack: when the rebase or replay
-                  conflicts, abort it as --reuse does and hand the tree back
-                  on its pre-rebase head, set up as a completed reuse would
-                  be. A clean tree at its remote branch's head is rebased,
-                  unless --keep-published keeps it.
-                  Every tree --reuse hands back whose head does not contain
-                  origin/<default> (a conflict, uncommitted work, a detached
-                  HEAD) then exits 76: the path on stdout, a
-                  'worktree-reuse-unrebased' notice naming the path and the
-                  cause on stderr, the
-                  conflicting files after it. A merged branch stays exit 0,
-                  so exit 0 means the head contains the base, or with
-                  --keep-published stands at its published head. For a
-                  caller that needs a session in the tree more than a
-                  rebased branch, such as a relaunch; a caller that needs
-                  the base omits it and keeps the failure
+                  Use with --reuse to bring the tree onto origin/<default>.
+                  A clean branch behind the fetched base fast-forwards
+                  locally when every configured remote answers and the
+                  base contains its local tip and all published tips.
+                  Other clean branches rebase when they need the base,
+                  unless --keep-published applies or the branch already
+                  merged. Exit 0 means HEAD contains the base, the branch
+                  already merged, or --keep-published kept the clean tree
+                  at its published head.
+                  Exit 76 returns the path on stdout and a
+                  'worktree-reuse-unrebased' notice with the cause on stderr.
+                  The causes are an aborted rebase or replay after a conflict,
+                  a pending restack, or uncommitted work or detached HEAD
+                  on a head without the base. A failed fetch exits 1.
+                  A caller that needs the base must stop on exit 76.
   --keep-published
-                  With --keep-on-conflict: keep a clean tree at its remote
-                  branch's head on that head, exit 0, with no rebase and no
-                  rebase map, since no merge of that head would consume
-                  the map and remove refuses on one
+                  With --keep-on-conflict: keep a clean tree at its
+                  published head when guarded reuse cannot prove all its
+                  tips are in the fetched base. This kept-head case exits
+                  0 and creates no rebase map. --replay requests a rewrite
   --hosted        The create runs for a hosted lane, on a clone that holds one
                   lane worktree: a new tree lands at
                   ../.worktrees/<checkout-name>/<WORKTREE_HOSTED_NAME> beside
@@ -461,7 +489,9 @@ Rewritten commits:
   A completed --reuse/--restack rebase reports one 'rebase-map: <old-sha>
   <new-sha|dropped>' line per rewritten commit on stderr (stdout is the
   worktree path) and appends the same lines, under a 'rebase-hop:' line of
-  their own, to 'kendex-rebase-map' in the worktree's git dir.
+  their own, to 'kendex-rebase-map' in the worktree's git dir. A restack that
+  replays no branch commit can instead carry an earlier hop that dropped the
+  branch's tip (push --help).
   orch's 'record-push' applies each hop there in order to reconcile
   SHAs recorded before the restack, so restacking twice before pushing carries
   a recorded SHA through both rewrites (push --help). A base the branch already
@@ -481,7 +511,8 @@ EOF
 print_remove_help() {
   worktree_message help remove
   cat <<'EOF'
-Usage: worktree remove [ID|/path] [--keep-branch] [--recover-mail ITEM]
+Usage: worktree remove ID|/path [--keep-branch] [--recover-mail ITEM]
+       worktree remove --recover-mail ITEM
 
 Remove a worktree and delete its local branch when it is safely merged.
 Accepts an issue ID (resolved under the configured worktree base dir, falling
@@ -547,6 +578,8 @@ Lane mailboxes:
   mailbox named in the refusal. It retries the join even after the checkout is
   gone and leaves already joined lines in place. An unsettled mailbox still
   exits non-zero with its location.
+  With no checkout target, the command only retries the held mailbox joins
+  for ITEM. A completed recovery prints worktree-lane-mail-recovered: ITEM.
 EOF
   print_squash_follow_up_help
 }
@@ -604,23 +637,20 @@ or a package manager, so uncommitted work in a worktree is no reason to leave
 its output in place. It previews by default and deletes only with --apply,
 reporting bytes per output path and naming a reason for every path it keeps.
 
-It recognizes Cargo (target/, one prunable unit per profile directory holding a
-.cargo-lock, which is held while that unit is pruned and is the one file left
-behind) and JavaScript (node_modules/ and .next/ beside a package.json and a
-package manager's lock file, each removed whole).
+Cargo output is recognized by the CACHEDIR.TAG Cargo writes in its output
+directory, including a custom CARGO_TARGET_DIR under tmp/. A directory named
+target without that tag is skipped. Each Cargo profile keeps its .cargo-lock,
+which is held while the profile's contents are pruned.
 
-Neither the marker nor the lock file has to sit at the worktree root. Each
-directory carrying a marker is its own root, and a lock file in any enclosing
-directory identifies it, so a workspace that writes its lock once at the root
-has every package under it reclaimed. A manifest with no lock file above it
-anywhere is still refused. The walk that finds these roots descends into neither
-build output nor any dot-prefixed directory, .git among them, follows no symlink
-out of the worktree, and stops at any directory holding a .git entry of its own.
-A submodule or nested checkout is therefore reported and left alone: this
-repository's index tracks it as a gitlink and knows nothing of the files in it,
-so its committed source would read as untracked. A project hidden under a dotted
-directory is left alone for the same reason. Either reclaims less and deletes
-nothing. A repository matching no layout is a reported no-op, not an error.
+For JavaScript, node_modules/ and .next/ are removed whole when a package.json
+sits beside them and a package manager's lock file is there or in an enclosing
+directory. A workspace lock at the root can cover every package under it.
+
+The walk skips build output and directories with dot-prefixed names. It follows
+no symlinks. A submodule or nested checkout is reported and left alone when the
+walk finds its .git entry. A Cargo profile is kept if it contains a nested
+checkout or sits inside one. If the worktree has no recognized output layout,
+the command reports that and makes no changes.
 
 What the live-build refusal is worth depends on whether the output has a lock.
 A Cargo profile is pruned under its own .cargo-lock, held from before the check
@@ -643,7 +673,7 @@ rather than the size of the tree.
 
 It keeps an output path, naming the reason, when the path is a symlink, is not
 a directory, resolves outside the worktree, or has tracked content under it;
-when a Cargo target/ holds no profile lock for it to take; when a unit's name,
+when tagged Cargo output holds no profile lock for it to take; when a unit's name,
 or the name of the package root holding it, carries a control byte the report
 cannot carry, in which case the record names the reason without the path and
 nothing under that root is touched; when the unit was written to
@@ -659,9 +689,8 @@ a round when its disk runs short. PATH must be a linked worktree of this
 repository. It runs under the lease when the lease owner is ID, claims the
 worktree for the delete as the sweep does when no lease is held, and refuses,
 exiting 1, when another owner's lease or a lock outside the guard holds it or
-HEAD moves mid-run. No retention window applies, so it takes only output a
-build lock guards, the Cargo profiles under target/, and never node_modules/ or
-.next/, which nothing reinstalls between rounds. Output written a minute ago is
+HEAD moves mid-run. With no retention window, it takes only the locked profiles
+in tagged Cargo output. Output written a minute ago is
 pruned too; a profile kept for its held build lock, a live holder or a change
 under the measurement fails the prune, exit 1, after the rest is reclaimed. The
 lease stays with its owner afterwards.
@@ -698,7 +727,8 @@ print_push_help() {
 Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
        worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
-       worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
+       worktree push [ID|/path] --publish-queue-candidate HEAD_OID BASE_OID --record-attempt FILE [-u]
+       worktree push [ID|/path] --checkpoint-ref REF HEAD_OID [--checkpoint-lease OID] --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE]
        worktree push [ID|/path] --to-base BASE_OID
 
@@ -709,6 +739,7 @@ under its exact saved remote lease. Without that authorization Git requires
 a fast-forward or an absent branch. This form takes no other push options.
 
 Managed attempt capability: shared-check-v1.
+Managed attempt capability: numbered-pr-v1.
 Managed publication can pass --record-attempt FILE with an absolute path.
 Worktree writes a versioned JSON record with the publisher PID before preparation.
 Before transport it adds the effective push URLs without credentials, destination
@@ -721,10 +752,17 @@ For a prepared base, push-read-base /path REF URL... also requires its default
 ref. The common checkout's Git configuration owns both trusted reads. The orch
 record-push operation binds the destination ref and owns attempt IDs and results.
 
-Review checkpoint. REF is refs/heads/recovery/<item>-review-<round> and
-HEAD_OID must equal the current head of a materialized non-default item branch.
-The checkpoint creates that ref on origin. Retrying with the same commit
-succeeds, and Git refuses an existing ref at a different commit. This form
+Round checkpoint. REF is a review checkpoint,
+refs/heads/recovery/<item>-review-<round>, or a mid-round save,
+refs/heads/recovery/<item>-save-<round>. A ref of both shapes is a review
+checkpoint. HEAD_OID must equal the current head of a materialized
+non-default item branch. A review checkpoint creates its ref on origin, and
+so does a save without --checkpoint-lease. With --checkpoint-lease OID, the
+commit the caller last confirmed there, a save moves its ref only from OID,
+even when HEAD_OID does not descend from it. Only a save takes that option.
+A ref already at HEAD_OID succeeds. Git refuses any other ref state with
+worktree-push-rejected and leaves the ref as it was: an existing ref without
+a lease, and an absent ref or one at another commit with a lease. This form
 keeps the checkout's branch, upstream and restack authorization. It takes
 --record-attempt with an absolute path and accepts no other push options.
 Publication requires the item and common checkouts to resolve origin to the
@@ -743,6 +781,20 @@ Automatic first-push tracking and explicit -u install tracking after transport.
 A tracking setup failure reports that publication succeeded but tracking failed.
 Existing tracking is preserved otherwise. This form cannot combine with
 --no-rebase, --prepare-base or --to-base. It prints no rebase map.
+
+Queue candidate publication: orch record-push uses --publish-queue-candidate
+with --record-attempt after it admits queue-only validation at BASE_OID.
+A push destination that differs from the fetched base's repository refuses
+with worktree-push-queue-candidate-destination-mismatch.
+The same candidate transport accepts a candidate that contains that tip or
+merges cleanly onto it under freshly read merge-queue rules. A fetched tip
+different from BASE_OID refuses with worktree-push-queue-candidate-base-moved.
+Orch reads policy and proof again for the new tip. A conflict refuses with
+worktree-push-base-conflict and names the guarded restack. A behind candidate
+whose base requires an up-to-date branch or has no queue refuses with
+worktree-push-candidate-base-conflict and requires the guarded restack.
+An unreadable policy or merge trial refuses with
+worktree-push-queue-candidate-base-unverified.
 
 Base delivery: --prepare-base fetches origin/<default>, rebases onto it even
 with a merge queue, and folds all item commits into one normal commit with
@@ -874,13 +926,16 @@ again; there is no flag that skips it. A rewrite whose record cannot be
 written does not start, and one whose record cannot be cleared afterwards does
 not publish.
 
-Every path that rewrites branch commits reports the same map from the same
-emitter: this auto-rebase, and a completed restack through 'create --reuse',
-'create --restack' or 'restack continue|skip'. A restack reports its lines on
-stderr, because create's stdout is the worktree path it hands its caller, and
-records them the same way this auto-rebase does. Each rewrite appends its own
-hop to 'kendex-rebase-map', a 'rebase-hop:' line followed by that rewrite's
-map lines, and orch's 'record-push' applies the hops in order, one
+Every path that rewrites branch commits maps them with the same emitter: this
+auto-rebase, and a completed restack through 'create --reuse',
+'create --restack' or 'restack continue|skip'. A restack that replays no
+branch commit can instead carry an earlier hop that dropped the branch's tip:
+one line mapping the move's start to the new head, then that hop's dropped
+lines again. This auto-rebase never writes that hop. A restack reports its
+lines on stderr, because create's stdout is the worktree path it hands its
+caller, and records them the same way this auto-rebase does. Each rewrite
+appends its own hop to 'kendex-rebase-map', a 'rebase-hop:' line followed by
+that rewrite's map lines, and orch's 'record-push' applies the hops in order, one
 reconciliation each: those standing before it pushes, then the one its own
 push writes. It deletes the file only once every hop it read is recorded. The
 hops stay separate because each reconciliation compares a record against the
@@ -906,9 +961,9 @@ temporary HTTPS rewrite and 'gh auth git-credential' config. Remote URLs and
 git config are not modified. KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never forces
 the normal SSH path.
 
-Settings: git push and its hooks do not inherit the values of the main
-checkout's tracked kendex.settings.toml or .kendex/settings.toml, so a
-pre-push lane reads the pushed branch's own settings. A value the caller
+Settings: git push and its hooks read the pushed branch's own policy.
+Worktree keeps user defaults and values from the main checkout's tracked
+settings out of Git's environment. A value the caller
 exported, one .env.local exports or assigns to an already-exported variable,
 or one from an untracked settings file still reaches them. A plain assignment
 to a new variable in .env.local stays shell-local unless exported.
@@ -1146,6 +1201,7 @@ Usage: worktree path <ID>
        worktree exists <ID>
        worktree merged <ID>
        worktree merged --checkout <path>
+       worktree merged --branch <branch> --tip <full-oid>
 
 path prints the worktree path derived for an issue ID (the configured base
 dir, falling back to the worktree registered for the issue branch). exists
@@ -1183,6 +1239,14 @@ cannot answer or the detached checkout has no branch to look up. An unread
 or unowned checkout or a failure to resolve the default branch exits 2.
 The SSH provider runs this check under its ownership lock before removing
 the checkout.
+
+merged --branch checks the supplied branch and exact commit against merged
+pull requests into WORKTREE_DEFAULT_BRANCH, or the resolved repository
+default when that setting is unset. It also recognizes fork-pr-N
+inspection branches. The command reads from the repository where it runs
+and neither opens the lane checkout nor fetches refs. Exit 0 prints the
+supplied tip on stdout. Exit 1 reports worktree-unmerged when the lookup
+finds no match. Exit 2 reports a diagnostic when the lookup cannot answer.
 
 create --reuse asks the same question before its rebase and skips the rebase
 on a merged branch; create --restack and create --replay refuse there
@@ -1255,6 +1319,7 @@ done
 if [[ -n "$_want_help" ]]; then
   case "${1:-}" in
     restack)      print_restack_help; exit 0 ;;
+    recover-park) print_recover_park_help; exit 0 ;;
     create)       print_create_help; exit 0 ;;
     remove)       print_remove_help; exit 0 ;;
     cleanup)      print_cleanup_help; exit 0 ;;

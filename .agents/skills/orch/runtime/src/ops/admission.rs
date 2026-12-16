@@ -653,6 +653,8 @@ pub(super) enum Launch<'r> {
     Relaunch(PathSet<'r>),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
+    /// The heartbeat rechecks normalized paths as an addition.
+    RefusedPaths,
     /// Paths recorded for a stopped or parked lane while it yields.
     BeforeRelaunch,
 }
@@ -662,7 +664,9 @@ impl<'r> Admission<'r> {
     fn checkout(&self) -> Option<&'r Path> {
         match self.launch {
             Launch::First(checkout) => Some(checkout),
-            Launch::Relaunch(_) | Launch::Added | Launch::BeforeRelaunch => None,
+            Launch::Relaunch(_) | Launch::Added | Launch::RefusedPaths | Launch::BeforeRelaunch => {
+                None
+            }
         }
     }
 
@@ -2160,6 +2164,18 @@ fn judge_relaunch_holds(
         alert_verdicts: &[],
         triage_decisions: None,
     };
+    if heartbeat.is_some()
+        && let Some(ask) = record.refused_path_ask()
+    {
+        let scope = union(in_scope, &ask.in_scope);
+        let refused = Admission {
+            in_scope: &scope,
+            paths: &ask.paths,
+            launch: Launch::RefusedPaths,
+            ..a
+        };
+        judge(path, lanes, intents, &refused, env, host)?;
+    }
     judge(path, lanes, intents, &a, env, host).map(drop)
 }
 
@@ -2172,6 +2188,23 @@ pub(super) fn judge(
     a: &Admission,
     env: &Env,
     host: &Host,
+) -> Result<Judged> {
+    judge_with_scope(path, lanes, intents, a, None, env, host, drop)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "path admission remembers the adjudicated candidate when the shared holder judgement refuses it"
+)]
+fn judge_with_scope(
+    path: &Path,
+    lanes: &[Lane],
+    intents: &[Intent],
+    a: &Admission,
+    in_scope: Option<Vec<String>>,
+    env: &Env,
+    host: &Host,
+    on_overlap: impl FnOnce(Vec<String>),
 ) -> Result<Judged> {
     let unreadable = |read: &'static str, cause: String| Error::TouchedUnreadable {
         item: a.item.to_owned(),
@@ -2191,8 +2224,9 @@ pub(super) fn judge(
     let mut blocked = None;
     let mut approved = None;
     // `relaunch_held` owns the tracker reads for relaunch.
+    let recorded = matches!(a.launch, Launch::Relaunch(_) | Launch::RefusedPaths);
     if let Some(tracker) = a.tracker
-        && !matches!(a.launch, Launch::Relaunch(_))
+        && !recorded
     {
         require_tracker_read(a.heartbeat, tracker, "item")?;
         let reads = reads("item")?;
@@ -2311,7 +2345,7 @@ pub(super) fn judge(
         range_paths = (reads.range_paths)(&reads.clis, dir, range)
             .map_err(|c| unreadable("classification", c))?;
     }
-    let checkout_paths = if matches!(a.launch, Launch::Relaunch(_)) {
+    let checkout_paths = if recorded {
         a.paths.to_vec()
     } else {
         checkout_touched(
@@ -2334,14 +2368,14 @@ pub(super) fn judge(
     } else {
         checkout_paths
     };
-    let in_scope = if matches!(a.launch, Launch::First(_)) {
-        a.requested_scope()?
-    } else {
-        a.in_scope.to_vec()
+    let in_scope = match in_scope {
+        Some(scope) => scope,
+        None if matches!(a.launch, Launch::First(_)) => a.requested_scope()?,
+        None => a.in_scope.to_vec(),
     };
     let candidate = match a.launch {
         Launch::Relaunch(paths) => paths,
-        Launch::First(_) | Launch::Added => PathSet::included(&touched),
+        Launch::First(_) | Launch::Added | Launch::RefusedPaths => PathSet::included(&touched),
         Launch::BeforeRelaunch => {
             return Ok(Judged {
                 touched,
@@ -2647,6 +2681,7 @@ pub(super) fn judge(
         }
     }
     if let Some((file, holder)) = overlaps.first() {
+        on_overlap(touched);
         return Err(Error::LaunchOverlap {
             item: a.item.to_owned(),
             file: file.clone(),
@@ -2683,6 +2718,7 @@ fn join_checkout(
     let launch = intents
         .iter()
         .rfind(|i| i.op == EffectOp::LaunchSession && i.target == holder.item);
+    let host = confine::Host::this();
     let confinement = match launch {
         Some(intent)
             if intent.reconciled.is_none()
@@ -2695,12 +2731,14 @@ fn join_checkout(
                 .and_then(|value| serde_json::from_value::<Confinement>(value.clone()).ok())
         }
         // Before the fleet recorded launch intents, the platform can still
-        // prove a harness whose launcher never confines it here.
+        // prove a harness whose launcher never confines it here. On Linux,
+        // Copilot's confinement depends on the CLI the launch selected.
         None if holder.status != LaneStatus::Preparing => holder
             .harness
             .as_deref()
             .and_then(|name| Harness::named(name).ok())
-            .map(|harness| confine::answer(confine::Host::this(), harness))
+            .filter(|harness| host != confine::Host::Linux || *harness != Harness::Copilot)
+            .map(|harness| confine::answer(host, harness))
             .filter(|answer| matches!(answer, Confinement::Unconfined { .. })),
         _ => None,
     };
@@ -2810,6 +2848,7 @@ pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Jud
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);
     record::delete(lane, PATHS_ADMITTED_AT);
+    record::delete(lane, state::REFUSED_PATH_ASK);
     Lane::write_shared_paths(lane, &Default::default())?;
     Ok(())
 }
@@ -2928,6 +2967,18 @@ pub(super) struct RelaunchScope {
 }
 
 impl RelaunchScope {
+    fn of(a: &Admission, standing: &[String]) -> Result<Option<Self>> {
+        if a.in_scope.is_empty() {
+            return Ok(None);
+        }
+        let requested = a.requested_scope()?;
+        let effective = union(standing, &requested);
+        Ok(Some(Self {
+            requested,
+            effective,
+        }))
+    }
+
     pub(super) fn record(self, doc: &mut Document, lane: &Lane) -> Result<()> {
         record::set(doc, "in_scope", serde_json::to_value(self.effective)?);
         let mut shared = lane.shared_paths().clone();
@@ -2983,16 +3034,7 @@ pub(super) fn judge_launch<'a>(
             }
         }
         let standing = record.in_scope.as_deref().unwrap_or_default();
-        let scope = if a.in_scope.is_empty() {
-            None
-        } else {
-            let requested = a.requested_scope()?;
-            let effective = union(standing, &requested);
-            Some(RelaunchScope {
-                requested,
-                effective,
-            })
-        };
+        let scope = RelaunchScope::of(&a, standing)?;
         judge_relaunch_holds(
             path,
             lanes,
@@ -3015,6 +3057,26 @@ pub(super) fn judge_launch<'a>(
         Some(index) => check_join(a, judged, index, &lanes[index], host).map(LaunchJudgement::Join),
         None => Ok(LaunchJudgement::First(judged)),
     }
+}
+
+pub(super) fn judge_writing_relaunch<'a>(
+    path: &Path,
+    lanes: &'a [Lane],
+    intents: &[Intent],
+    a: &Admission,
+    previous: &Lane,
+    env: &Env,
+    host: &Host,
+) -> Result<LaunchJudgement<'a>> {
+    let standing = previous.in_scope.as_deref().unwrap_or_default();
+    let scope =
+        RelaunchScope::of(a, standing)?.map_or_else(|| standing.to_vec(), |scope| scope.effective);
+    let judged = judge_with_scope(path, lanes, intents, a, Some(scope), env, host, drop)?;
+    if let Some(join) = &judged.join {
+        // A carrier cannot take the commits already in this worktree.
+        return Err(join.refusal(a.item));
+    }
+    Ok(LaunchJudgement::First(judged))
 }
 
 /// Judge the widened set at the holder's recorded tier before either
@@ -3609,14 +3671,12 @@ struct BranchPublication {
     proof: PublicationProof,
     send: PublishedRef,
     at: u64,
-    #[serde(skip)]
-    hosted_destinations: Option<HostedDestinations>,
+    branch_pull: Option<PublishedPull>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
-struct HostedDestinations {
-    version: u32,
-    repositories: Vec<String>,
+struct PublishedPull {
+    worktree: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -3628,6 +3688,8 @@ enum PublicationProof {
 
 #[derive(Deserialize, PartialEq, Eq)]
 struct PublishedRef {
+    version: u32,
+    repositories: Vec<String>,
     #[serde(rename = "ref")]
     reference: String,
     head: String,
@@ -3705,18 +3767,12 @@ fn clean_branch_push(
         return Ok(None);
     };
     let push_unread = |error| HoldUnread::new(attempt["head"].as_str(), "push-attempt", error);
-    let mut push: BranchPublication =
-        serde_json::from_value(attempt.clone()).map_err(push_unread)?;
-    if !local {
-        let destinations: HostedDestinations =
-            serde_json::from_value(attempt["send"].clone()).map_err(push_unread)?;
-        if destinations.version != 1
-            || destinations.repositories.is_empty()
-            || destinations.repositories.iter().any(String::is_empty)
-        {
-            return Ok(None);
-        }
-        push.hosted_destinations = Some(destinations);
+    let push: BranchPublication = serde_json::from_value(attempt.clone()).map_err(push_unread)?;
+    if push.send.version != 1
+        || push.send.repositories.is_empty()
+        || push.send.repositories.iter().any(String::is_empty)
+    {
+        return Ok(None);
     }
     let Some(session_since) = lane.session_since.as_deref().and_then(hosted::epoch_of) else {
         return Ok(None);
@@ -3772,9 +3828,9 @@ struct PublishedHold<'a> {
 
 fn current_published_tip(
     clis: &Clis,
+    settings: &Settings,
     lane: &Lane,
     push: &BranchPublication,
-    published_by_pr: bool,
 ) -> HoldRead<bool> {
     use crate::watch::hosted;
     let unread = |cause| HoldUnread::new(Some(&push.head), "worktree-head", cause);
@@ -3783,54 +3839,287 @@ fn current_published_tip(
     let host = hosted::host_of(lane);
     if host == "local" {
         let root = Path::new(root);
-        let git = |args: &[&str]| {
-            super::artifact::git(root, args)
-                .map_err(|error| HoldUnread::new(Some(&push.head), "git", error))
-        };
-        let remote = format!("refs/remotes/origin/{branch}");
-        Ok(
-            super::push::matches_branch_tip(root, &push.send.reference, &push.head)
-                .map_err(unread)?
-                && (published_by_pr
-                    || git(&["for-each-ref", "--format=%(objectname)", &remote])? == push.head)
-                && (!matches!(push.proof, PublicationProof::Clean { .. })
-                    || git(&[
-                        "--no-optional-locks",
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=all",
-                    ])?
-                    .is_empty()),
-        )
-    } else {
-        let Some(destinations) = &push.hosted_destinations else {
+        if let Some(recorded) = push
+            .branch_pull
+            .as_ref()
+            .and_then(|pull| pull.worktree.as_deref())
+        {
+            let resolve = |path: &Path| {
+                path.canonicalize()
+                    .map_err(|cause| unread(format!("{}: {cause}", path.display())))
+            };
+            if resolve(Path::new(recorded))? != resolve(root)? {
+                return Ok(false);
+            }
+        }
+        if !super::push::matches_branch_tip(root, &push.send.reference, &push.head)
+            .map_err(unread)?
+            || !publication_checkout_clean(root, settings)
+                .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-status", cause))?
+        {
             return Ok(false);
-        };
+        }
+    } else {
         let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root, false)
             .map_err(unread)?;
         if !head.is_some_and(|head| head.branch == branch && head.head == push.head) {
             return Ok(false);
         }
-        hosted_publication_ref(
-            &clis.gh,
-            &clis.resolver,
-            branch,
-            &push.send,
-            &destinations.repositories,
-        )
-        .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
     }
+    hosted_publication_ref(&clis.gh, &clis.resolver, branch, &push.send)
+        .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
 }
 
-/// The provider supplies the worktree's attached head. For publication,
-/// query GitHub itself for each recorded public GitHub destination. A
-/// lane record does not grant the watch access to a different transport.
+pub(crate) const WORKTREE_INDEX_ARGS: &[&str] = &["ls-files", "--stage", "-v", "-z"];
+
+pub(crate) struct WorktreeIndexEntry<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) gitlink: bool,
+    hidden_from_status: bool,
+}
+
+pub(crate) fn worktree_index_entries(
+    index: &[u8],
+) -> impl Iterator<Item = std::result::Result<WorktreeIndexEntry<'_>, &'static str>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    index.split_inclusive(|byte| *byte == 0).map(|entry| {
+        // `-v --stage -z`: `<tag> <mode> <oid> <stage>\t<path>\0`.
+        // Lowercase tags and S mean Git may skip checking the file.
+        let [tag, b' ', rest @ ..] = entry else {
+            return Err("ls-files: missing index tag");
+        };
+        let Some(tab) = rest.iter().position(|byte| *byte == b'\t') else {
+            return Err("ls-files: index entry names no path");
+        };
+        let name = rest[tab + 1..]
+            .strip_suffix(b"\0")
+            .filter(|name| !name.is_empty())
+            .ok_or("ls-files: incomplete index entry")?;
+        Ok(WorktreeIndexEntry {
+            path: Path::new(OsStr::from_bytes(name)),
+            gitlink: rest[..tab].starts_with(b"160000 "),
+            hidden_from_status: tag.is_ascii_lowercase() || *tag == b'S',
+        })
+    })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reads the registered checkout before taking the fleet launch lock"
+)]
+fn publication_checkout_clean(
+    root: &Path,
+    settings: &Settings,
+) -> std::result::Result<bool, String> {
+    use std::ffi::OsStr;
+    use std::io::ErrorKind;
+
+    let git = |root: &Path, operation, args: &[&str]| {
+        let mut argv = vec![
+            "--no-optional-locks",
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.fsmonitor=false",
+        ];
+        argv.extend_from_slice(args);
+        let output = host::run_tagged_in(
+            TAG,
+            "git",
+            Path::new("git"),
+            operation,
+            &argv,
+            host::Place {
+                cwd: Some(root),
+                env: &[("GIT_NO_LAZY_FETCH", OsStr::new("1"))],
+            },
+            READ_TIMEOUT,
+        )
+        .map_err(|error| format!("{operation}: {error}"))?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(format!(
+                "{operation} {}: {}",
+                root.display(),
+                crate::provider::cause_line(&host::stderr_text(&output))
+            ));
+        }
+        Ok(output.stdout)
+    };
+    let managed_link = |path: &Path| {
+        // Resolve the helper from the watch's install, never from a lane's
+        // checkout. The lane's common checkout supplies only settings.
+        let error = |what: &str, cause: &dyn std::fmt::Display| format!("{what}: {cause}");
+        let cli = &settings.worktree_cli;
+        let cli = if cli.is_absolute() {
+            cli.clone()
+        } else {
+            cli.to_str()
+                .and_then(crate::ready::on_path)
+                .ok_or("worktree-helper: executable unavailable")?
+        };
+        let lib = cli
+            .canonicalize()
+            .map_err(|e| error("worktree-helper-executable", &e))?
+            .with_file_name("lib");
+        let main = agent_runtime::settings::roots(root)
+            .map_err(|e| error("worktree-link-roots", &e))?
+            .common;
+        let bash = crate::ready::on_path("bash").ok_or("worktree-link: bash unavailable")?;
+        let output = host::run_tagged_in(
+            TAG,
+            "bash",
+            &bash,
+            "publication-managed-link",
+            &[
+                "-c",
+                r#"
+. "$WORKTREE_SUPPORT/messages.sh" || exit 2
+. "$WORKTREE_SUPPORT/kendex-env.sh" || exit 2
+. "$WORKTREE_SUPPORT/links.sh" || exit 2
+declare -F is_managed_symlink_path >/dev/null || exit 2
+kendex_load_project_env "$PROJECT_ROOT" -- WORKTREE_SYMLINKS || exit 2
+is_managed_symlink_path "$CHECKOUT" "$ENTRY"
+"#,
+            ],
+            host::Place {
+                cwd: Some(&settings.roots.project),
+                env: &[
+                    ("BASH_ENV", OsStr::new("")),
+                    ("WORKTREE_SUPPORT", lib.as_os_str()),
+                    ("PROJECT_ROOT", main.as_os_str()),
+                    ("CHECKOUT", root.as_os_str()),
+                    ("ENTRY", path.as_os_str()),
+                ],
+            },
+            READ_TIMEOUT,
+        )
+        .map_err(|e| error("publication-managed-link", &e))?;
+        match output.status.code() {
+            Some(code @ (0 | 1)) if output.stderr.is_empty() => Ok(code == 0),
+            _ => Err(format!(
+                "publication-managed-link {}: {}",
+                path.display(),
+                crate::provider::cause_line(&host::stderr_text(&output))
+            )),
+        }
+    };
+    let mut checkouts = vec![root.to_path_buf()];
+    while let Some(checkout) = checkouts.pop() {
+        // Require the tracked symlink type but honor the checkout's
+        // executable-bit setting. Git checks gitlink commit IDs here;
+        // each child gets its own status, regardless of submodule ignore config.
+        if !git(
+            &checkout,
+            "publication-status",
+            &[
+                "-c",
+                "core.symlinks=true",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+            ],
+        )?
+        .is_empty()
+        {
+            return Ok(false);
+        }
+        let index = git(&checkout, "publication-index", WORKTREE_INDEX_ARGS)?;
+        // The shared parser supplies the path and flags. This check also
+        // needs the mode and object ID, which worktree close does not use.
+        let records = index.split_inclusive(|byte| *byte == 0);
+        for (record, entry) in records.zip(worktree_index_entries(&index)) {
+            let entry = entry?;
+            if !entry.hidden_from_status && !entry.gitlink {
+                continue;
+            }
+            let path = checkout.join(entry.path);
+            let mut fields = record.splitn(4, |byte| *byte == b' ').skip(1);
+            let mode = fields.next().ok_or("publication-index: missing mode")?;
+            let oid = fields
+                .next()
+                .ok_or("publication-index: missing object id")?;
+            let oid =
+                std::str::from_utf8(oid).map_err(|_| "publication-index: non-text object id")?;
+            if !super::artifact::sha(oid) {
+                return Err("publication-index: invalid object id".to_owned());
+            }
+            let unread =
+                |error: std::io::Error| format!("index path {}: {}", path.display(), error.kind());
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    if entry.hidden_from_status {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(unread(error)),
+            };
+            if entry.hidden_from_status {
+                if checkout != root || entry.gitlink || !metadata.is_symlink() {
+                    return Ok(false);
+                }
+                if mode == b"120000" {
+                    let target = std::fs::read_link(&path).map_err(unread)?;
+                    if git(
+                        &checkout,
+                        "publication-link-blob",
+                        &["cat-file", "blob", oid],
+                    )? == target.as_os_str().as_encoded_bytes()
+                    {
+                        continue;
+                    }
+                }
+                if managed_link(entry.path)? {
+                    continue;
+                }
+                return Ok(false);
+            }
+            if !metadata.is_dir() {
+                return Ok(false);
+            }
+            match std::fs::symlink_metadata(path.join(".git")) {
+                Ok(_) => {
+                    if git(
+                        &path,
+                        "publication-submodule-head",
+                        &["rev-parse", "--verify", "HEAD"],
+                    )?
+                    .strip_suffix(b"\n")
+                        != Some(oid.as_bytes())
+                    {
+                        return Ok(false);
+                    }
+                    checkouts.push(path);
+                    continue;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(unread(error)),
+            }
+            // Git status leaves a deinitialized gitlink directory unscanned.
+            if std::fs::read_dir(&path)
+                .and_then(|mut entries| entries.next().transpose())
+                .map_err(unread)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// An attached head, a tracking ref or a pull request does not prove the
+/// send reached every recorded destination. A lane record does not grant
+/// the watch access to a different transport.
 fn hosted_publication_ref(
     gh: &Path,
     resolver: &Path,
     branch: &str,
     send: &PublishedRef,
-    destinations: &[String],
 ) -> std::result::Result<bool, ReadFailure> {
     #[derive(Deserialize)]
     struct GitReference {
@@ -3847,7 +4136,7 @@ fn hosted_publication_ref(
     let gh =
         crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
-    for destination in destinations {
+    for destination in &send.repositories {
         let repo =
             crate::repo::public_endpoint(resolver, destination, crate::repo::EndpointHost::Remote)
                 .map_err(|cause| format!("hosted push destination: {cause}"))?;
@@ -3956,7 +4245,7 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
 
 fn published_hold<'a>(
     fleet: &Path,
-    project: &Path,
+    settings: &Settings,
     clis: &Clis,
     lane: &'a Lane,
     default_repo: Option<&str>,
@@ -3974,8 +4263,12 @@ fn published_hold<'a>(
         let Ok(root) = crate::watch::hosted::mail_root(lane) else {
             return Ok(None);
         };
-        local_dir = crate::watch::lanes::local_state_dir(Path::new(root), project, fleet_dir)
-            .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
+        local_dir = crate::watch::lanes::local_state_dir(
+            Path::new(root),
+            &settings.roots.project,
+            fleet_dir,
+        )
+        .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
         local_dir.as_path()
     } else {
         fleet_dir
@@ -4003,14 +4296,13 @@ fn published_hold<'a>(
     if targets.next().is_some() {
         return Ok(None);
     }
-    let published_by_pr = target.is_some();
     let recorded_base = match &push.proof {
         PublicationProof::Clean { hold_base } => hold_base.as_str(),
         PublicationProof::Unavailable {
             hold_evidence_unread,
         } => {
             if closed_edit_round(&path, &doc, &push)?
-                && current_published_tip(clis, lane, &push, published_by_pr)?
+                && current_published_tip(clis, settings, lane, &push)?
             {
                 return Err(unread("publisher-proof", hold_evidence_unread.clone()));
             }
@@ -4033,7 +4325,7 @@ fn published_hold<'a>(
     }
     let gh = crate::watch::github::handle(&clis.gh);
     let files = compare_branch_files(&gh, &repo, base, &push.head);
-    if !current_published_tip(clis, lane, &push, published_by_pr)? {
+    if !current_published_tip(clis, settings, lane, &push)? {
         return Ok(None);
     }
     let files = files.map_err(|cause| unread("comparison", cause))?;
@@ -4080,22 +4372,15 @@ pub(crate) fn narrow_published_holds(
     let holds: Vec<_> = fleet
         .lanes
         .iter()
-        .filter_map(|lane| {
-            match published_hold(
-                path,
-                &settings.roots.project,
-                clis,
-                lane,
-                default_repo,
-                reads,
-            ) {
+        .filter_map(
+            |lane| match published_hold(path, settings, clis, lane, default_repo, reads) {
                 Ok(hold) => hold,
                 Err(error) => {
                     unread(error.line(lane));
                     None
                 }
-            }
-        })
+            },
+        )
         .collect();
     if holds.is_empty() {
         return Ok(Vec::new());
@@ -4531,7 +4816,8 @@ pub(super) fn admit_paths(
         cause,
     })?;
     let in_scope = union(&standing_scope, &requested_scope);
-    let judged = judge(
+    let mut refused_paths = Vec::new();
+    let judged = judge_with_scope(
         path,
         &lanes,
         &intents,
@@ -4550,9 +4836,30 @@ pub(super) fn admit_paths(
             alert_verdicts: &[],
             triage_decisions: doc.get("triage_decisions"),
         },
+        None,
         env,
         host,
-    )?;
+        |paths| refused_paths = paths,
+    );
+    let judged = match judged {
+        Ok(judged) => judged,
+        Err(error) => {
+            if matches!(error, Error::LaunchOverlap { .. })
+                && let Some(index) = position
+            {
+                let ask = state::RefusedPathAsk {
+                    paths: refused_paths,
+                    in_scope: requested_scope,
+                };
+                record::set(
+                    lane_doc_mut(path, doc, index)?,
+                    state::REFUSED_PATH_ASK,
+                    serde_json::to_value(ask)?,
+                );
+            }
+            return Err(error);
+        }
+    };
     let Some(index) = position else {
         return Ok(PathsAdmitted {
             lane: None,
@@ -4625,6 +4932,7 @@ pub(super) fn admit_paths(
         checkout,
     )?;
     stamp_admitted_paths(lane, &added, env)?;
+    record::delete(lane, state::REFUSED_PATH_ASK);
     Lane::write_shared_paths(lane, &shared)?;
     write_carried(lane, carried, &touched, &judged.in_scope)?;
     recorded_paths(path, doc, index)
@@ -4882,43 +5190,116 @@ fn triage_launch(
     Ok(decision.launch)
 }
 
+#[derive(Deserialize)]
+struct TriageComment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    bot_actor_id: Nullable<String>,
+    body: String,
+    created_at: String,
+}
+
+impl TriageComment {
+    fn actor(&self) -> std::result::Result<&str, ReadFailure> {
+        match &self.bot_actor_id {
+            Nullable::Present(id) if !id.is_empty() => Ok(id),
+            Nullable::Null if !self.user_id.is_empty() => Ok(&self.user_id),
+            _ => Err(format!("triage-comment-author-unread comment={}", self.id)),
+        }
+    }
+}
+
 /// The Location line in the newest legacy Triage contract that lane launch
 /// would copy into its brief for a Linear item without one.
 fn read_triage_location(
     clis: &Clis,
     item: &str,
 ) -> std::result::Result<Option<String>, ReadFailure> {
-    #[derive(Deserialize)]
-    struct Comment {
-        body: String,
-        created_at: String,
-    }
     let stdout = read_stdout(
         "linear",
         &clis.tracker,
         "triage-location",
         &["comments", "list", item, "--format=safe"],
     )?;
-    let comments: Vec<Comment> =
+    let comments: Vec<TriageComment> =
         serde_json::from_slice(&stdout).map_err(|e| format!("triage-location: {e}"))?;
+    let newest = newest_triage_contract(comments.iter())?;
+    Ok(newest.and_then(|(_, comment)| {
+        let mut lines = comment.body.lines();
+        lines.find(|line| is_location_line(line)).map(str::to_owned)
+    }))
+}
+
+fn newest_triage_contract<'a>(
+    comments: impl Iterator<Item = &'a TriageComment>,
+) -> std::result::Result<Option<(jiff::Timestamp, &'a TriageComment)>, ReadFailure> {
     let mut newest = None;
-    for comment in comments
-        .into_iter()
-        .filter(|comment| comment.body.lines().next() == Some("Triage contract:"))
+    for comment in
+        comments.filter(|comment| comment.body.lines().next() == Some("Triage contract:"))
     {
         let stamp = comment
             .created_at
             .parse::<jiff::Timestamp>()
             .map_err(|e| format!("triage-location: created_at: {e}"))?;
         if newest.as_ref().is_none_or(|(at, _)| stamp > *at) {
-            newest = Some((stamp, comment.body));
+            newest = Some((stamp, comment));
         }
     }
-    Ok(newest.and_then(|(_, body)| {
-        body.lines()
-            .find(|line| is_location_line(line))
-            .map(str::to_owned)
-    }))
+    Ok(newest)
+}
+
+pub(crate) fn read_triage_checklist(
+    settings: &Settings,
+    item: &str,
+) -> std::result::Result<Option<String>, ReadFailure> {
+    let fleet = state::item_path(&settings.state_dir, state::FLEET_KEY);
+    let decisions = read_triage_decisions(&fleet)?;
+    let uuid = decisions
+        .as_ref()
+        .and_then(|rows| rows[item]["uuid"].as_str());
+    let binding = triage_launch(decisions.as_ref(), item, uuid, None)?;
+    let stdout = read_stdout(
+        "linear",
+        &settings.reads.tracker_cli,
+        "triage-checklist",
+        &["comments", "bulk-list", item, "--format=safe"],
+    )?;
+    let rows: BTreeMap<String, Vec<TriageComment>> =
+        serde_json::from_slice(&stdout).map_err(|e| format!("triage-checklist: {e}"))?;
+    let comments = rows.get(item).ok_or("triage-comments-item-unread")?;
+    let candidates = comments.iter().filter(|candidate| match &binding {
+        Some(TriageLaunch::Location {
+            comment, author, ..
+        }) => candidate.id == *comment && candidate.actor().ok() == Some(author),
+        _ => true,
+    });
+    let mut candidates_amendment = comments
+        .iter()
+        .filter(|comment| comment.body.starts_with("Triage contract amendment:"));
+    let Some((at, contract)) = newest_triage_contract(candidates)? else {
+        return match candidates_amendment.next() {
+            None if binding.is_none() => Ok(None),
+            _ => Err("triage-contract-comment-unread".into()),
+        };
+    };
+    let author = contract.actor()?;
+    let mut amendments = Vec::new();
+    for comment in candidates_amendment {
+        let stamp = comment
+            .created_at
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("triage-checklist: created_at: {e}"))?;
+        if stamp > at && comment.actor()? == author {
+            amendments.push((stamp, comment.body.as_str()));
+        }
+    }
+    amendments.sort_by_key(|(stamp, _)| *stamp);
+    let mut sections = vec![contract.body.as_str()];
+    sections.extend(amendments.into_iter().map(|(_, body)| body));
+    Ok(Some(sections.join("\n\n## Done when\n\n")))
 }
 
 /// The production item read: the linear CLI's bundle read for a `linear`

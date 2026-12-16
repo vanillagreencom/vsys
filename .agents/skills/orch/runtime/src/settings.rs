@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agent_runtime::settings::{
     self as shared, AccountSettings, ControllerSettings, EngineSettings, FileRead, Judged, Keys,
-    LaunchSettings, Roots,
+    LaunchSettings, Layered, Roots,
 };
 
 use crate::archive::ArchiveRoot;
@@ -277,7 +277,7 @@ pub const MERGE_AUTONOMY_KEY: &str = "ORCH_MERGE_AUTONOMY";
 pub const HOST_ACCOUNTS_TIMEOUT_KEY: &str = "ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S";
 const DEFAULT_HOST_ACCOUNTS_TIMEOUT: u64 = 30;
 
-const DEFAULT_STATE_DIR: &str = "tmp";
+pub(crate) const DEFAULT_STATE_DIR: &str = "tmp";
 const DEFAULT_CLOSE_SECS: u64 = 15;
 const DEFAULT_LANE_CAP: u32 = 4;
 const DEFAULT_CLOUD_LANE_CAP: u32 = 10;
@@ -586,16 +586,16 @@ impl ValidateSettings {
         }
     }
 
-    /// The validation declaration a commit's settings `files` make under
-    /// the caller's `environment`, the later outranking, as
-    /// [`shared::layered`] orders those rungs. No private env file and no
-    /// untracked settings file counts: a worker writes either in its
-    /// checkout without a commit.
-    pub(crate) fn committed(
-        files: BTreeMap<String, String>,
+    /// The validation declaration from `files`, then `private`, then the
+    /// caller's `environment`, the later outranking, as [`shared::layered`]
+    /// orders those rungs.
+    pub(crate) fn judged(
+        files: &BTreeMap<String, String>,
+        private: &[(String, String)],
         environment: &[(OsString, OsString)],
     ) -> ValidateSettings {
-        let mut values = files;
+        let mut values = files.clone();
+        values.extend(private.iter().cloned());
         values.extend(
             environment
                 .iter()
@@ -717,13 +717,11 @@ pub struct Settings {
     /// Report and cycle settings as raw text, including empty values.
     /// Each consumer validates the keys it uses.
     pub report: Vec<(String, String)>,
-    /// Every account key the load judged, the retirement statement left
-    /// out (`retire` empty): an account reading takes the statement from
-    /// [`Settings::accounts_now`] at each use.
+    /// Ordinary account settings. Each pick reads current account policy
+    /// through [`Settings::accounts_now`].
     pub accounts: Judged<AccountSettings>,
-    /// The caller's own values of the keys [`Settings::accounts_now`]
-    /// reads the stated plan ends again under: the statement itself and
-    /// the private env file's name and home, which outrank the files.
+    account_policy_file: Option<PathBuf>,
+    /// Caller overrides for the legacy policy ladder and the private env file's name.
     restated: Vec<(OsString, OsString)>,
     pub provider: Judged<ProviderSettings>,
     /// The account records' root, the usage cache's and the wall records'.
@@ -803,28 +801,51 @@ impl Settings {
         Ok(shared::local_private_env_name(root, named)?)
     }
 
-    /// The account settings an account reading judges by: the keys the
-    /// load judged, and this machine's stated plan ends
-    /// (`AGENT_RUNTIME_ACCOUNT_RETIRE`) read and judged from the settings
-    /// ladder now. A long-running process, the watch, judges each pick on
-    /// the statement as the files hold it at that pick, never as they held
-    /// it at its start: a value refused now names the files' text, and a
-    /// correction clears at the next reading. The caller's own environment
-    /// still outranks the files, and a private env file line in a form only
-    /// a shell reads is passed over and named, as at the load.
-    pub fn accounts_now(&self) -> agent_runtime::Result<Restated> {
-        let accounts = self.accounts.get()?;
-        let keys = Keys {
-            read: &[&[shared::ACCOUNT_RETIRE_KEY]],
-            load: &[],
+    /// This checkout's own private env file, read as its load named the
+    /// file, its lines in order; none under `--no-private-env`.
+    pub(crate) fn private_env_values(&self) -> Result<Vec<(String, String)>> {
+        if !self.private_env {
+            return Ok(Vec::new());
+        }
+        let named = |key: &str| {
+            self.restated
+                .iter()
+                .rev()
+                .filter(|(k, _)| k == key)
+                .find_map(|(_, value)| value.to_str())
         };
-        let values = shared::layered(&self.roots.project, &self.restated, self.private_env, &keys)?;
-        let retire = shared::retirements(&values)
-            .map_err(|(key, value)| shared::value_refusal(key, &value))?;
+        let disk = |path: &Path| shared::read_text(path);
+        let rung = shared::file_rung(
+            &self.roots.project,
+            &disk,
+            Some((named(shared::ENV_FILE_KEY), named(shared::HOME_KEY))),
+            true,
+            &KEYS,
+        )?;
+        Ok(rung.private.map(|(_, env)| env.values).unwrap_or_default())
+    }
+
+    /// Combine the ordinary settings with policy from the user's file at
+    /// each pick, including picks inside a long-running watch.
+    pub fn accounts_now(&self) -> agent_runtime::Result<Restated> {
+        let values = self.account_policy()?;
         Ok(Restated {
-            accounts: AccountSettings { retire, ..accounts },
+            accounts: self.accounts.get()?.with_policy(&values)?,
             skipped: values.skipped(),
         })
+    }
+
+    pub(crate) fn account_policy(&self) -> agent_runtime::Result<Layered> {
+        shared::account_policy(
+            self.account_policy_file.as_deref(),
+            &self.roots.project,
+            &self.restated,
+            self.private_env,
+        )
+    }
+
+    pub(crate) fn user_settings_file(&self) -> Option<PathBuf> {
+        shared::user_settings_file(&self.restated)
     }
 
     /// Says the load's notices on stderr, for a caller whose answer comes
@@ -919,11 +940,20 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> crate::Error {
     agent_runtime::Error::refused(key, fields).into()
 }
 
-/// The state directory a checkout's own files name, as its `workflow-state`
-/// resolves it with no caller environment: `ORCH_STATE_DIR` of its settings
-/// files and private env file, `tmp` where none names one; a relative
-/// directory is under the common root git names for the checkout.
+/// The state directory a hosted checkout's own files name. The controller's
+/// personal settings say nothing about the hosted account's state path.
 pub fn state_dir_named(root: &Path, read: FileRead) -> Result<PathBuf> {
+    state_dir_from_files(root, read, None)
+}
+
+/// Local state lookups use the account's config location, with values from
+/// the same checkout files that name its state for a hosted reader.
+pub fn local_state_dir_named(root: &Path, environment: &[(OsString, OsString)]) -> Result<PathBuf> {
+    let user = shared::user_settings(environment)?.remove(STATE_DIR_KEY);
+    state_dir_from_files(root, &shared::read_text, user)
+}
+
+fn state_dir_from_files(root: &Path, read: FileRead, user: Option<String>) -> Result<PathBuf> {
     let rung = shared::file_rung(root, read, Some((None, None)), false, &KEYS)?;
     let mut values = rung.values;
     if let Some((_, private)) = rung.private {
@@ -931,9 +961,11 @@ pub fn state_dir_named(root: &Path, read: FileRead) -> Result<PathBuf> {
     }
     Ok(PathBuf::from(
         values
-            .get(STATE_DIR_KEY)
+            .remove(STATE_DIR_KEY)
+            .or(user)
+            .as_deref()
             .filter(|v| !v.is_empty())
-            .map_or(DEFAULT_STATE_DIR, String::as_str),
+            .unwrap_or(DEFAULT_STATE_DIR),
     ))
 }
 
@@ -1194,7 +1226,7 @@ pub fn load(
     // provider key outside its form refuses each of them as an account key
     // does.
     let accounts = Judged {
-        read: AccountSettings::read_except_retirements(&values)
+        read: AccountSettings::read_without_policy(&values)
             .read
             .and_then(|accounts| provider.read.clone().map(|_| accounts)),
     };
@@ -1323,16 +1355,17 @@ pub fn load(
         archive_root,
         report,
         accounts,
+        account_policy_file: shared::account_policy_file(environment),
         restated: environment
             .iter()
             .filter(|(key, _)| {
-                [
-                    shared::ACCOUNT_RETIRE_KEY,
-                    shared::ENV_FILE_KEY,
-                    shared::HOME_KEY,
-                ]
-                .iter()
-                .any(|k| key.as_os_str() == OsStr::new(k))
+                key == shared::ENV_FILE_KEY
+                    || key == shared::HOME_KEY
+                    || key == shared::CONFIG_HOME_KEY
+                    || key == shared::REAL_HOME_KEY
+                    || key == shared::LANE_USER_SETTINGS_FILE_KEY
+                    || key == agent_runtime::confine::CONFINED_VAR
+                    || shared::ACCOUNT_POLICY_KEYS.iter().any(|name| key == *name)
             })
             .cloned()
             .collect(),
@@ -1422,6 +1455,109 @@ mod tests {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn user_settings_fill_the_gaps_in_the_checkout_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_in(dir.path());
+        let home = dir.path().join("portable");
+        let config = if cfg!(target_os = "macos") {
+            "Library/Application Support/kendex/user-settings/env.toml"
+        } else {
+            ".config/kendex/user-settings/env.toml"
+        };
+        write(
+            &home,
+            config,
+            &format!(
+                "[env]\nORCH_STATE_DIR = 'user'\nKENDEX_ENV_FILE = 'other.env'\nDEV_VALIDATE_SELECTION_CMD = 'user-selector'\n{ACCOUNT_EXCLUDE_KEY} = 'user-excluded'\n"
+            ),
+        );
+        write(
+            &roots.project,
+            "other.env",
+            "ORCH_STATE_DIR=wrong-private\n",
+        );
+        let caller = [("KENDEX_REAL_HOME".into(), home.as_os_str().to_owned())];
+        for (file, text, caller_state, expected) in [
+            ("", "", None, "user"),
+            (
+                "kendex.settings.toml",
+                "[env]\nORCH_STATE_DIR = 'root'\n",
+                None,
+                "root",
+            ),
+            (
+                ".kendex/settings.toml",
+                "[env]\nORCH_STATE_DIR = 'nested'\n",
+                None,
+                "nested",
+            ),
+            (".env.local", "ORCH_STATE_DIR=private\n", None, "private"),
+            ("", "", Some("caller"), "caller"),
+            ("", "", Some(""), "tmp"),
+        ] {
+            if !file.is_empty() {
+                write(&roots.project, file, text);
+            }
+            let mut environment = caller.to_vec();
+            if let Some(state) = caller_state {
+                environment.push((STATE_DIR_KEY.into(), state.into()));
+            }
+            let settings = load(&roots, &environment, &FLAGS).unwrap();
+            assert_eq!(settings.state_dir, roots.common.join(expected));
+            assert_eq!(
+                settings.private_env_file,
+                Some(roots.project.join(".env.local"))
+            );
+            assert_eq!(
+                settings.validate.selection_cmd.as_deref(),
+                Some("user-selector")
+            );
+        }
+
+        let fresh = roots.project.join("fresh");
+        let mut policy_callers = vec![caller.to_vec()];
+        if cfg!(target_os = "linux") {
+            policy_callers.push(vec![(
+                "XDG_CONFIG_HOME".into(),
+                home.join(".config").into_os_string(),
+            )]);
+        }
+        for environment in policy_callers {
+            let settings = load(&roots, &environment, &FLAGS).unwrap();
+            assert_eq!(
+                settings.account_policy().unwrap().get(ACCOUNT_EXCLUDE_KEY),
+                Some("user-excluded")
+            );
+        }
+        assert_eq!(
+            local_state_dir_named(&fresh, &caller).unwrap(),
+            Path::new("user")
+        );
+        assert_eq!(
+            local_state_dir_named(&roots.project, &caller).unwrap(),
+            Path::new("private")
+        );
+        assert_eq!(
+            state_dir_named(&fresh, &shared::read_text).unwrap(),
+            Path::new("tmp")
+        );
+        let data_only = Flags {
+            private_env: false,
+            ..FLAGS
+        };
+        let settings = load(&roots, &caller, &data_only).unwrap();
+        assert_eq!(settings.state_dir, roots.common.join("nested"));
+        assert_eq!(settings.validate.selection_cmd, None);
+        let fresh_roots = Roots {
+            project: fresh,
+            ..roots
+        };
+        let settings = load(&fresh_roots, &caller, &data_only).unwrap();
+        assert_eq!(settings.state_dir, fresh_roots.common.join("user"));
     }
 
     /// The state directory's own rules over the ladder: the default `tmp`

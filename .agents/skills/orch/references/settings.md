@@ -6,20 +6,30 @@ Look up orch runtime defaults by key in [settings.rs](../runtime/src/settings.rs
 
 ## Where a setting is set
 
-The runtime reads each key from the first of these that sets it:
+The orch runtime and the shell loader read each key from the first source that sets it:
 
 1. The caller's own environment.
 2. The private env file: `.env.local`, or the project file `KENDEX_ENV_FILE` names. `--no-private-env` skips it.
 3. `.kendex/settings.toml`, under `[env]`.
 4. `kendex.settings.toml`, under `[env]`.
+5. The user's `env.toml`, under `[env]`.
+6. The command's built-in default.
 
-- An empty value is an unset one.
+- An explicit empty value masks all lower-priority file and environment values. The command then applies its own empty-value rule. Most settings use their built-in default in this case.
 - Commit shared defaults in `kendex.settings.toml`.
-- Put a secret or a personal override in the private env file.
+- Put a checkout-specific secret or personal override in the private env file. Set `KENDEX_ENV_FILE` in the caller's environment or project TOML to select that file.
+- Put personal defaults for all repositories in a single `[env]` table in `user-settings/env.toml` under kendex's config directory. On Linux use `$XDG_CONFIG_HOME/kendex/user-settings/env.toml` when `XDG_CONFIG_HOME` is absolute, otherwise `$HOME/.config/kendex/user-settings/env.toml`. On macOS use `$HOME/Library/Application Support/kendex/user-settings/env.toml`. An absolute `KENDEX_REAL_HOME` replaces `$HOME` and selects the corresponding home-based layout. Write each value as a single-line quoted string, as in `kendex.settings.toml`.
+- Persistent services resolve user settings from their installed service environment.
+- Unconfined local lanes and controller windows resolve user settings from their terminal's environment.
+- A confined local lane keeps a read-only copy of the user settings the opener selected at launch, with Linear credentials removed. File changes apply to the next launch. A hosted lane reads user settings on the destination host.
 
-A publication judges the candidate's validation keys (`DEV_VALIDATE_*`) and its delivery from these layers as the candidate's worktree holds them. Every program the publication runs stays the publisher's.
+A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml`, the candidate commit's tracked settings files and the publisher's user settings in that order. With `--no-private-env` it reads validation keys only from the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
 
-A branch publication sent from the candidate's own worktree first reads only the settings files the candidate's commit tracks, under the caller's own environment, with `--no-private-env` reading only the environment. Where they declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, it refuses `selector-worker-unproved` with `cause=publisher-is-candidate`, whatever the worktree's private env file or untracked settings files say.
+With `--no-private-env`, orch resolves `ORCH_STATE_DIR` from the project TOML files first, then the caller's environment, then the user file. For every other key, orch uses the caller's environment and built-in defaults. A hosted state lookup from the controller reads the hosted checkout's own files.
+
+For an ordinary branch push, the selector gate holds if the judged declaration, the candidate commit's tracked settings, the base tip's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`. The publisher reads the base at its remote-tracking tip. A failed GitHub default-branch lookup refuses `selector-worker-unproved` with `cause=unread` and names the `publication-base` read.
+
+When the candidate worktree sends the request, its settings are the publisher's settings. A gated branch push from there refuses `selector-worker-unproved` with `cause=publisher-is-candidate`.
 
 The private env file is read as data and never run, one `KEY=VALUE` line at a time, with an optional leading `export`. Its two readers differ on a value outside a plain form:
 
@@ -203,7 +213,7 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `ORCH_LANE_PREFERENCE` | The `harness[@host]:model:effort` entries a lane launch walks (`orch-runtime lane walk`). |
 | `ORCH_LANE_OUTPUT` | `quiet` or `normal`: what a lane prints in its pane, stated in its brief. |
 | `ORCH_LANE_HOST` | The lane host: `local`, `claude-cloud` or a provider executable: [lane-host.md](../schemas/lane-host.md) § Host kinds. |
-| `ORCH_VALIDATE_HOST` | The host a `validate entry --host` run goes to, in `ORCH_LANE_HOST`'s forms: [lane-host.md](../schemas/lane-host.md) § Host selection. |
+| `ORCH_VALIDATE_HOST` | Enables host runs through `validate entry --host` and selects their host in `ORCH_LANE_HOST`'s forms. Unset, validation runs locally. See [lane-host.md](../schemas/lane-host.md) § Host selection. |
 | `ORCH_LANE_HOST_MAX_CALLS`, `ORCH_LANE_HOST_BUSY_WAIT_SECS` | The provider's long-call cap per home, and the seconds a call waits at it. A launch's `create`, `wait` and `start` wait up to their own bound instead: [lane-host.md](../schemas/lane-host.md) § Call bound. |
 | `ORCH_LANE_HOST_SHORT_MAX_CALLS`, `ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS` | The independent short-call cap and wait, so mailbox reads run while long calls wait. |
 | `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` | Seconds the provider's `accounts` verb may take. `0` asks for no bound. |
@@ -232,11 +242,18 @@ The keys' rules, in the table's order:
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 
-A local lane on Linux runs confined, except a Copilot CLI lane and a Codex lane whose home holds a link leading outside its grants, named `linked-seat` in its launch record and in `orch-runtime ready`. Every lane on macOS runs unconfined.
+A local lane on Linux runs confined, with two exceptions:
+
+- To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`.
+- A Codex lane runs unconfined, named `linked-seat`, where its home holds a link leading outside its grants.
+
+The launch record and `orch-runtime ready` name each exception. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
 
 ## Accounts
 
-The account judge, `orch-runtime lane pick`, reads these through [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs). See `AccountSettings::read_except_retirements` for the judge's defaults and `account_state_dir` for the records folder.
+The account judge, `orch-runtime lane pick`, reads these through [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs). See `AccountSettings::read_without_policy` for the judge's defaults and `account_state_dir` for the records folder.
+
+Fleet picker operators and Jarvis admins and members move `AGENT_RUNTIME_ACCOUNT_ALIASES`, `AGENT_RUNTIME_ACCOUNT_EXCLUDE` and `AGENT_RUNTIME_ACCOUNT_RETIRE` from login or project settings into `$XDG_CONFIG_HOME/kendex/account-policy.env` for the user that runs the pick or judge. With no absolute `XDG_CONFIG_HOME`, use `~/.config/kendex/account-policy.env` under that user's home. Write each key as `KEY=value`, with optional quoting and no spaces around `=`. Each pick reads the complete file. An empty file clears the policy. Only a missing file uses the settings order above, with one migration warning when the old settings supply policy. An unreadable file or a malformed assignment refuses the pick. Keep `AGENT_RUNTIME_ACCOUNT_MAX_PCT` in the ordinary settings sources.
 
 | Key | What it changes |
 |---|---|
@@ -265,7 +282,7 @@ The keys' rules, in the table's order:
 - `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the turn-end account mark is such a read, so it measures a session already running on an excluded account.
 - For `AGENT_RUNTIME_ACCOUNT_RETIRE`, the stated UTC day is the first day the judge refuses the account for a new pick, even if its credential still answers. The roster still measures the account and reports an answering credential on or after that day in [`account-end-contradicted`](oversee-events.md#account).
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: a provider row's `plan-ends` replaces the entry for that account.
-- `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick. Usage-only reads can serve the provider's row from the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
+- `AGENT_RUNTIME_ACCOUNT_RETIRE`: a pick says which account it skipped, its end date and the source. Usage-only reads can serve the provider's row from the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: the judge weighs a launch on the projected room of every plan window the lane spends and of the 5-hour window where the reading carries one; the least room decides.
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a launch reads an account it would otherwise read `room` as `unmeasured` where its reading is older than one lane, at the burn its projection charges a window, takes to spend the room that window shows below this bound.
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a launch applies this bound to the window after the session charge below.
@@ -361,13 +378,14 @@ The keys' rules:
 
 | Key | What it changes |
 |---|---|
-| `QA_PERF_PATHS` | Space-separated globs whose change adds the `needs-perf-test` signal. |
+| `QA_PERF_PATHS` | Space-separated path globs with `*`, `?`, `[...]`, `**/` and backslash escapes. A match adds `needs-perf-test`. A Bash extended pattern makes the setting unread: the scan adds the same signal and records the key and glob as its cause. |
 | `QA_PERF_RUNNER`, `QA_PERF_WORKLOAD`, `QA_PERF_BASELINE` | The performance review's runner command, workload and baseline. |
-| `QA_UI_PATHS` | Space-separated globs whose change adds the `needs-ui-review` signal. |
+| `QA_UI_PATHS` | Space-separated path globs with `*`, `?`, `[...]`, `**/` and backslash escapes. A match adds `needs-ui-review`. A Bash extended pattern makes the setting unread: the scan adds the same signal and records the key and glob as its cause. |
 | `QA_UI_DESIGN_DOC` | The design-system doc a view-changing round builds to and the UI review judges against. |
 
 The keys' rules, in the table's order:
 
+- For both path settings, `*` crosses `/`, `?` matches one character, `[...]` matches a character class, and `**/` also matches zero directories. A glob also matches paths beneath a matching directory. The scan does not match patterns containing `?(`, `*(`, `+(`, `@(` or `!(`.
 - `QA_PERF_RUNNER`, `QA_PERF_WORKLOAD`, `QA_PERF_BASELINE`: `record-qa-decision` records `needs-perf-test` as gating only with all three set. Otherwise it records the signal as advisory.
 - `QA_UI_DESIGN_DOC`: unset is reported as a gap.
 

@@ -46,8 +46,8 @@
 //! (`watch::hosted`): a kind with a local pane is read by that pane as a local
 //! lane is, a `status=verb` kind through the provider's status verb as well, a
 //! `status=none` kind (a cloud session) by its pull request alone; a hosted
-//! lane's status file and records are read through the provider. A merged
-//! lane, local or hosted, whose work left nothing behind is closed through
+//! lane's status file and records are read through the provider. A finished
+//! item's merged lane whose work left nothing behind is closed through
 //! `close-lane` at its `lane-exited` or `lane-idle` line, or once per screen
 //! on any other reading.
 
@@ -64,7 +64,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use agent_runtime::clock;
 use agent_runtime::controller::model::{Check, Place, launch_of, record_model_check};
-use agent_runtime::effects::FleetSockets;
+use agent_runtime::effects::{FleetSockets, Operation};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, PANE_DEAD, Pane, PaneFields, PaneState};
 use agent_runtime::observe::{self, IdleTurn, ProcessReading, State, WallAge, WallKind};
@@ -90,7 +90,7 @@ use crate::effects::start_brief;
 use crate::mailbox::Refusal;
 use crate::marker;
 use crate::ops::admission::bind_relaunch_brief;
-use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, RecoveryReason, SettingsBind};
+use crate::ops::lane::{PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, RecoveryReason, SettingsBind};
 use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
 use crate::ops::{CLOUD_KIND, admit_launch_key};
 use crate::settings::{self, Settings, WallRelaunch, WatchSettings};
@@ -1151,6 +1151,55 @@ pub fn in_flight<'a>(fleet: &'a FleetState, item: &str) -> crate::error::Result<
     }
 }
 
+/// The lane a held close's intent names, read at any status: a stopped or
+/// parked lane still owes its close.
+pub enum HeldLane<'a> {
+    /// The lane still holds the attempt the intent recorded.
+    Current(&'a Lane),
+    /// A later attempt holds the lane; the close is not this watch's to resume.
+    Moved,
+    /// The done-cleanup route owns whatever a done lane left.
+    Done,
+}
+
+pub fn held_lane<'a>(
+    fleet: &'a FleetState,
+    intent: &agent_runtime::intent::Intent,
+    members: &LaneMembers,
+) -> crate::error::Result<HeldLane<'a>> {
+    let item = intent.target.as_str();
+    let mut lanes = fleet.lanes.iter().filter(|l| l.item == item);
+    let lane = match (lanes.next(), lanes.next()) {
+        (Some(lane), None) => lane,
+        (None, _) => return Err(lane_refused("lane-missing", &[("item", item)])),
+        (Some(_), Some(_)) => return Err(lane_refused("lane-ambiguous", &[("item", item)])),
+    };
+    // Before the attempt check: a done lane's status no longer matches the
+    // attempt its close recorded.
+    if lane.status == LaneStatus::Done {
+        return Ok(HeldLane::Done);
+    }
+    let phase = crate::ops::cycle::phase_window(lane, &fleet.fleet_log);
+    Ok(if holds_attempt(members, lane, phase) {
+        HeldLane::Current(lane)
+    } else {
+        HeldLane::Moved
+    })
+}
+
+/// Whether `lane` still holds the attempt a held close recorded: the close
+/// verb's own `lane-moved` judgement, so the watch asks no close it refuses.
+pub(crate) fn holds_attempt(
+    members: &LaneMembers,
+    lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
+) -> bool {
+    members.close_attempt.as_ref().map_or_else(
+        || members.lane_since == lane.session_since,
+        |attempt| attempt.matches(lane, phase),
+    )
+}
+
 /// `lane status --item`. The lane is the item's one in-flight record; its
 /// host is read as the observation duty reads it, so a host whose
 /// capability line cannot be read, or whose kind judges no status, leaves
@@ -1190,6 +1239,9 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         "pane_key": observed.pane_key,
         "identity": observed.identity.as_ref().map(|i| identity_word(Some(i))),
         "review_rounds": counters.review_rounds,
+        "review_rounds_with_findings": counters.review_rounds_with_findings,
+        "review_rounds_without_findings": counters.review_rounds_without_findings,
+        "review_round_coverage": counters.review_round_coverage,
         "fix_receipts": counters.fix_receipts,
         "validation_runs": counters.validation_runs,
         "restacks": counters.restacks,
@@ -1344,10 +1396,87 @@ pub(super) fn fail(out: &mut Produced, line: String) {
     out.failed.get_or_insert(line);
 }
 
-/// The watch's own state directory, beside the claim store:
-/// where the account wall records and the relaunch markers live.
+/// The shared state directory, beside the claim store.
 pub fn watch_state_dir(claim_store: &Path) -> &Path {
     claim_store.parent().unwrap_or(claim_store)
+}
+
+pub(super) const FLEET_WATCH_PREFIX: &str = "fleet.";
+
+pub(super) fn fleet_watch_key(fleet_dir: &Path) -> String {
+    // The persistent path digest must survive a watch refresh and follow
+    // aliases of the fleet's state directory.
+    format!(
+        "{FLEET_WATCH_PREFIX}{}",
+        session::claude_owned_key(fleet_dir)
+    )
+}
+
+/// Per-lane files must not share a namespace just because their watches
+/// share the claim store.
+pub fn fleet_watch_state_dir(claim_store: &Path, fleet_path: &Path) -> PathBuf {
+    let fleet_dir = fleet_path.parent().unwrap_or(Path::new("."));
+    watch_state_dir(claim_store).join(fleet_watch_key(fleet_dir))
+}
+
+/// The fleet a watch's lane effects act on, and the claim store its lane
+/// files sit beside: what every close and relaunch checks before it acts,
+/// whether a lanes pass or the reconcile's resume asks it.
+#[derive(Clone, Copy)]
+pub(super) struct EffectFleet<'a> {
+    pub state_dir: &'a Path,
+    pub fleet_path: &'a Path,
+    pub claim_store: &'a Path,
+}
+
+impl EffectFleet<'_> {
+    pub(super) fn lane_files_dir(&self) -> PathBuf {
+        fleet_watch_state_dir(self.claim_store, self.fleet_path)
+    }
+
+    pub(super) fn legacy_relaunch_hold(&self, lane: &Lane) -> Option<String> {
+        super::overseer::legacy_relaunch_hold(
+            watch_state_dir(self.claim_store),
+            lane.window.as_deref().unwrap_or(&lane.item),
+            &lane.item,
+        )
+    }
+
+    pub(super) fn require_effect_fleet(&self) -> Result<(), String> {
+        let target = agent_runtime::record::fleet_path(self.state_dir);
+        if crate::archive::resolve(self.fleet_path) != crate::archive::resolve(&target) {
+            return Err(format!(
+                "watch-effect-fleet-mismatch observed={} target={}",
+                self.fleet_path.display(),
+                target.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_recovery_fleet(&self, lane: &Lane) -> Result<(), String> {
+        self.require_effect_fleet()?;
+        let shared = watch_state_dir(self.claim_store);
+        match hosted::legacy_close_hold(shared, lane).or_else(|| self.legacy_relaunch_hold(lane)) {
+            Some(cause) => Err(cause),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Pass<'_> {
+    pub(super) fn effect_fleet(&self) -> EffectFleet<'_> {
+        EffectFleet {
+            state_dir: self.state_dir,
+            fleet_path: self.fleet_path,
+            claim_store: self.claim_store,
+        }
+    }
+
+    fn pending_relaunch(&self, lane: &str) -> RelaunchPending {
+        let marker = wall::relaunch_marker_path(&self.effect_fleet().lane_files_dir(), lane);
+        relaunch_pending(&marker, self.settings.prepare, self.now)
+    }
 }
 
 fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
@@ -1369,7 +1498,7 @@ fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
             let current = path
                 .metadata()
                 .ok()
-                .filter(|meta| meta.is_file())
+                .filter(|meta| meta.is_file() || meta.is_dir())
                 .map(|meta| [meta.dev(), meta.ino()]);
             let lanes: Vec<_> = binds
                 .into_iter()
@@ -1445,7 +1574,11 @@ pub(super) fn observe_with_runner(
             }
         }
     }
-    hosted::prune_close_markers(pass, &mut out);
+    hosted::prune_close_markers(
+        &pass.effect_fleet().lane_files_dir(),
+        &pass.fleet.lanes,
+        &mut out,
+    );
     hosted::complete_parks(pass, &mut out);
     let sockets = match pass
         .fleet
@@ -1457,9 +1590,19 @@ pub(super) fn observe_with_runner(
             return out;
         }
     };
+    let mut walls = Vec::new();
     let observed: Vec<Observed> = in_flight
         .iter()
         .filter_map(|lane| {
+            if let Some(cause) = pass.effect_fleet().legacy_relaunch_hold(lane) {
+                fail(&mut out, cause);
+                walls.push(WallObservation {
+                    item: lane.item.clone(),
+                    window: lane.window.clone().unwrap_or_default(),
+                    reading: WallReading::Unavailable,
+                });
+                return None;
+            }
             let mut continuation_lane = None;
             let mut host = match hosts.of(lane) {
                 // This kind has no harness for this duty to judge.
@@ -1497,7 +1640,6 @@ pub(super) fn observe_with_runner(
             Some(obs)
         })
         .collect();
-    let mut walls = Vec::new();
     let mut observed_lanes = Vec::new();
     let mut hosted_exits = Vec::new();
     for obs in observed {
@@ -1615,8 +1757,7 @@ fn hosted_exit_unread(
     }) {
         "attempt-changed"
     } else {
-        let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), &obs.name);
-        match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+        match pass.pending_relaunch(&obs.name) {
             RelaunchPending::None => return None,
             RelaunchPending::Pending => "relaunch-pending",
             RelaunchPending::Unreadable { path, cause } => {
@@ -1961,8 +2102,7 @@ fn observe_one(
             // opening it is not news, and its rows wait for the pass that
             // judges the gone window; a marker this pass cannot read is its
             // partial failure, never "not pending".
-            let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
-            match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+            match pass.pending_relaunch(lane) {
                 RelaunchPending::Pending => return reading,
                 RelaunchPending::Unreadable { path, cause } => {
                     fail(
@@ -2328,8 +2468,7 @@ fn continue_lane(
     out: &mut Produced,
 ) {
     let lane = &obs.name;
-    let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
-    match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+    match pass.pending_relaunch(lane) {
         RelaunchPending::None => {}
         // The move this episode started still owns the lane.
         RelaunchPending::Pending => return,
@@ -2510,6 +2649,9 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
     let refused = |out: &mut Produced, reason: &str| refused_as(out, reason, reason);
     if let Some(halt) = halt_reason(obs, pass) {
         return refused_as(out, &halt.mark, &halt.reason);
+    }
+    if let Err(cause) = pass.effect_fleet().require_recovery_fleet(obs.lane) {
+        return refused(out, &cause);
     }
     let RecordRelaunch {
         close,
@@ -3585,6 +3727,7 @@ fn relaunch_request(
     exclude: Option<&str>,
     pass: &Pass,
 ) -> Result<Recovery, String> {
+    pass.effect_fleet().require_recovery_fleet(lane)?;
     let mut moved = lane.clone();
     moved.model.clone_from(&to.model);
     moved.effort.clone_from(&to.effort);
@@ -3628,10 +3771,9 @@ fn relaunch_request(
 
 /// The handoff sentence a lane moved to another harness or provider starts
 /// on (`workflows/handoff.md` § 2), naming the prior session's transcript:
-/// the file the record's bound session id names under the home its last
-/// launch ran in, read on this machine. A session with no file here, or a
-/// store that cannot be read, names no transcript, so the move is refused
-/// with the cause.
+/// the file the record's bound session id names in its last launch's store,
+/// read on this machine. An absent transcript or unreadable store refuses
+/// the move with its cause.
 fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
     let from = lane
         .harness
@@ -3643,18 +3785,31 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "session-unrecorded".to_owned())?;
-    let home = lane
-        .home
-        .as_deref()
-        .or(lane.account.as_deref())
-        .map(PathBuf::from)
-        .or_else(|| agent_runtime::effects::default_home(from))
-        .ok_or_else(|| "home-unrecorded".to_owned())?;
     let cwd = lane
         .mail_root
         .as_deref()
+        .map(Path::new)
         .ok_or_else(|| "checkout-unrecorded".to_owned())?;
-    let transcript = match agent_runtime::effects::fixed_id_file(from, &home, Path::new(cwd), id) {
+    let file = if from == Harness::Pi
+        && let Some(dir) = lane.extra.get(PI_SESSION_DIR)
+    {
+        let dir = dir
+            .as_str()
+            .map(Path::new)
+            .filter(|dir| dir.is_absolute())
+            .ok_or_else(|| "pi-session-dir-invalid".to_owned())?;
+        Operation::pi_resume_file(dir, cwd, id).map(|record| record.path)
+    } else {
+        let home = lane
+            .home
+            .as_deref()
+            .or(lane.account.as_deref())
+            .map(PathBuf::from)
+            .or_else(|| agent_runtime::effects::default_home(from))
+            .ok_or_else(|| "home-unrecorded".to_owned())?;
+        agent_runtime::effects::fixed_id_file(from, &home, cwd, id)
+    };
+    let transcript = match file {
         Reading::Live(file) => file,
         Reading::Gone => return Err(format!("transcript-absent session={id}")),
         Reading::Unreadable { cause } => {
@@ -3709,10 +3864,8 @@ fn start_recovery(
     {
         return Err(cause);
     }
-    let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
-    let log = pass
-        .state_dir
-        .join(format!("wall-relaunch-{}.log", obs.lane.item));
+    let marker = wall::relaunch_marker_path(&pass.effect_fleet().lane_files_dir(), lane);
+    let log = wall::relaunch_log_path(pass.state_dir, &obs.lane.item);
     if let Err(e) = wall::write_relaunch_marker(&marker, &obs.lane.item, pass.now, &log) {
         return Err(format!(
             "marker-unwritten path={} cause={e}",
@@ -4365,6 +4518,9 @@ fn lane_long(
             item: lane.item.clone(),
             age,
             review_rounds: counters.review_rounds,
+            review_rounds_with_findings: counters.review_rounds_with_findings,
+            review_rounds_without_findings: counters.review_rounds_without_findings,
+            review_round_coverage: counters.review_round_coverage,
             fix_receipts: counters.fix_receipts,
             validation_runs: counters.validation_runs,
             restacks: counters.restacks,
@@ -4742,10 +4898,13 @@ pub fn step_of(text: &str) -> String {
     "none".to_owned()
 }
 
-/// The five counts of the `lane-long` line, each a number or `unread`.
+/// The counts and review coverage shared by `lane-long` and `lane status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counters {
     pub review_rounds: String,
+    pub review_rounds_with_findings: String,
+    pub review_rounds_without_findings: String,
+    pub review_round_coverage: &'static str,
     pub fix_receipts: String,
     pub validation_runs: String,
     pub restacks: String,
@@ -4757,6 +4916,9 @@ impl Counters {
         let unread = || "unread".to_owned();
         Counters {
             review_rounds: unread(),
+            review_rounds_with_findings: unread(),
+            review_rounds_without_findings: unread(),
+            review_round_coverage: "unread",
             fix_receipts: unread(),
             validation_runs: unread(),
             restacks: unread(),
@@ -4765,7 +4927,7 @@ impl Counters {
     }
 }
 
-/// The five counts and the stage of the `lane-long` line.
+/// The counts and the stage of the `lane-long` line.
 fn lane_counts(
     lane: &Lane,
     files: Option<Files>,
@@ -4967,9 +5129,8 @@ fn lane_counters(
     (counters, doc)
 }
 
-/// The state directory a local checkout's own files name, as the checkout's
-/// `workflow-state` resolves it: its settings files and private env file
-/// (`settings::state_dir_named`), a relative directory under the common
+/// The state directory a local checkout's files or the account's settings
+/// name (`settings::local_state_dir_named`), a relative directory under the common
 /// root its `.git` names (a linked worktree's gitfile; a `.git` directory,
 /// or none, is the checkout's own root), so a worktree's state is where its
 /// main checkout keeps it. Read off the root the record names alone, never
@@ -5013,8 +5174,8 @@ fn lane_common(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn state_dir_for(root: &Path, common: PathBuf) -> Result<PathBuf, String> {
-    let read = |path: &Path| agent_runtime::settings::read_text(path);
-    let dir = settings::state_dir_named(root, &read).map_err(|e| e.to_string())?;
+    let environment: Vec<_> = std::env::vars_os().collect();
+    let dir = settings::local_state_dir_named(root, &environment).map_err(|e| e.to_string())?;
     Ok(if dir.is_absolute() {
         dir
     } else {
@@ -5101,13 +5262,32 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
     let rounds = first_panel
         + count(doc.get("rereview_cycles"))?
         + count(review.and_then(|r| r.get("iterations")))?;
+    let mut review_stages = 0;
+    let mut positive = 0;
+    let mut quiet = 0;
     let fixes = match doc.get("stages") {
         None | Some(Value::Null) => "unread".to_owned(),
-        Some(Value::Array(stages)) => stages
-            .iter()
-            .filter(|s| s.get("kind").and_then(Value::as_str) == Some("fix"))
-            .count()
-            .to_string(),
+        Some(Value::Array(stages)) => {
+            let mut fixes = 0;
+            for stage in stages {
+                match stage["kind"].as_str() {
+                    Some("fix") => fixes += 1,
+                    Some("review") => {
+                        review_stages += 1;
+                        match stage
+                            .pointer("/review_completion/finding_count")
+                            .and_then(Value::as_u64)
+                        {
+                            Some(0) => quiet += 1,
+                            Some(_) => positive += 1,
+                            None => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            fixes.to_string()
+        }
         Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
             return None;
         }
@@ -5138,8 +5318,20 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
         }
         repeated.len().to_string()
     };
+    let incomplete = !doc.get("stages").is_some_and(Value::is_array)
+        || rounds.max(review_stages) > positive + quiet;
+    let tally = |n: u64| {
+        if n == 0 && incomplete {
+            "unread".to_owned()
+        } else {
+            n.to_string()
+        }
+    };
     Some(Counters {
         review_rounds: rounds.to_string(),
+        review_rounds_with_findings: tally(positive),
+        review_rounds_without_findings: tally(quiet),
+        review_round_coverage: if incomplete { "incomplete" } else { "complete" },
         fix_receipts: fixes,
         validation_runs: validation_runs.map_or_else(|| "unread".to_owned(), |n| n.to_string()),
         restacks: restacks.to_string(),
@@ -5204,6 +5396,52 @@ mod tests {
             panic!("a state object: {text}")
         };
         doc
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the recovery fixture constructs both launch stores and their transcripts"
+    )]
+    fn provider_recovery_names_the_transcript_in_the_launchs_pi_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("checkout");
+        let home = root.join("home");
+        let store = root.join("custom-store");
+        let default_store = session::pi_default_session_dir(&home, &cwd);
+        for dir in [&cwd, &store, &default_store] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let header = json!({"type": "session", "id": "native-id", "cwd": cwd});
+        let custom_file = store.join("custom_native-id.jsonl");
+        let default_file = default_store.join("default_native-id.jsonl");
+        for file in [&custom_file, &default_file] {
+            std::fs::write(file, format!("{header}\n")).unwrap();
+        }
+        let mut lane: Lane = serde_json::from_value(json!({
+            "item": "KEN-6009",
+            "status": "running",
+            "harness": "pi",
+            "home": home,
+            "mail_root": cwd,
+            "session_id": "native-id"
+        }))
+        .unwrap();
+        let legacy = moved_start_brief(&lane, Harness::Codex).unwrap();
+        assert!(legacy.contains(default_file.to_str().unwrap()));
+
+        lane.extra.insert(PI_SESSION_DIR.to_owned(), json!(store));
+        let brief = moved_start_brief(&lane, Harness::Codex).unwrap();
+        assert!(brief.contains(custom_file.to_str().unwrap()));
+        assert!(!brief.contains(default_file.to_str().unwrap()));
+
+        lane.extra
+            .insert(PI_SESSION_DIR.to_owned(), json!("relative"));
+        assert_eq!(
+            moved_start_brief(&lane, Harness::Codex).unwrap_err(),
+            "pi-session-dir-invalid"
+        );
     }
 
     #[test]
@@ -6317,6 +6555,35 @@ mod tests {
             });
             let want = want.map(|w| w.map(str::to_owned));
             assert_eq!(got, want, "{name}");
+        }
+
+        for (name, state, want) in [
+            (
+                "quiet rounds prove zero findings",
+                r#"{"stages":[{"kind":"review","review_completion":{"finding_count":0}},{"kind":"review","review_completion":{"finding_count":0}}]}"#,
+                ["0", "2", "complete"],
+            ),
+            (
+                "unread round does not hide a known trigger",
+                r#"{"stages":[{"kind":"review","review_completion":{"finding_count":1}},{"kind":"review","review_completion":{"finding_count":2}},{"kind":"review","review_completion":{"finding_count":1}},{"kind":"review","review_completion":{"finding_count":null}}]}"#,
+                ["3", "unread", "incomplete"],
+            ),
+            (
+                "unread round beside both known tallies",
+                r#"{"stages":[{"kind":"review","review_completion":{"finding_count":1}},{"kind":"review","review_completion":{"finding_count":0}},{"kind":"review"}]}"#,
+                ["1", "1", "incomplete"],
+            ),
+        ] {
+            let counts = counters_of(&doc(state), none).unwrap();
+            assert_eq!(
+                [
+                    counts.review_rounds_with_findings.as_str(),
+                    counts.review_rounds_without_findings.as_str(),
+                    counts.review_round_coverage,
+                ],
+                want,
+                "{name}"
+            );
         }
     }
 

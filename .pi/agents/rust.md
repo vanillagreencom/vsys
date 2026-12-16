@@ -2,7 +2,7 @@
 name: rust
 description: "Rust implementation specialist for non-Iced code. Use for domain logic, systems programming, and project-defined performance work."
 tags: performance
-deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, question
+deny-tools: question
 allowed-subagents: scout
 model: standard:high
 effort: high

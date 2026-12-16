@@ -15,11 +15,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::confine::{self, CopilotLaunch};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Place};
 use agent_runtime::launch::{
     COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, ContextTier, LaunchCommand,
-    LaunchIntent, Permission, QuestionTool, Resume, shell_quote,
+    LaunchIntent, Permission, QuestionTool, Resume, configure_pi_worker, shell_quote,
 };
 use agent_runtime::reading::Reading;
 use agent_runtime::rows;
@@ -31,7 +32,10 @@ use serde_json::{Value, json};
 use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refused};
 use crate::error::{Error, Result};
 use crate::marker;
-use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE, TmuxLaunchRoute};
+use crate::ops::lane::{
+    COPILOT_LAUNCH, HOST_START_REFUSED, PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE,
+    TmuxLaunchRoute,
+};
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
@@ -294,8 +298,8 @@ type Owner<'a> = &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<ResumeFile>;
 /// The route a launch of `lane` takes under `r`: a lane bound to no
 /// session, or whose harness word differs, or whose item holds a standing
 /// handoff that says `fresh`, starts fresh; a bound session under the same
-/// harness and account resumes. Pi resumes by session file, which the
-/// record does not carry, so a Pi lane starts fresh and says so. A Claude
+/// harness and account resumes. A confined Pi lane reads its fixed id in the
+/// directory its previous launch recorded, then resumes by that file. A Claude
 /// Code relaunch on another account resumes where the request's account's
 /// home holds the session for the lane's directory; any other relaunch on
 /// another account starts fresh with `account-switched`. A same-account
@@ -341,7 +345,12 @@ fn relaunch_route(
         r,
         handoff,
         destination.as_ref().map(|kept| kept.home.as_path()),
-        &|harness, home, cwd, id| operation.resume_file(harness, home, cwd, id),
+        &|harness, home, cwd, id| match harness {
+            Harness::Pi => Operation::pi_resume_file(home, cwd, id),
+            Harness::Claude | Harness::Codex | Harness::Copilot => {
+                operation.resume_file(harness, home, cwd, id)
+            }
+        },
     );
     Ok(match route {
         Route::Resume {
@@ -384,11 +393,32 @@ fn route_of(
             cause: Some("harness-switched"),
         };
     };
-    if harness == Harness::Pi {
-        return Route::Fresh {
-            cause: Some("resume-file-unknown"),
-        };
-    }
+    let pi_dir = if harness == Harness::Pi {
+        if !matches!(surface_of(r.host.as_deref()), Surface::Local(()))
+            || confine::answer(confine::Host::this(), harness) != confine::Answer::Confined
+        {
+            return Route::Fresh {
+                cause: Some("resume-file-unknown"),
+            };
+        }
+        match lane.extra.get(PI_SESSION_DIR) {
+            None => {
+                return Route::Fresh {
+                    cause: Some("resume-file-unknown"),
+                };
+            }
+            Some(dir) => match dir.as_str().map(Path::new) {
+                Some(dir) if dir.is_absolute() => Some(dir),
+                _ => {
+                    return Route::Refuse {
+                        cause: "pi-session-dir-invalid",
+                    };
+                }
+            },
+        }
+    } else {
+        None
+    };
     let switched = lane.account != r.account;
     // Claude Code alone resumes across accounts. No cross-account resume of
     // a Codex or Copilot session has been observed, a Codex balance lifts
@@ -409,10 +439,10 @@ fn route_of(
     // that cannot be read refuses before any window, never a resume of an
     // unproven session nor a fresh start over one that may stand.
     let cwd = match harness {
-        Harness::Claude => lane.mail_root.as_deref().map(Path::new),
-        Harness::Codex | Harness::Copilot | Harness::Pi => Some(Path::new("")),
+        Harness::Claude | Harness::Pi => lane.mail_root.as_deref().map(Path::new),
+        Harness::Codex | Harness::Copilot => Some(Path::new("")),
     };
-    let file = if let (Some(home), Some(cwd)) = (destination, cwd) {
+    let file = if let (Some(home), Some(cwd)) = (pi_dir.or(destination), cwd) {
         match owner(harness, home, cwd, &session_id) {
             Reading::Live(ResumeFile {
                 path,
@@ -457,6 +487,10 @@ fn route_of(
             }
             Reading::Unreadable { cause } => return Route::Refuse { cause },
         }
+    } else if harness == Harness::Pi {
+        return Route::Refuse {
+            cause: "pi-session-cwd-missing",
+        };
     } else {
         None
     };
@@ -584,6 +618,7 @@ struct LaunchPrep {
     home: Option<PathBuf>,
     /// The launch names no home (`LaunchHome::cleared`).
     home_implicit: bool,
+    pi_session_dir: Option<PathBuf>,
     server: Server,
     session: String,
     command: LaunchCommand,
@@ -636,6 +671,7 @@ fn prepare_launch(
     lane: &Lane,
     fleet: Fleet,
     route: &Route,
+    copilot: Option<&CopilotLaunch>,
 ) -> std::result::Result<LaunchPrep, Unready> {
     let harness = Harness::parse(&r.harness)
         .ok_or_else(|| refused("harness-unknown", &[("harness", &r.harness)]))?;
@@ -714,6 +750,10 @@ fn prepare_launch(
         ),
     };
     let permission = r.permission_words();
+    let confinement = copilot.map_or_else(
+        || confine::answer(confine::Host::this(), harness),
+        CopilotLaunch::confinement,
+    );
     let homes = launch_home(
         &settings.inherited(),
         harness,
@@ -722,6 +762,8 @@ fn prepare_launch(
         kept.as_ref(),
         &cwd,
         LaunchPurpose::Lane {
+            copilot_confined: harness == Harness::Copilot
+                && confinement == confine::Answer::Confined,
             bypass: agent_runtime::launch::full_bypass(
                 harness,
                 settings.launch.permission.get()?,
@@ -729,13 +771,41 @@ fn prepare_launch(
             ),
         },
     )?;
-    let floor = match (route, &homes.sessions) {
-        (Route::Resume { session_id, .. }, _) => SessionFloor::Fixed(session_id.clone()),
-        (Route::Fresh { .. }, Some(home)) => operation.session_floor(harness, home, &cwd)?,
-        (Route::Fresh { .. }, None) => SessionFloor::Baseline(Vec::new()),
-        (Route::Refuse { .. }, _) => {
+    if harness == Harness::Pi
+        && let Some(home) = homes.sessions.as_deref()
+    {
+        gate::local_pi_model(home, r.model.as_deref()).map_err(Unready::Gate)?;
+    }
+    let pi_worker = harness == Harness::Pi && confinement == confine::Answer::Confined;
+    let pi_session_dir = if pi_worker {
+        let home = homes
+            .sessions
+            .as_deref()
+            .ok_or_else(|| refused("home-unresolved", &[]))?;
+        Some(match route {
+            Route::Resume { .. } => {
+                record::field::<PathBuf>(Path::new(&r.mail_root), &lane.extra, PI_SESSION_DIR)?
+                    .ok_or_else(|| refused("pi-session-dir-missing", &[]))?
+            }
+            Route::Fresh { .. } | Route::Refuse { .. } => operation.pi_session_dir(home, &cwd)?,
+        })
+    } else {
+        None
+    };
+    let floor = match (route, pi_session_dir.as_deref(), &homes.sessions) {
+        (Route::Resume { session_id, .. }, _, _) => SessionFloor::Fixed(session_id.clone()),
+        (Route::Fresh { .. }, Some(_), _) => operation.pi_session_floor()?,
+        (Route::Fresh { .. }, None, Some(home)) => {
+            operation.session_floor(harness, home, &cwd, copilot)?
+        }
+        (Route::Fresh { .. }, None, None) => SessionFloor::Baseline(Vec::new()),
+        (Route::Refuse { .. }, _, _) => {
             unreachable!("a refuse route fails before prepare_launch")
         }
+    };
+    let fresh_session_id = match route {
+        Route::Fresh { .. } => floor.session_id(),
+        Route::Resume { .. } | Route::Refuse { .. } => None,
     };
     let (mut intent, _) = build_launch(
         &settings.launch,
@@ -752,15 +822,15 @@ fn prepare_launch(
             permission: None,
             question_tool: QuestionTool::Off,
             compaction: lane_compaction(harness),
-            session_id: match route {
-                Route::Fresh { .. } => floor.session_id(),
-                Route::Resume { .. } | Route::Refuse { .. } => None,
-            },
+            session_id: fresh_session_id.filter(|_| !pi_worker),
             extra_args: &permission,
             opener: &super::opener_env(harness, r.model.as_deref()),
             claude_sign_in: lane_sign_in(settings, harness, r, operation.wall_secs())?,
         },
     )?;
+    if let Some(copilot) = copilot {
+        intent.program = Some(copilot.program().to_owned());
+    }
     lane_words(
         &mut intent,
         &cwd,
@@ -770,24 +840,50 @@ fn prepare_launch(
     if homes.cleared {
         intent.env_remove.push(harness.home_var().to_owned());
     }
-    if let Route::Resume { session_id, .. } = route {
+    if let Route::Resume {
+        session_id, file, ..
+    } = route
+    {
         intent.resume = Some(Resume {
             session_id: session_id.clone(),
-            session_file: None,
+            session_file: if pi_worker { file.clone() } else { None },
         });
+    }
+    if pi_worker && intent.program.is_none() {
+        let binary = crate::ready::on_path(harness.binary())
+            .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
+        intent.program = Some(
+            std::path::absolute(&binary)
+                .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
+        );
     }
     let granted = super::grants::of(
         operation,
         settings,
         &cwd,
-        harness,
-        r.account.as_deref().map(Path::new),
-        &homes,
-        lane,
+        &super::grants::LaneLaunch {
+            harness,
+            account: r.account.as_deref().map(Path::new),
+            homes: &homes,
+            lane,
+            session_id: floor.session_id(),
+            confinement,
+            pi_session_dir: pi_session_dir.as_deref(),
+            pi_program: intent.program.as_deref(),
+            model: intent.model.as_deref(),
+        },
     )?;
+    if let Some(dir) = &pi_session_dir {
+        configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
+    }
+    if granted.clears_claude_project_name() {
+        // The bridge's path resolver and the Claude child must use the same cwd slug.
+        intent.env_remove.push(CLAUDE_PROJECT_NAME_VAR.to_owned());
+    }
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
     }
+    intent.env.extend(granted.user_settings_env());
     intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
@@ -812,6 +908,7 @@ fn prepare_launch(
         target: Target::new(&settings.engine.harness_binaries, harness)?,
         home: homes.sessions,
         home_implicit: homes.cleared,
+        pi_session_dir,
         server: fleet.server,
         session: fleet.session,
         command,
@@ -927,6 +1024,10 @@ fn launch_pane_gone(
     observation: Value,
 ) -> Result<EffectOutcome> {
     let mut observation = observation;
+    let cause = opened
+        .tmux()
+        .and_then(|tmux| operation.startup_refusal(&tmux.pane))
+        .unwrap_or(cause);
     observation["cause"] = json!(cause);
     if let Some(identity) = &opened.identity {
         observation["identity"] = json!(match operation.read_process(identity)? {
@@ -1024,9 +1125,14 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         .selection
         .is_some_and(|s| s.relaunch);
     let mut outcome = match surface {
-        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route)?,
+        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route, intent)?,
         Surface::Hosted(provider) => {
-            let mut sandbox = HostSandbox::default();
+            let mut sandbox = HostSandbox {
+                writing_relaunch: intent
+                    .extra
+                    .contains_key(crate::ops::lane::WRITING_RELAUNCH),
+                ..HostSandbox::default()
+            };
             let mut outcome =
                 hosted_launch(run, operation, r, lane, provider, relaunch, &mut sandbox)?;
             if sandbox.stands {
@@ -1045,9 +1151,11 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             // nothing: its disk, session and mailbox went with the sandbox.
             if sandbox.start == Some(hosted::Started::Unknown) {
                 outcome.annotate("host_start", json!(hosted::ITEM_UNKNOWN));
-                route = Route::Fresh {
-                    cause: Some("sandbox-absent"),
-                };
+                if !sandbox.writing_relaunch {
+                    route = Route::Fresh {
+                        cause: Some("sandbox-absent"),
+                    };
+                }
             }
             if outcome.failed()
                 && sandbox.park.is_some_and(|park| {
@@ -1110,6 +1218,9 @@ fn open_and_confirm(
     {
         opening.hosted_mail_root.clone_from(mail_root);
         opening.session_rows_at_launch = *session_rows_at_launch;
+    }
+    if let Sessions::Store { pi_session_dir, .. } = &sessions {
+        opening.pi_session_dir = pi_session_dir.map(Path::to_path_buf);
     }
     // The relaunch has retired the predecessor. Read its last possible
     // row now, before the new window can start a hook, and keep the
@@ -1278,9 +1389,28 @@ fn local_launch(
     lane: &Lane,
     fleet: Fleet,
     route: &Route,
+    intent: &Intent,
 ) -> Result<EffectOutcome> {
     let cwd = PathBuf::from(&r.mail_root);
-    let prep = match prepare_launch(&operation, run.settings, r, lane, fleet, route) {
+    let admitted = record::field(run.engine.path, &intent.extra, COPILOT_LAUNCH)?;
+    let copilot = match (Harness::parse(&r.harness), admitted) {
+        (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings) {
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                return Ok(operation.settle(Word::Failed, refusal_observation(&error)));
+            }
+        },
+        (_, admitted) => admitted,
+    };
+    let prep = match prepare_launch(
+        &operation,
+        run.settings,
+        r,
+        lane,
+        fleet,
+        route,
+        copilot.as_ref(),
+    ) {
         Ok(prep) => prep,
         // A harness, session, directory, program or brief the effect cannot
         // resolve: `failed` before anything opens, never a bare refusal.
@@ -1310,14 +1440,17 @@ fn local_launch(
     if let Some(path) = &view {
         operation.record_seat_view(path.clone())?;
     }
-    if let Err(e) = prep.granted.write() {
-        return Ok(rollback_local_views(
-            operation.settle(Word::Failed, refusal_observation(&e)),
-            Some(&cwd),
-            &r.item,
-            view.as_deref(),
-        ));
-    }
+    let user_bind = match prep.granted.write() {
+        Ok(bind) => bind,
+        Err(e) => {
+            return Ok(rollback_local_views(
+                operation.settle(Word::Failed, refusal_observation(&e)),
+                Some(&cwd),
+                &r.item,
+                view.as_deref(),
+            ));
+        }
+    };
     // The tree's setups run once what the grants bind stands: a confined
     // lane's under its own words, before the window as every launch's.
     if let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command) {
@@ -1342,6 +1475,7 @@ fn local_launch(
             home: prep.home.as_deref(),
             home_implicit: prep.home_implicit,
             cwd: &cwd,
+            pi_session_dir: prep.pi_session_dir.as_deref(),
         },
         |pane| match context {
             Some(context) => context.bind_pane(pane),
@@ -1360,7 +1494,7 @@ fn local_launch(
     if let Some(cause) = &prep.command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
-    if let Value::Object(granted) = prep.granted.record() {
+    if let Value::Object(granted) = prep.granted.record(user_bind) {
         for (key, value) in granted {
             outcome.annotate(&key, value);
         }
@@ -1385,8 +1519,11 @@ fn rollback_local_views(
         let removed = mail_root
             .ok_or_else(|| refused("grant-view-root-missing", &[("item", item)]))
             .and_then(|root| super::grants::remove_views(root, item, view));
-        if let Err(e) = removed {
-            outcome.annotate("seat_view_cleanup", refusal_observation(&e));
+        match removed {
+            Ok(true) => outcome.annotate(state::SEAT_VIEW_CLEANED, json!(true)),
+            // Absence at the launch path alone leaves relocation for close to read.
+            Ok(false) => {}
+            Err(e) => outcome.annotate("seat_view_cleanup", refusal_observation(&e)),
         }
     }
     outcome
@@ -1396,6 +1533,8 @@ fn rollback_local_views(
 /// the launch's word.
 #[derive(Default)]
 struct HostSandbox {
+    /// A writing relaunch was admitted on the retained worktree.
+    writing_relaunch: bool,
     /// The stderr of the create that answered, which the record keeps
     /// whatever later step fails.
     notices: crate::provider::Notices,
@@ -1449,6 +1588,49 @@ fn sandbox_kept(
         }
 }
 
+/// Before allocating a gateway lane, judge its budget again on the chosen
+/// provider. The preparing intent already reserves a slot, so leave its
+/// charge out of the projection that adds the candidate.
+fn gateway_launch_account(
+    run: &Run,
+    r: &LaunchLane,
+    provider: &str,
+    account: &str,
+) -> std::result::Result<String, Value> {
+    use agent_runtime::accounts::{PickAnswer, PickRequest, ReadTime};
+
+    let request = PickRequest {
+        model: r.model.clone(),
+        lane: Some(account.to_owned()),
+        projected: true,
+        ..PickRequest::new(Harness::Pi)
+    };
+    let answer = super::lane_operation::pick_account(
+        run.settings,
+        run.engine.path,
+        provider,
+        Some(&r.item),
+        &request,
+        ReadTime {
+            snapshot: run.engine.env.now_secs,
+            clock: run.engine.clock,
+        },
+    );
+    let PickAnswer::Lane(judged) = answer else {
+        return Err(json!({
+            "cause": "gateway-budget-unavailable",
+            "account": account,
+            "pick": answer.reply(),
+        }));
+    };
+    judged.row.raw["launch_account"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != account && *name != "vercel-ai-gateway")
+        .map(str::to_owned)
+        .ok_or_else(|| json!({"cause": "gateway-launch-account-unavailable", "account": account}))
+}
+
 /// A hosted lane: the provider's `create` (and `wait`), the launch record
 /// verified on the host, then the fleet window running the ssh client
 /// whose one typed line starts the harness under the provider's prefix, or,
@@ -1496,7 +1678,7 @@ fn hosted_launch(
         }
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
     };
-    let (Some(account), Some(repo)) = (r.account.as_deref(), r.repo.as_deref()) else {
+    let (Some(account), Some(repo)) = (r.account.as_deref(), lane.repo.as_deref()) else {
         return failed(operation, "host-request-incomplete");
     };
     let launch_host = match run.settings.engine.launch_host.get() {
@@ -1531,6 +1713,14 @@ fn hosted_launch(
         Ok(mode) => lane_brief(&opening, lane, harness, &r.item, mode),
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
     };
+    let launch_account = if harness.pool(r.model.as_deref().unwrap_or_default()) == "gateway" {
+        match gateway_launch_account(run, r, provider, account) {
+            Ok(name) => name,
+            Err(observation) => return Ok(operation.settle(Word::Failed, observation)),
+        }
+    } else {
+        account.to_owned()
+    };
     // `create --relaunch` resumes on the sandbox the item's work stands in.
     // A provider holding the stop-sandbox and start pair (`park=verb`) may
     // refuse a create over a standing sandbox no start took up as another
@@ -1550,6 +1740,12 @@ fn hosted_launch(
             && match caps.park {
                 ParkKind::None => false,
                 ParkKind::Verb => match hosted::lists_item(&scripts, provider, &r.item) {
+                    Ok(None) if sandbox.writing_relaunch => {
+                        return failed(
+                            operation,
+                            crate::ops::lane::WRITING_RELAUNCH_SANDBOX_ABSENT,
+                        );
+                    }
                     Ok(state) => state.is_some(),
                     Err(cause) => return failed(operation, &format!("host-list-failed {cause}")),
                 },
@@ -1564,9 +1760,16 @@ fn hosted_launch(
         sandbox.start = started.as_ref().ok().copied();
         match started {
             Ok(hosted::Started::Up) => sandbox.stands = true,
+            Ok(hosted::Started::Unknown) if sandbox.writing_relaunch => {
+                return failed(operation, crate::ops::lane::WRITING_RELAUNCH_SANDBOX_ABSENT);
+            }
             Ok(hosted::Started::Unknown) => relaunch = false,
             Err(hosted::Asked::Failed(cause)) => {
-                return failed(operation, &format!("host-start-failed {cause}"));
+                let mut outcome = failed(operation, &format!("host-start-failed {cause}"))?;
+                if sandbox.writing_relaunch {
+                    outcome.annotate("host_start", json!(HOST_START_REFUSED));
+                }
+                return Ok(outcome);
             }
             Err(hosted::Asked::Unknown(cause)) => {
                 return Ok(preparing_held(operation, HOST_START, provider, &cause));
@@ -1583,7 +1786,7 @@ fn hosted_launch(
         &r.item,
         repo,
         &r.harness,
-        account,
+        &launch_account,
         hosted::CreateOptions {
             relaunch,
             admission: caps.admission,
@@ -1672,7 +1875,7 @@ fn hosted_launch(
     let write =
         |path: &str, text: &str| hosted::put(&scripts, provider, &r.item, path, text.as_bytes());
     let prepared = match harness {
-        Harness::Pi => gate::hosted_pi(&read, pi_root.as_ref(), &created.path),
+        Harness::Pi => gate::hosted_pi(&read, pi_root.as_ref(), &created.path, r.model.as_deref()),
         Harness::Claude if bypass && !claude_launch_consent => {
             trust::hosted_claude_consent(&read, &write)
                 .map_err(|cause| format!("{cause} host={provider}"))
@@ -2721,6 +2924,7 @@ enum Sessions<'a> {
         /// The launch named no home (`LaunchHome::cleared`).
         home_implicit: bool,
         cwd: &'a Path,
+        pi_session_dir: Option<&'a Path>,
     },
     Hosted {
         mail_root: Option<String>,
@@ -2755,7 +2959,12 @@ fn launch_outcome(
                     observation["note"] = json!("session-hosted");
                     (None, mail_root)
                 }
-                Sessions::Store { home, cwd, .. } => {
+                Sessions::Store {
+                    home,
+                    cwd,
+                    pi_session_dir,
+                    ..
+                } => {
                     let session_id = match &opened.session_id {
                         Some(id) => Some(id.clone()),
                         None => {
@@ -2768,7 +2977,14 @@ fn launch_outcome(
                                     None
                                 }
                                 Some(home) => {
-                                    match operation.appeared_session(harness, &home, cwd, opened)? {
+                                    let binding = match pi_session_dir {
+                                        Some(dir) => {
+                                            operation.appeared_pi_session(dir, cwd, opened)?
+                                        }
+                                        None => operation
+                                            .appeared_session(harness, &home, cwd, opened)?,
+                                    };
+                                    match binding {
                                         Binding::Bound(session) => Some(session.session_id),
                                         Binding::Absent => {
                                             observation["note"] = json!("session-unbound");
@@ -3039,8 +3255,8 @@ fn judge_opened(
     let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
     let hosted = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_));
     let owns = |name: &str| (hosted && name == "ssh") || target.owns(name);
-    let (foreground, state) =
-        match operation.read_pane(&pane, harness, &owns, opened.identity.as_ref())? {
+    let (foreground, mut state, screen) =
+        match operation.read_pane_screen(&pane, harness, &owns, opened.identity.as_ref())? {
             Reading::Live(read) => read,
             Reading::Gone => {
                 return launch_pane_gone(
@@ -3098,6 +3314,7 @@ fn judge_opened(
                 home: home.as_deref(),
                 home_implicit: opened.home_implicit,
                 cwd: &cwd,
+                pi_session_dir: opened.pi_session_dir.as_deref(),
             }
         };
         // The session the launch resolved, never the one tmux reports for
@@ -3115,6 +3332,17 @@ fn judge_opened(
         )?;
         outcome.annotate("reconcile", json!("launch"));
         return Ok(outcome);
+    }
+    // Pi's session_start event carries session context without the terminal
+    // state needed to identify a startup screen holding the brief.
+    if harness == Harness::Pi
+        && let agent_runtime::observe::State::Unjudged { cause } = &mut state
+        && cause.as_str() == "composer-undrawn"
+        && screen.contains("Radius extends your Pi")
+        && screen.contains("enter to sign up")
+        && screen.contains("escape to return")
+    {
+        *cause = "startup-screen-blocks-brief".to_owned();
     }
     let mut observation = pending_observation(&reading, &state);
     observation["reconcile"] = json!("launch");
@@ -3395,6 +3623,7 @@ mod tests {
                 home: None,
                 home_implicit: false,
                 cwd: &root,
+                pi_session_dir: None,
             },
             "fleet",
             "KEN-7",
@@ -3478,7 +3707,7 @@ mod tests {
             judge_account: false,
             refresh: false,
             desktop: false,
-            read_only: false,
+            read_only: None,
             brief_file: None,
             repo_dir: None,
             scope_range: None,

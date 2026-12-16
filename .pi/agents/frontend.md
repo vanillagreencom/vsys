@@ -2,7 +2,7 @@
 name: frontend
 description: "Declarative UI specialist for TypeScript/React web, mobile and terminal views, plus all Quickshell QML and its JavaScript, view and non-view. Use for view layers, their UI messages and Quickshell QML, not non-UI shell, Python, TypeScript or Go runtime logic, or Iced."
 tags: ui
-deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, question
+deny-tools: question
 allowed-subagents: scout
 model: standard:high
 effort: high

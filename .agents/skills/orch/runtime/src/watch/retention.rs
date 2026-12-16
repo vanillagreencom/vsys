@@ -42,6 +42,7 @@ use agent_runtime::rows;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::lanes::fleet_watch_state_dir;
 use crate::archive::{name_of, read_dir};
 use crate::error::Result;
 use crate::mailbox::Mailbox;
@@ -449,6 +450,9 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     let Some(mut intent) = prune::expired(path, row, cutoff) else {
         return Ok(None);
     };
+    if state::pending_seat_view(&intent).is_some() {
+        return Ok(None);
+    }
     if Path::new(&intent.id)
         .file_name()
         .and_then(|name| name.to_str())
@@ -490,28 +494,76 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     Ok(Some(files))
 }
 
-/// An old relaunch marker still names the launch result until the observer
-/// reads and clears it.
-fn relaunching(dir: &Path) -> Result<BTreeSet<String>> {
-    read_dir(dir)?
+fn legacy_view_gone(view: &state::LegacySeatView) -> Result<bool> {
+    use agent_runtime::confine::{pi_sign_in_backing, pi_sign_in_path};
+
+    // A legacy close could confirm with both the checkout and its view
+    // missing, before it checked the Pi backing for this grants receipt.
+    let Some(root) = pi_sign_in_path() else {
+        return Ok(false);
+    };
+    let backing = pi_sign_in_backing(&root, &view.path.with_file_name("grants.json"));
+    let gone = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(agent_runtime::Error::io("inspect legacy seat view", path, e).into()),
+        }
+    };
+    if !gone(&view.path)? || !gone(&backing)? {
+        return Ok(false);
+    }
+    let Some(main) = crate::effects::legacy_mailbox_root(&view.checkout, &view.path)? else {
+        return Ok(false);
+    };
+    if main == view.checkout.root {
+        return Ok(true);
+    }
+    let moved = crate::effects::seat_view_path(main, &view.item);
+    if !gone(&moved)? {
+        return Ok(false);
+    }
+    // Removal moves a colliding mailbox into a held stage beside its final
+    // destination. A removal scoped to another item can hold this box too.
+    let prefix = format!(".{}.", view.item);
+    let mailboxes = moved
+        .parent()
+        .and_then(Path::parent)
+        .expect("view is in its mailbox");
+    for stage in read_dir(mailboxes)? {
+        let name = name_of(&stage);
+        if !name.starts_with(".remove-") && !name.starts_with(&prefix) {
+            continue;
+        }
+        let is_directory = |path: &Path| -> Result<bool> {
+            std::fs::symlink_metadata(path)
+                .map(|meta| meta.is_dir())
+                .map_err(|e| agent_runtime::Error::io("inspect held mailbox", path, e).into())
+        };
+        if !is_directory(&stage)? || !gone(&stage.join(&view.item))? {
+            return Ok(false);
+        }
+        let boxes = read_dir(&stage)?;
+        if boxes.len() > 1 || (boxes.len() == 1 && !is_directory(&boxes[0])?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A scoped marker holds its item until settlement. A shared file can
+/// hold a candidate lane, whose record the operator needs to settle it.
+fn relaunching(dir: &Path, shared: &Path, lanes: &[Value]) -> Result<BTreeSet<String>> {
+    let mut items = super::overseer::relaunch_markers(dir)?
         .into_iter()
-        .filter(|path| {
-            let name = name_of(path);
-            name.starts_with("wall-relaunch.") && !name.ends_with(".exit")
-        })
-        .map(|path| {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| agent_runtime::Error::io("read", &path, e))?;
-            let marker: Value = serde_json::from_str(&text)?;
-            field(&marker, "item").map(str::to_owned).ok_or_else(|| {
-                agent_runtime::Error::refused(
-                    "relaunch-item-unreadable",
-                    &[("path", &path.display().to_string())],
-                )
-                .into()
-            })
-        })
-        .collect()
+        .map(|(_, marker)| marker.map(|marker| marker.item))
+        .collect::<Result<BTreeSet<_>>>()?;
+    items.extend(lanes.iter().filter_map(|lane| {
+        let item = field(lane, "item")?;
+        let window = field(lane, "window").unwrap_or(item);
+        super::overseer::legacy_relaunch_hold(shared, window, item).map(|_| item.to_owned())
+    }));
+    Ok(items)
 }
 
 /// The last launches and transitions support the lane's pane identity,
@@ -724,7 +776,7 @@ struct Places<'a> {
     progress: PathBuf,
     overseer: PathBuf,
     server: Option<PathBuf>,
-    relaunch_dir: &'a Path,
+    claim_store: &'a Path,
     /// The main checkout whose scratch the pass judges, `None` for a pass
     /// that judges none.
     scratch: Option<Checkout>,
@@ -739,25 +791,42 @@ struct Checkout {
 }
 
 /// The judgement: the records at `fleet`, the directory beside it and the
-/// [`Places`], at `now`. The fleet is read once, before every selection
-/// read, and a record's stamp is taken before the read that selects it.
+/// [`Places`], at `now`. Stamp each record before it is read for selection.
 fn plan(
     fleet: &Path,
     paths: &Paths,
     project: &Path,
     places: &Places<'_>,
+    locking: Locking,
     days: u32,
     now: u64,
 ) -> Result<Plan> {
     let cutoff = cutoff(now, days);
-    let doc = load(fleet)?;
+    let mut doc = load(fleet)?;
+    if let Some(doc) = doc.as_mut().filter(|_| places.baseline.is_some()) {
+        let mut cleaned = Vec::new();
+        for (index, view) in
+            state::legacy_cleaned_seat_views(fleet, array(doc, "lanes"), array(doc, "intents"))
+        {
+            if legacy_view_gone(&view)? {
+                cleaned.push(index);
+            }
+        }
+        if !cleaned.is_empty() {
+            prune::record_cleaned_seat_views(fleet, locking, doc, &cleaned)?;
+        }
+    }
     let empty = Document::new();
     let record = doc.as_ref().unwrap_or(&empty);
     let intents = array(record, "intents");
     let fleet_log = array(record, "fleet_log");
     let lanes = array(record, "lanes");
     let relaunching = match places.baseline {
-        Some(_) => relaunching(places.relaunch_dir)?,
+        Some(_) => relaunching(
+            &fleet_watch_state_dir(places.claim_store, fleet),
+            super::lanes::watch_state_dir(places.claim_store),
+            lanes,
+        )?,
         None => BTreeSet::new(),
     };
     let held: BTreeSet<&str> = prune::queue(record)
@@ -1072,7 +1141,7 @@ fn judged_pass(
             progress: settings.store.progress_report_dir.clone(),
             overseer: crate::watch::mail::overseer_dir(&reach.mail_root),
             server: reach.socket,
-            relaunch_dir: super::lanes::watch_state_dir(&settings.claim_store),
+            claim_store: &settings.claim_store,
             scratch: watch
                 .as_ref()
                 .and_then(|pass| pass.scratch)
@@ -1082,6 +1151,7 @@ fn judged_pass(
                 }),
             baseline: watch.map(|pass| pass.baseline),
         },
+        locking,
         settings.retention_days.get()?,
         now,
     )?;
@@ -1547,8 +1617,9 @@ mod tests {
         })
     }
 
+    include!("retention_tests/tests.rs");
     #[test]
-    fn retention_reads_wall_relaunch_markers_from_the_claim_store() {
+    fn retention_holds_rows_only_for_its_fleets_relaunch_markers() {
         let world = tempfile::tempdir().unwrap();
         let root = world.path().canonicalize().unwrap();
         let fleet_dir = root.join("fleet");
@@ -1571,12 +1642,23 @@ mod tests {
             serde_json::to_vec(&json!({"lanes": [&anchor, &lane], "intents": [&launch]})).unwrap(),
         )
         .unwrap();
-        let marker = crate::ops::wall::relaunch_marker_path(&watch_dir, item);
+        let claims = watch_dir.join("claims");
+        let files = fleet_watch_state_dir(&claims, &fleet);
+        let marker = crate::ops::wall::relaunch_marker_path(&files, item);
         crate::ops::wall::write_relaunch_marker(
             &marker,
             item,
             NOW,
             &watch_dir.join("relaunch.log"),
+        )
+        .unwrap();
+        let other_fleet = record::fleet_path(&root.join("other"));
+        let other_files = fleet_watch_state_dir(&claims, &other_fleet);
+        crate::ops::wall::write_relaunch_marker(
+            &crate::ops::wall::relaunch_marker_path(&other_files, item),
+            item,
+            NOW,
+            &watch_dir.join("other-relaunch.log"),
         )
         .unwrap();
         let ctx = Context {
@@ -1606,6 +1688,15 @@ mod tests {
         assert_eq!(protected["intents"], json!([launch]));
 
         std::fs::remove_file(marker).unwrap();
+        let legacy = crate::ops::wall::relaunch_marker_path(&watch_dir, item);
+        let legacy_exit = super::super::overseer::relaunch_exit_path(&legacy);
+        std::fs::write(&legacy_exit, "0\n").unwrap();
+        prune(&ctx, &tick).unwrap();
+        let protected = state::load(&fleet).unwrap().unwrap().doc;
+        assert_eq!(protected["lanes"], json!([anchor, lane]));
+        assert_eq!(protected["intents"], json!([launch]));
+        assert_eq!(std::fs::read_to_string(&legacy_exit).unwrap(), "0\n");
+        std::fs::remove_file(legacy_exit).unwrap();
         prune(&ctx, &tick).unwrap();
         let released = state::load(&fleet).unwrap().unwrap().doc;
         assert_eq!(released["lanes"], json!([anchor]));
@@ -1687,6 +1778,23 @@ mod tests {
             &old,
         );
         caller_bound["handed_from"] = owner;
+        let mut pending_view = intent(
+            "launch-with-pending-view",
+            EffectOp::LaunchSession,
+            "KEN-2",
+            "failed",
+            &old,
+        );
+        pending_view["seat_view"] = json!(root.join("tmp/lane-mail/KEN-2/seat-views"));
+        let mut cleaned_view = intent(
+            "launch-with-cleaned-view",
+            EffectOp::LaunchSession,
+            "KEN-2",
+            "failed",
+            &old,
+        );
+        cleaned_view["seat_view"] = pending_view["seat_view"].clone();
+        cleaned_view["seat_view_cleaned"] = json!(true);
         let latest = intent(
             "launch-parked",
             EffectOp::LaunchSession,
@@ -1758,6 +1866,7 @@ mod tests {
         );
         unreadable["completed_at"] = json!("?");
         let kept = [
+            pending_view,
             latest,
             current_start,
             caller_bound,
@@ -1770,7 +1879,7 @@ mod tests {
             lane_obligations,
             unreadable,
         ];
-        let intent_rows: Vec<_> = [&closed, &transfer, &old_start]
+        let intent_rows: Vec<_> = [&closed, &transfer, &old_start, &cleaned_view]
             .into_iter()
             .chain(&kept)
             .collect();
@@ -1858,7 +1967,10 @@ mod tests {
             .unwrap();
         assert!(records.status.success());
         let records: Value = serde_json::from_slice(&records.stdout).unwrap();
-        assert_eq!(records["intents"], json!([closed, transfer, old_start]));
+        assert_eq!(
+            records["intents"],
+            json!([closed, transfer, old_start, cleaned_view])
+        );
         assert_eq!(records["lanes"], json!([ended]));
     }
 

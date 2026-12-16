@@ -46,14 +46,14 @@ use crate::ops::{
     self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Request, Terminal, admission,
     boxes,
 };
-use crate::settings::Settings;
+use crate::settings::{ReadSettings, Settings};
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
 use crate::verify::wire::Nullable;
 use crate::watch::{Body, Change, Event, Produced, Tick};
 use agent_runtime::journal::Env;
 
 use super::github;
-use super::verifying::is_reading_lane;
+use super::verifying::{is_reading_lane, open_branch_boxes};
 
 pub mod reconcile_items;
 
@@ -394,11 +394,15 @@ macro_rules! quota {
 
 /// The linear package's CLI through agent-runtime's one runner, every call
 /// counted under the duty's tag.
-pub(super) struct Linear<'a> {
+pub(crate) struct Linear<'a> {
     cli: &'a Path,
 }
 
-impl Linear<'_> {
+impl<'a> Linear<'a> {
+    pub(crate) fn new(cli: &'a Path) -> Self {
+        Self { cli }
+    }
+
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
         #[derive(Deserialize)]
         struct Comment {
@@ -453,7 +457,7 @@ impl Linear<'_> {
     }
 
     /// The team's role names: a local read, so a quota receipt is no answer.
-    fn roles(&self) -> Result<WorkflowRoles> {
+    pub(crate) fn roles(&self) -> Result<WorkflowRoles> {
         match self.json("workflow-roles", &WORKFLOW_ROLES)? {
             Answered::Value(roles) => Ok(roles),
             Answered::Quota(_) => Err(invalid("workflow-roles", "quota", "unexpected")),
@@ -671,6 +675,8 @@ impl BulkNode {
 struct StateType {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -827,7 +833,7 @@ pub(crate) struct CloseRead<'a> {
 
 impl<'a> CloseRead<'a> {
     pub(crate) fn new(
-        settings: &'a Settings,
+        reads: &'a ReadSettings,
         lane: &'a Lane,
         primary: bool,
         mode: &CloseMode,
@@ -843,7 +849,7 @@ impl<'a> CloseRead<'a> {
         };
         Self {
             linear: Linear {
-                cli: &settings.reads.tracker_cli,
+                cli: &reads.tracker_cli,
             },
             item: &lane.item,
             settlement,
@@ -856,13 +862,22 @@ impl<'a> CloseRead<'a> {
         let mut args = vec!["issues", "bulk-get"];
         args.extend_from_slice(items);
         args.push("--format=raw");
-        match self.linear.json(read, &args)? {
-            Answered::Value(reply) => Ok(reply),
-            Answered::Quota(_) => Err(refused(
-                "supersession-unsettled",
-                &[("item", self.item), ("cause", "quota")],
-            )),
+        let error = match self.linear.json(read, &args) {
+            Ok(Answered::Value(reply)) => return Ok(reply),
+            Ok(Answered::Quota(_)) => refused("supersession-unsettled", &[("cause", "quota")]),
+            Err(error) => error,
+        };
+        let mut fields = error.fields();
+        let (field, scope) = match items {
+            [item] => ("item", (*item).to_owned()),
+            _ => ("items", items.join(",")),
+        };
+        fields.push((field.to_owned(), scope));
+        Err(agent_runtime::Error::Refused {
+            key: error.key(),
+            fields,
         }
+        .into())
     }
 
     fn read(&self) -> Result<&BulkReply> {
@@ -963,6 +978,231 @@ pub enum TerminalState {
 pub(crate) enum VerdictUnread {
     Cause(&'static str),
     Linear(Error),
+    /// A Verifying primary's checklist for the named delivery did not
+    /// resolve ([`boxes::automatic_checklist`]): its cause, a fleet approval
+    /// or mirror read the refusal names apart from the tracker's.
+    Checklist(String),
+    Carried {
+        target: (&'static str, String),
+        tracker: String,
+        cause: &'static str,
+        detail: Option<Box<Error>>,
+    },
+}
+
+impl VerdictUnread {
+    pub(crate) fn refusal(&self, lane_item: &str, tracker: &str, source: &str) -> Error {
+        let linear_target;
+        let (target, tracker, source, cause, detail) = match self {
+            Self::Cause(cause) => (("item", lane_item), tracker, source, *cause, None),
+            Self::Checklist(detail) => {
+                return refused(
+                    "checklist-unread",
+                    &[("item", lane_item), ("detail", detail)],
+                );
+            }
+            Self::Linear(error) => {
+                linear_target = linear_verdict_target(error);
+                (
+                    linear_target
+                        .as_ref()
+                        .map_or(("item", lane_item), |(field, scope)| {
+                            (*field, scope.as_str())
+                        }),
+                    tracker,
+                    source,
+                    linear_verdict_cause(error),
+                    Some(error.to_string()),
+                )
+            }
+            Self::Carried {
+                target,
+                tracker,
+                cause,
+                detail,
+            } => (
+                (target.0, target.1.as_str()),
+                tracker.as_str(),
+                "carried",
+                *cause,
+                detail.as_deref().map(ToString::to_string),
+            ),
+        };
+        let mut fields = vec![
+            target,
+            ("tracker", tracker),
+            ("source", source),
+            ("cause", cause),
+        ];
+        if matches!(self, Self::Carried { .. }) {
+            fields.push(("lane_item", lane_item));
+        }
+        fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
+        refused("tracker-read-failed", &fields)
+    }
+}
+
+fn linear_verdict_target(error: &Error) -> Option<(&'static str, String)> {
+    error
+        .fields()
+        .into_iter()
+        .find_map(|(key, scope)| match key.as_str() {
+            "item" => Some(("item", scope)),
+            "items" => Some(("items", scope)),
+            _ => None,
+        })
+}
+
+fn linear_verdict_cause(error: &Error) -> &'static str {
+    if error.key() == "supersession-unsettled" {
+        "quota"
+    } else {
+        "read-failed"
+    }
+}
+
+/// A lane's assignment as the watch's finished close and the close's
+/// assignment check read it: the primary item and every carried item.
+pub(crate) enum Assignment {
+    Completed,
+    Canceled,
+    /// The primary reads Verifying with no open branch box on its
+    /// effective checklist, and every carried item ended.
+    Verifying,
+    Open,
+}
+
+/// The named delivery a Verifying primary's checklist is read for.
+pub(crate) struct VerifyingClose<'a> {
+    pub reads: &'a ReadSettings,
+    /// The state directory the fleet's Triage approvals are read under.
+    pub state_dir: &'a Path,
+    pub delivery: &'a state::DeliveryKey,
+}
+
+pub(super) fn running_verdict(
+    reads: &ReadSettings,
+    gh: &Path,
+    lane: &Lane,
+    verifying: Option<&VerifyingClose<'_>>,
+) -> Result<Assignment> {
+    let recorded = lane.tracker.as_deref().filter(|word| !word.is_empty());
+    let tracker = tracker_of(recorded, &lane.item);
+    let read = CloseRead::new(reads, lane, tracker == "linear", &CloseMode::Close);
+    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref(), verifying).map_err(|error| {
+        error.refusal(
+            &lane.item,
+            tracker,
+            if recorded.is_some() {
+                "given"
+            } else {
+                "derived"
+            },
+        )
+    })
+}
+
+/// The primary's verdict stands only where every carried item ended. An
+/// open primary counts as [`Assignment::Verifying`] only under `verifying`.
+pub(crate) fn assignment_verdict(
+    read: &CloseRead<'_>,
+    gh: &Path,
+    lane: &Lane,
+    tracker: &str,
+    repo: Option<&str>,
+    verifying: Option<&VerifyingClose<'_>>,
+) -> std::result::Result<Assignment, VerdictUnread> {
+    let primary = match lane_verdict(read, gh, lane, tracker, repo, false)? {
+        TerminalState::Completed => Assignment::Completed,
+        TerminalState::Canceled => Assignment::Canceled,
+        TerminalState::Open => match verifying {
+            Some(gate) if tracker == "linear" && only_post_merge_left(read, lane, gate)? => {
+                Assignment::Verifying
+            }
+            Some(_) | None => return Ok(Assignment::Open),
+        },
+    };
+    for carried in &lane.carried {
+        let tracker = tracker_of(carried.tracker.as_deref(), &carried.item);
+        let unread = |target, cause, detail: Option<Error>| VerdictUnread::Carried {
+            target,
+            tracker: tracker.to_owned(),
+            cause,
+            detail: detail.map(Box::new),
+        };
+        let carried_item = || ("item", carried.item.clone());
+        let ended = match tracker {
+            "linear" => {
+                let node = read
+                    .read()
+                    .map_err(|error| {
+                        let target = linear_verdict_target(&error).unwrap_or_else(carried_item);
+                        unread(target, linear_verdict_cause(&error), Some(error))
+                    })?
+                    .node(&carried.item)
+                    .ok_or_else(|| unread(carried_item(), "tracker-item-unread", None))?;
+                if node.state.kind.is_empty() {
+                    return Err(unread(carried_item(), "no-state-type", None));
+                }
+                finished(&node.state.kind)
+            }
+            "github" => github::terminal_of(
+                &github::handle(gh),
+                &Lane {
+                    item: carried.item.clone(),
+                    repo: carried.repo.clone(),
+                    ..lane.clone()
+                },
+            )
+            .map_err(|error| unread(carried_item(), "read-failed", Some(error)))?
+            .verdict()
+            .is_some(),
+            _ => return Err(unread(carried_item(), "tracker-unknown", None)),
+        };
+        if !ended {
+            return Ok(Assignment::Open);
+        }
+    }
+    Ok(primary)
+}
+
+/// The primary reads the team's Verifying state and its effective checklist
+/// for the named delivery, the approved mirror's where one applies, holds no
+/// open branch box: only post-merge work is left.
+fn only_post_merge_left(
+    read: &CloseRead<'_>,
+    lane: &Lane,
+    gate: &VerifyingClose<'_>,
+) -> std::result::Result<bool, VerdictUnread> {
+    let node = read.primary_node().map_err(VerdictUnread::Linear)?;
+    if node.state.kind != "started" || node.state.name.is_empty() {
+        return Ok(false);
+    }
+    let roles = read.linear.roles().map_err(VerdictUnread::Linear)?;
+    if node.state.name != roles.states.verifying {
+        return Ok(false);
+    }
+    let own = match &node.description {
+        Nullable::Present(description) => description.as_str(),
+        Nullable::Null => "",
+        Nullable::Absent => return Err(VerdictUnread::Cause("no-description")),
+    };
+    let checklist = match boxes::automatic_checklist(
+        gate.state_dir,
+        gate.reads,
+        &lane.item,
+        Some(gate.delivery),
+        own,
+    )
+    .map_err(VerdictUnread::Checklist)?
+    {
+        boxes::Automatic::Read(checklist) => checklist,
+        // The verification duty reports the manual completion it waits on.
+        boxes::Automatic::Manual => return Ok(false),
+    };
+    Ok(open_branch_boxes(gate.reads, &checklist.description)
+        .map_err(VerdictUnread::Cause)?
+        .is_empty())
 }
 
 /// One lane's item judged for the close (`close-lane`): its retained pull
@@ -974,12 +1214,13 @@ pub(crate) enum VerdictUnread {
 /// refusal names it.
 pub(crate) fn lane_verdict(
     read: &CloseRead<'_>,
+    gh: &Path,
     lane: &Lane,
     tracker: &str,
     repo: Option<&str>,
     waits: bool,
 ) -> std::result::Result<TerminalState, VerdictUnread> {
-    let gh = github::handle(Path::new("gh"));
+    let gh = github::handle(gh);
     let mut boxes = false;
     if waits {
         let record = lane
@@ -2149,11 +2390,11 @@ fn close_terminal_lanes(
                     &mut produced.changes,
                 );
                 match closed {
-                    Closed::Confirmed => {
+                    Closed::Confirmed { kept } => {
                         produced.events.extend(notes.into_iter().map(Event::Tail));
-                        Ok(true)
+                        Ok(Some(kept))
                     }
-                    Closed::Open => Ok(false),
+                    Closed::Open => Ok(None),
                     Closed::Failed(cause) => Err(Error::Runtime(agent_runtime::Error::refused(
                         "close-failed",
                         &[("cause", &cause)],
@@ -2162,11 +2403,14 @@ fn close_terminal_lanes(
             },
         );
         match closed {
-            Ok(true) => {
+            Ok(Some(kept)) => {
                 produced.events.extend(lines.into_iter().map(Event::Tail));
                 produced.events.push(Event::LaneClosed {
                     item: lane.item.clone(),
                 });
+                if let Some(kept) = kept {
+                    produced.events.push(Event::Tail(format!("kept={kept}")));
+                }
                 produced.changes.push(Change::Clear {
                     kind: TERMINAL_CLOSE_ROW.to_owned(),
                     identity: lane.item.clone(),
@@ -2174,7 +2418,7 @@ fn close_terminal_lanes(
             }
             // The close's intent stands open, and the next pass's request,
             // this watch's own, reconciles it: nothing is said of it yet.
-            Ok(false) => {
+            Ok(None) => {
                 let _ = writeln!(
                     std::io::stderr(),
                     "lane-close-pending item={} outcome=unconfirmed",
@@ -2346,11 +2590,26 @@ fn cycle_of(
 
 /// How a close's effect ended, by the outcome it recorded.
 enum Closed {
-    Confirmed,
+    Confirmed {
+        kept: Option<String>,
+    },
     /// Failed, with the intent's note.
     Failed(String),
     /// Unconfirmed, the intent left open.
     Open,
+}
+
+fn close_kept(report: &ops::Report) -> Option<String> {
+    let ops::Report::RecordOutcome(outcome) = report else {
+        return None;
+    };
+    outcome
+        .lane
+        .as_ref()?
+        .extra
+        .get("kept")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 type CloseAnswer = (Closed, Option<serde_json::Value>, Vec<String>);
@@ -2394,7 +2653,14 @@ fn close_one(
             tick.clock,
         )?;
         let ended = match close.word {
-            crate::effects::CloseWord::Closed => Closed::Confirmed,
+            crate::effects::CloseWord::Closed => Closed::Confirmed {
+                kept: match &close.effect {
+                    Some(crate::effects::Effected::Recorded(recorded)) => {
+                        close_kept(&recorded.report)
+                    }
+                    Some(crate::effects::Effected::Started(_)) | None => None,
+                },
+            },
             crate::effects::CloseWord::Unconfirmed => Closed::Open,
             crate::effects::CloseWord::Failed
             | crate::effects::CloseWord::Stopped
@@ -2472,7 +2738,13 @@ fn close_one(
         return Ok((Closed::Open, observation, Vec::new()));
     }
     if intent.outcome == agent_runtime::protocol::Outcome::Confirmed {
-        return Ok((Closed::Confirmed, observation, Vec::new()));
+        return Ok((
+            Closed::Confirmed {
+                kept: close_kept(&recorded.report),
+            },
+            observation,
+            Vec::new(),
+        ));
     }
     let note = intent
         .observation

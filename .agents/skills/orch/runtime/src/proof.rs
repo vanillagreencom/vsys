@@ -1,14 +1,15 @@
 //! The `read-proof` verb: one item's validate stages
 //! and recorded restack skips read through `ops::proof`, the one reader,
-//! under the declaration the item's worktree holds, with the publisher's
-//! own programs (`validate::candidate_settings`). The read records
+//! under the judged declaration of the candidate commit in the item's
+//! worktree, with the publisher's own programs
+//! (`validate::candidate_settings`). The read records
 //! nothing. It reads committed bases and an open round's current HEAD tree
 //! with `git rev-parse`, and judges a docs pass under a read with a base by
 //! the validation start's docs reader. An unreadable tree or docs verdict
 //! supplies no coverage.
 use agent_runtime::record;
 use std::cell::{OnceCell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host::{self, Place};
@@ -17,49 +18,99 @@ use crate::error::{Error, Result};
 use crate::ops::proof::{
     self, Declaration, ProofRead, ReadProof, RestackEvidence, RestackSkip, RestackTrees, Verdict,
 };
-use crate::settings::{Flags, Settings};
+use crate::settings::Settings;
 use crate::state::{self, ItemState};
 use crate::validate;
 
 /// The bound on one tree read.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Read the proof of `item` for `request`.
+/// Read the proof of `item` for `request`, in the worktree the item's
+/// record names.
 pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<ProofRead> {
-    let path = state::item_path(&settings.state_dir, item);
-    let snapshot = validate::load(&path)?.ok_or_else(|| {
-        Error::Runtime(agent_runtime::Error::RecordMissing { path: path.clone() })
-    })?;
-    let stages = snapshot.view::<ItemState>(&path)?.stages;
-    let skips: Vec<RestackSkip> =
-        record::field(&path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
+    let (path, snapshot) = item_record(settings, item)?;
     let worktree: Option<String> = record::field(&path, &snapshot.doc, "worktree")?;
     let worktree = worktree.as_deref().filter(|w| !w.is_empty()).map(Path::new);
-    let skip = skips
-        .iter()
-        .rev()
-        .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
-    // The candidate's own declaration, the one its worker's runs read: a
-    // candidate that changes its selector or commands is judged by what
-    // its rows ran, not by the publisher's checkout. The rows, the state
-    // directory and every program the read runs stay the publisher's.
+    // The candidate's own declaration: a candidate that changes its
+    // selector or commands in a commit is judged by what its rows ran. The
+    // rows, the state directory and every program the read runs stay the
+    // publisher's.
     let judged = worktree
         .map(|worktree| {
             validate::candidate_settings(
                 settings,
                 worktree,
-                &Flags {
-                    state_dir: Some(settings.state_dir.clone()),
-                    private_env: settings.private_env,
-                },
+                request.head.as_deref().unwrap_or("HEAD"),
             )
         })
         .transpose()?;
-    let settings = judged.as_ref().unwrap_or(settings);
+    read(
+        judged.as_ref().unwrap_or(settings),
+        &path,
+        &snapshot,
+        request,
+        worktree,
+        true,
+    )
+}
+
+/// The publication gate's read of `item` for `request` in `worktree`,
+/// under the gate's own judged declaration, so the gate and its read
+/// cannot judge the candidate apart.
+pub(crate) fn run_at(
+    judged: &Settings,
+    item: &str,
+    request: &ReadProof,
+    worktree: &Path,
+) -> Result<ProofRead> {
+    let (path, snapshot) = item_record(judged, item)?;
+    // A plain proof read can report pending CI. A publication relying on
+    // a queue deferral must use the separate live-admission route.
+    read(judged, &path, &snapshot, request, Some(worktree), false)
+}
+
+fn item_record(settings: &Settings, item: &str) -> Result<(PathBuf, state::Snapshot)> {
+    let path = state::item_path(&settings.state_dir, item);
+    let snapshot = validate::load(&path)?.ok_or_else(|| {
+        Error::Runtime(agent_runtime::Error::RecordMissing { path: path.clone() })
+    })?;
+    Ok((path, snapshot))
+}
+
+fn read(
+    settings: &Settings,
+    path: &Path,
+    snapshot: &state::Snapshot,
+    request: &ReadProof,
+    worktree: Option<&Path>,
+    include_queue_deferrals: bool,
+) -> Result<ProofRead> {
+    let mut stages = snapshot.view::<ItemState>(path)?.stages;
+    if !include_queue_deferrals {
+        stages.retain(|stage| {
+            stage
+                .proof
+                .as_ref()
+                .is_none_or(|p| p.queue_deferred.is_none())
+        });
+    }
+    let skips: Vec<RestackSkip> =
+        record::field(path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
+    let skip = skips
+        .iter()
+        .rev()
+        .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
     let declaration = Declaration::of(&settings.validate);
-    let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
-    let mut docs_only =
-        |commit: &str| validate::docs_only(settings, worktree?, commit, request.base.as_deref()?);
+    let comparison_error = RefCell::new(None);
+    let tree_of =
+        |commit: &str| observe(named_object(worktree?, commit, "tree"), &comparison_error)?;
+    let base = request.base.as_deref();
+    let mut docs_only = |head: &str| {
+        observe(
+            validate::docs_proof(settings, worktree?, (head, base?)),
+            &comparison_error,
+        )
+    };
     let context = skip.zip(worktree).zip(request.base.as_deref());
     let diagnostic = RefCell::new(None);
     let cached_base = OnceCell::new();
@@ -132,14 +183,37 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         previous_base: &previous_base,
         matches_tree: &matches_tree,
     });
-    let read = proof::read(
+    let mut comparison_tree = |comparison: &str, head: &str| {
+        let worktree = worktree?;
+        let base = request.base.as_deref()?;
+        for (older, newer) in [(base, comparison), (comparison, head)] {
+            if older == newer
+                || !matches!(
+                    observe(self::previous_base(worktree, older, newer), &comparison_error)?,
+                    PriorBase::Unique(merge_base) if merge_base == older
+                )
+            {
+                return None;
+            }
+        }
+        tree_of(comparison)
+    };
+    let (read, _) = proof::read_with_bound_run(
         &stages,
         restack.as_slice(),
         request,
         &declaration,
-        &mut tree_of,
+        &mut { tree_of },
         &mut docs_only,
+        proof::ReadContext(None, Some(&mut comparison_tree)),
     );
+    if declaration.gates_publication()
+        && matches!(request.need, proof::Need::Submit | proof::Need::Restack)
+        && !read.authorizes_publication()
+        && let Some(error) = comparison_error.into_inner()
+    {
+        return Err(error);
+    }
     if read.proof == Verdict::Missing
         && let Some(error) = diagnostic.into_inner()
     {
@@ -191,11 +265,78 @@ fn named_object(worktree: &Path, name: &str, kind: &str) -> Result<Option<String
     )
 }
 
+/// Compare the whole branch at its old and current forks. Raw tree diffs
+/// bind paths, object IDs and modes on both sides, including renames as
+/// a deletion and addition and paths Git cannot represent as text.
+pub(crate) fn queue_deferral_run(
+    stages: &[state::Stage],
+    worktree: &Path,
+    head: &str,
+    tree: &str,
+    base: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    if !matches!(previous_base(worktree, head, tip)?, PriorBase::Unique(merge_base) if merge_base == base)
+    {
+        return Ok(None);
+    }
+    let delta = |base: &str, head: &str| {
+        git_proof_bytes(
+            worktree,
+            "queue-deferred branch delta",
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "-r",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "-z",
+                "--end-of-options",
+                base,
+                head,
+                "--",
+            ],
+        )
+    };
+    let current = OnceCell::new();
+    proof::queue_deferral_run(stages, tree, |old, old_base| {
+        if !crate::mailbox::publication_oid(old_base)
+            || !crate::mailbox::publication_oid(&old.head)
+            || !crate::mailbox::publication_oid(&old.tree)
+            || named_object(worktree, &old.head, "commit")?.as_deref() != Some(&old.head)
+            || named_object(worktree, &old.tree, "tree")?.as_deref() != Some(&old.tree)
+            || !matches!(previous_base(worktree, old_base, &old.head)?, PriorBase::Unique(merge_base) if merge_base == old_base)
+        {
+            return Ok(false);
+        }
+        if old.tree == tree && old_base == base {
+            return Ok(true);
+        }
+        let current = current.get_or_init(|| delta(base, head));
+        let Ok(Some(current)) = current else {
+            return Ok(false);
+        };
+        // The admitted run can precede the commit. The run's head pins the
+        // comparison ancestry, and its immutable tree contains the edits.
+        Ok(delta(old_base, &old.tree)?.as_ref() == Some(current))
+    })
+}
+
+fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<String>> {
+    Ok(git_proof_bytes(worktree, read, args)?.and_then(|bytes| {
+        let value = String::from_utf8_lossy(&bytes);
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }))
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "proof reads immutable objects in the item's worktree"
 )]
-fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<String>> {
+fn git_proof_bytes(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<Vec<u8>>> {
     let unreadable = |cause| Error::ValidateUnreadable {
         read,
         cause: format!("git {}: {cause}", args.join(" ")),
@@ -214,8 +355,7 @@ fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Optio
     )
     .map_err(|error| unreadable(error.to_string()))?;
     if out.status.success() {
-        let value = host::stdout_text(&out);
-        return Ok((!value.trim().is_empty()).then(|| value.trim().to_owned()));
+        return Ok((!out.stdout.is_empty()).then_some(out.stdout));
     }
     let stderr = host::stderr_text(&out);
     if out.status.code() == Some(1) && stderr.trim().is_empty() {
@@ -285,6 +425,7 @@ mod tests {
                 .env("HOME", &root)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("DEV_VALIDATE_RANGE_CMD", "echo range")
                 .env(CHILD_ROOT, &root)
                 .output()
                 .unwrap();
@@ -327,7 +468,9 @@ mod tests {
                 project: root.clone(),
                 common: root.clone(),
             },
-            &[("DEV_VALIDATE_RANGE_CMD".into(), "echo range".into())],
+            // The caller's environment, which the judged declaration reads
+            // too, declares the range command.
+            &std::env::vars_os().collect::<Vec<_>>(),
             &crate::settings::Flags {
                 state_dir: Some(root.join("state")),
                 private_env: false,

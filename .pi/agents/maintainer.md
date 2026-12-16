@@ -2,7 +2,7 @@
 name: maintainer
 description: "Maintenance specialist for documentation, stale references, links, lint, and file or configuration organization. Use for changes settled by reading."
 tags: docs, refactoring
-deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, question
+deny-tools: question
 allowed-subagents: scout
 model: standard:high
 effort: high

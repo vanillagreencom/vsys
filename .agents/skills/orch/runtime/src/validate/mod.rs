@@ -530,7 +530,6 @@ fn classify(
     ];
     let mut with_index = store.clone();
     with_index.push(("GIT_INDEX_FILE", scratch_index.as_os_str()));
-    let wt = worktree.display().to_string();
     let added = run_in(
         "git",
         Path::new("git"),
@@ -584,7 +583,36 @@ fn classify(
     else {
         return Ok(unrecorded(out));
     };
-    out.tree = tree;
+    classify_tree(
+        settings,
+        scratch,
+        worktree,
+        (&base, &head, tree),
+        &store,
+        log,
+    )
+}
+
+/// Read the class, docs verdict and paths of pinned trees, with an object
+/// store override only when a worker captured its uncommitted work.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the class and docs readers invoke git and the trusted classifier on pinned endpoints"
+)]
+fn classify_tree(
+    settings: &Settings,
+    scratch: &Scratch,
+    worktree: &Path,
+    (base, head, tree): (&str, &str, String),
+    store: &[(&str, &OsStr)],
+    log: &mut String,
+) -> Result<Classified> {
+    let mut out = Classified {
+        class: "standard".to_owned(),
+        tree,
+        ..Classified::default()
+    };
+    let wt = worktree.display().to_string();
     // The classifier: one `change_class=<word>` line on stdout; its stderr
     // carries `class: class=X measured=Y` and the change's queue-only record.
     let (program, extra) = classifier(settings);
@@ -593,9 +621,9 @@ fn classify(
         "--event",
         "pull_request",
         "--base",
-        &base,
+        base,
         "--head",
-        &head,
+        head,
         "--repo",
         &wt,
     ]);
@@ -605,7 +633,7 @@ fn classify(
         &program,
         "class",
         &args,
-        at(worktree, &store),
+        at(worktree, store),
         READ_TIMEOUT,
     ) {
         Ok(answer) => answer,
@@ -647,22 +675,21 @@ fn classify(
         "--event",
         "pull_request",
         "--base",
-        &base,
+        base,
         "--head",
-        &head,
+        head,
         "--paths-output",
         &paths_text,
     ];
-    let docs_log_at = log.len();
-    let docs_only = match docs_verdict(settings, worktree, &store, &range, log) {
-        Ok(docs_only) => docs_only,
+    let docs = match docs_verdict(settings, worktree, store, &range, log) {
+        Ok(verdict) => verdict,
         Err(cause) => {
             out.fallback = Some(cause);
             return Ok(out);
         }
     };
     out.class = class.to_owned();
-    out.docs_only = docs_only;
+    out.docs_only = matches!(docs, DocsVerdict::DocsOnly);
     if let Ok(paths) = fs::read_to_string(&paths_file) {
         out.paths = paths.lines().map(str::to_owned).collect();
         out.paths_read = true;
@@ -672,12 +699,10 @@ fn classify(
         .filter_map(|line| line.strip_prefix("base-rev: "))
         .next_back()
         .map(str::to_owned);
-    out.empty_diff = class_log
-        .lines()
-        .any(|line| line.starts_with("harness-note: cause=empty-diff "))
-        && log[docs_log_at..]
+    out.empty_diff = matches!(docs, DocsVerdict::EmptyDiff)
+        && class_log
             .lines()
-            .any(|line| line.starts_with("fallback: cause=empty-diff "));
+            .any(|line| line.starts_with("harness-note: cause=empty-diff "));
     if out.base.is_none() && out.empty_diff && out.paths_read && out.paths.is_empty() {
         // The classifier prints no base revision for an empty diff.
         // Read only the range's comparison base against the same snapshot.
@@ -685,8 +710,8 @@ fn classify(
             "git",
             Path::new("git"),
             "merge-base-empty-diff",
-            &["merge-base", &base, &head],
-            at(worktree, &store),
+            &["merge-base", base, head],
+            at(worktree, store),
             READ_TIMEOUT,
             log,
         )?
@@ -710,6 +735,12 @@ fn classify(
     Ok(out)
 }
 
+enum DocsVerdict {
+    DocsOnly,
+    OutsideDocs,
+    EmptyDiff,
+}
+
 /// harness-only's docs verdict over `range`, its event, endpoints and any
 /// paths file: the one docs reading a validation start classifies with and
 /// a proof read judges a docs pass by. `Err` is the class fallback's cause
@@ -720,12 +751,13 @@ fn docs_verdict(
     env: &[(&str, &OsStr)],
     range: &[&str],
     log: &mut String,
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<DocsVerdict, String> {
     let wt = worktree.display().to_string();
     let mut args = vec!["--mode", "docs"];
     args.extend(range);
     args.extend(["--repo", &wt, "--output", "/dev/null"]);
-    let answer = run_in(
+    let log_at = log.len();
+    let answer = match run_in(
         "harness-only",
         &settings.scope_paths_cli,
         "docs",
@@ -733,15 +765,29 @@ fn docs_verdict(
         at(worktree, env),
         READ_TIMEOUT,
         log,
-    );
-    match answer {
-        Ok(Some(answer)) => match answer.trim() {
-            "docs_only=true" => Ok(true),
-            "docs_only=false" => Ok(false),
-            _ => Err("docs-reader-unreadable".to_owned()),
-        },
-        Ok(None) => Err("docs-reader-exit".to_owned()),
-        Err(e) => Err(format!("docs-reader-absent:{e}")),
+    ) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Err("docs-reader-exit".to_owned()),
+        Err(e) => return Err(format!("docs-reader-absent:{e}")),
+    };
+    // harness-only names failed reads with unreadable or unresolved causes,
+    // even when it exits zero with a false verdict.
+    let cause = log[log_at..]
+        .lines()
+        .find_map(|line| line.strip_prefix("fallback: cause="))
+        .and_then(|fields| fields.split_whitespace().next());
+    match (answer.trim(), cause) {
+        ("docs_only=true", _) => Ok(DocsVerdict::DocsOnly),
+        ("docs_only=false", Some(cause))
+            if cause.starts_with("unreadable-")
+                || cause.ends_with("-unreadable")
+                || cause.starts_with("unresolved-") =>
+        {
+            Err(cause.to_owned())
+        }
+        ("docs_only=false", Some("empty-diff")) => Ok(DocsVerdict::EmptyDiff),
+        ("docs_only=false", _) => Ok(DocsVerdict::OutsideDocs),
+        _ => Err("docs-reader-unreadable".to_owned()),
     }
 }
 
@@ -757,25 +803,222 @@ pub(crate) fn docs_only(
     head: &str,
     base: &str,
 ) -> Option<bool> {
-    let range = ["--event", "push", "--base", base, "--head", head];
-    docs_verdict(settings, worktree, &[], &range, &mut String::new()).ok()
+    docs_proof(settings, worktree, (head, base)).ok()
 }
 
-/// The publisher's settings judging the candidate checked out at
-/// `worktree`. The candidate supplies only its validation declaration, the
-/// command texts its worker's runs read. Every program the judgement runs,
-/// such as the docs classifier, stays the publisher's: a candidate tree or
-/// settings file that names another never runs under the publisher.
+pub(crate) fn docs_proof(settings: &Settings, worktree: &Path, refs: (&str, &str)) -> Result<bool> {
+    let (head, base) = refs;
+    let range = ["--event", "push", "--base", base, "--head", head];
+    let mut log = String::new();
+    docs_verdict(settings, worktree, &[], &range, &mut log)
+        .map(|verdict| matches!(verdict, DocsVerdict::DocsOnly))
+        .map_err(|cause| files::unreadable("docs", format!("{cause} {}", log.trim_end())))
+}
+
+/// The settings files `commit` tracks, as its tree holds them. Under
+/// `--no-private-env` the settings ladder takes no validation key from
+/// files, so none is read and only the environment declares.
+fn committed_files(
+    settings: &Settings,
+    worktree: &Path,
+    commit: &str,
+    unreadable: &'static str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !settings.private_env {
+        return Ok(Default::default());
+    }
+    Ok(crate::ops::artifact::committed_rung(worktree, commit, unreadable)?.values)
+}
+
+/// The rungs a candidate `commit` is judged from: the publisher's user
+/// settings, candidate's tracked settings, publisher's untracked
+/// .kendex/settings.toml and private env file, and caller's environment.
+struct Rungs {
+    user: std::collections::BTreeMap<String, String>,
+    files: std::collections::BTreeMap<String, String>,
+    local: Vec<(String, String)>,
+    private: Vec<(String, String)>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Rungs {
+    fn read(settings: &Settings, worktree: &Path, commit: &str) -> Result<Rungs> {
+        let environment: Vec<_> = std::env::vars_os().collect();
+        Ok(Rungs {
+            user: if settings.private_env {
+                agent_runtime::settings::user_settings(&environment)?
+            } else {
+                Default::default()
+            },
+            files: committed_files(settings, worktree, commit, "candidate-settings-unreadable")?,
+            local: publisher_settings_override(settings)?,
+            private: settings.private_env_values()?,
+            environment,
+        })
+    }
+
+    fn effective(&self) -> crate::settings::ValidateSettings {
+        let mut files = self.user.clone();
+        files.extend(
+            self.files
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        files.extend(self.local.iter().cloned());
+        crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment)
+    }
+
+    /// The publisher's settings under the judged declaration. The
+    /// candidate supplies only its validation commands; every program the
+    /// judgement runs, such as the docs classifier, and the delivery, order
+    /// and memory cap stay the publisher's: a candidate tree or settings
+    /// file that names another never runs under the publisher.
+    fn declaration(&self, settings: &Settings) -> Settings {
+        let publisher = &settings.validate;
+        let mut judged = settings.clone();
+        judged.validate = crate::settings::ValidateSettings {
+            delivery: publisher.delivery.clone(),
+            memory_max: publisher.memory_max.clone(),
+            pr_order: publisher.pr_order.clone(),
+            order_unread: publisher.order_unread.clone(),
+            ..self.effective()
+        };
+        judged
+    }
+}
+
+/// The launch's inherited settings at `base`, with the checkout's local overrides.
+pub(crate) fn launch_base_settings(
+    settings: &Settings,
+    base: &str,
+) -> Result<crate::settings::ValidateSettings> {
+    let mut effective = Rungs::read(settings, &settings.roots.project, base)?.effective();
+    effective
+        .order_unread
+        .clone_from(&settings.validate.order_unread);
+    Ok(effective)
+}
+
+/// The publisher's untracked project override. A tracked file supplies
+/// validation settings through the candidate commit.
+fn publisher_settings_override(settings: &Settings) -> Result<Vec<(String, String)>> {
+    use agent_runtime::settings::{read_text, settings_text};
+
+    const NAME: &str = ".kendex/settings.toml";
+    let publisher = &settings.roots.project;
+    let path = publisher.join(NAME);
+    if !settings.private_env {
+        return Ok(Vec::new());
+    }
+    let Some(text) = read_text(&path)? else {
+        return Ok(Vec::new());
+    };
+    let read = "publisher-settings-unreadable";
+    let mut diagnostic = String::new();
+    let listed = git(publisher, read, &["ls-files", "--", NAME], &mut diagnostic)?.ok_or(
+        Error::ValidateUnreadable {
+            read,
+            cause: diagnostic,
+        },
+    )?;
+    if listed.is_empty() {
+        Ok(settings_text(&path, &text)?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The publisher's settings judging the candidate `commit` checked out at
+/// `worktree` ([`Rungs`]). Local overrides come from the checkout
+/// `settings` were read in. A gated branch publication from the
+/// candidate's own checkout refuses `publisher-is-candidate`.
 pub(crate) fn candidate_settings(
     settings: &Settings,
     worktree: &Path,
-    flags: &crate::settings::Flags,
+    commit: &str,
 ) -> Result<Settings> {
-    let mut judged = settings.clone();
-    if worktree != settings.roots.project {
-        judged.validate = entry::resolve_at(worktree, flags)?.validate;
+    Ok(Rungs::read(settings, worktree, commit)?.declaration(settings))
+}
+
+/// Whether a candidate's publication waits on its worker's proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// Nothing declares the gate.
+    Open,
+    /// The judged declaration gates: its worker's proof decides.
+    Held,
+    /// The candidate's commit, the publisher's settings or the base's
+    /// settings files gate, and the judged declaration does not, so no
+    /// proof under it answers the gate.
+    Conflict,
+}
+
+/// One publication request's answer to whether the gate holds, which
+/// declaration judges the candidate and how the change is delivered, so
+/// that the gate, its proof read and the delivery check cannot disagree.
+pub(crate) struct Judgement {
+    /// The candidate commit judged, the one a gated publication sends.
+    pub commit: String,
+    /// The publisher's settings under the judged declaration.
+    pub declaration: Settings,
+    /// The publisher's alone: the candidate's checkout never chooses
+    /// whether its change bypasses the gate onto the base.
+    pub delivery: crate::settings::Delivery,
+    /// Whether the judged declaration gates.
+    judged: bool,
+    /// Whether the candidate commit's own settings files or the
+    /// publisher's settings declare the gate.
+    declared: bool,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Judgement {
+    /// Whether publishing the candidate over `base`, the tip of the base
+    /// it lands on as its checkout last read it, waits on its worker's
+    /// proof. The gate is held wherever the candidate commit's settings
+    /// files, the publisher's settings or the settings files `base` tracks
+    /// declare it, so no private env line and no untracked settings file
+    /// in the candidate's checkout opens a gate any of them declares. Sent
+    /// from the candidate's checkout, the publisher's settings are the
+    /// worker's: there the commit's and the base's settings files hold the
+    /// gate against it, and a gate its own files add refuses
+    /// `publisher-is-candidate` as any held gate does.
+    pub(crate) fn gate(&self, settings: &Settings, worktree: &Path, base: &str) -> Result<Gate> {
+        use crate::ops::proof::Declaration;
+        let declared = self.declared || {
+            let files = committed_files(settings, worktree, base, "base-settings-unreadable")?;
+            let tracked = crate::settings::ValidateSettings::judged(&files, &[], &self.environment);
+            Declaration::of(&tracked).gates_publication()
+        };
+        Ok(match (self.judged, declared) {
+            (true, _) => Gate::Held,
+            (false, true) => Gate::Conflict,
+            (false, false) => Gate::Open,
+        })
     }
-    Ok(judged)
+}
+
+/// The [`Judgement`] of publishing `commit` from `worktree` under the
+/// publisher's `settings`.
+pub(crate) fn publication_judgement(
+    settings: &Settings,
+    worktree: &Path,
+    commit: &str,
+) -> Result<Judgement> {
+    use crate::ops::proof::Declaration;
+    let rungs = Rungs::read(settings, worktree, commit)?;
+    let declaration = rungs.declaration(settings);
+    let committed =
+        crate::settings::ValidateSettings::judged(&rungs.files, &[], &rungs.environment);
+    Ok(Judgement {
+        commit: commit.to_owned(),
+        delivery: settings.validate.delivery()?,
+        judged: Declaration::of(&declaration.validate).gates_publication(),
+        declared: Declaration::of(&committed).gates_publication()
+            || Declaration::of(&settings.validate).gates_publication(),
+        declaration,
+        environment: rungs.environment,
+    })
 }
 
 /// Whether `worktree` is the checkout `settings` were read in.
@@ -785,25 +1028,6 @@ pub(crate) fn publisher_is(settings: &Settings, worktree: &Path) -> Result<bool>
             .map_err(|e| Error::Runtime(agent_runtime::Error::io("resolve", path.to_path_buf(), e)))
     };
     Ok(resolve(&settings.roots.project)? == resolve(worktree)?)
-}
-
-/// Whether the settings files `commit` tracks, under the caller's
-/// environment, declare the selector gate. A worker can write its
-/// checkout's private env file and untracked settings files, never this
-/// answer short of a commit. Under `--no-private-env` the settings ladder
-/// takes no validation key from files, so only the environment declares.
-pub(crate) fn committed_gates(settings: &Settings, worktree: &Path, commit: &str) -> Result<bool> {
-    let files = if settings.private_env {
-        crate::ops::artifact::committed_rung(worktree, commit, "candidate-settings-unreadable")?
-            .values
-    } else {
-        Default::default()
-    };
-    let declared = crate::settings::ValidateSettings::committed(
-        files,
-        &std::env::vars_os().collect::<Vec<_>>(),
-    );
-    Ok(crate::ops::proof::Declaration::of(&declared).gates_publication())
 }
 
 /// A conflict restack's selection narrowed to what its resolution changed.
@@ -825,6 +1049,7 @@ fn conflict_source(
     worktree: &Path,
     head: &str,
     declaration: &crate::ops::proof::Declaration,
+    stages: &[Stage],
 ) -> Result<Option<String>> {
     let runs = files::runs(worktree)?;
     let mut judged = std::collections::BTreeSet::new();
@@ -837,7 +1062,7 @@ fn conflict_source(
         {
             continue;
         }
-        if crate::ops::push::conflict_source_passed(worktree, candidate, declaration)? {
+        if crate::ops::push::conflict_source_passed(worktree, candidate, declaration, stages)? {
             return Ok(Some(candidate.to_owned()));
         }
     }
@@ -858,10 +1083,10 @@ fn narrow_conflict(
     worktree: &Path,
     base: &str,
     branch: &Classified,
-    ci_event: &str,
+    stages: &[Stage],
     log: &mut String,
 ) -> Option<Narrowed> {
-    match comparison(settings, scratch, worktree, base, branch, ci_event, log) {
+    match comparison(settings, scratch, worktree, base, branch, stages, log) {
         Ok(narrowed) => {
             log.push_str(&format!(
                 "restack-conflict-source: head={} narrowed=true comparison={}\n",
@@ -903,7 +1128,7 @@ fn comparison(
     worktree: &Path,
     base: &str,
     branch: &Classified,
-    ci_event: &str,
+    stages: &[Stage],
     log: &mut String,
 ) -> std::result::Result<Narrowed, Whole> {
     let whole = |source: &str, cause: String| Whole {
@@ -929,18 +1154,15 @@ fn comparison(
         Err(error) => return Err(unread(log, "", "head", error)),
     };
     let declaration = crate::ops::proof::Declaration::of(&settings.validate);
-    let (source, requires_pass) = match conflict_source(worktree, &head, &declaration) {
+    let (source, requires_pass) = match conflict_source(worktree, &head, &declaration, stages) {
         Ok(Some(source)) => (source, true),
         // The queue checks the whole tree even when the pre-restack head
         // has no worker pass.
-        Ok(None) if ci_event == "merge_group" => {
-            match crate::ops::push::pre_restack_head(worktree, &head) {
-                Ok(Some(source)) => (source, false),
-                Ok(None) => return Err(whole("", "no-source".to_owned())),
-                Err(error) => return Err(unread(log, "", "pre-restack-head", error)),
-            }
-        }
-        Ok(None) => return Err(whole("", "no-source".to_owned())),
+        Ok(None) => match crate::ops::push::pre_restack_head(worktree, &head) {
+            Ok(Some(source)) => (source, false),
+            Ok(None) => return Err(whole("", "no-source".to_owned())),
+            Err(error) => return Err(unread(log, "", "pre-restack-head", error)),
+        },
         Err(error) => return Err(unread(log, "", "source", error)),
     };
     // Exit 1 is a merge with conflicts, whose tree merge-tree still writes.
@@ -1199,6 +1421,14 @@ enum CiAdmission {
     Fallback(CiFallback),
 }
 
+pub(crate) const QUEUE_PUBLICATION_BASE_MOVED: &str = "selector-worker-queue-base-moved";
+
+pub(crate) struct QueueTarget<'a> {
+    pub checkout: &'a Path,
+    pub branch: &'a str,
+    pub tip: &'a str,
+}
+
 /// Why a request that could defer to CI ran locally: the word its start
 /// records as `ci-fallback=` and the selector reads as
 /// `DEV_VALIDATE_CI_ADMISSION`.
@@ -1214,8 +1444,7 @@ enum CiFallback {
     PrNotOpen,
     RulesUnread,
     ContextUnrequired,
-    /// Required CI takes the head; a conflict restack has no selector to
-    /// run the worker checks.
+    /// Released conflict restack records can name a range worker.
     SelectionUndeclared,
     /// Required CI takes the head; the worker selection ran locally.
     SelectionUnread,
@@ -1244,7 +1473,7 @@ impl CiFallback {
             CiFallback::RulesUnread => "rules-unread",
             CiFallback::ContextUnrequired => "context-unrequired",
             CiFallback::SelectionUndeclared => RANGE_WORKER,
-            CiFallback::SelectionUnread => "selection-unread",
+            CiFallback::SelectionUnread => SELECTION_UNREAD,
         }
     }
 
@@ -1268,6 +1497,7 @@ impl CiFallback {
 
 /// On a scoped CI record this marks the range command in place of the selector.
 pub(crate) const RANGE_WORKER: &str = "selection-undeclared";
+pub(crate) const SELECTION_UNREAD: &str = "selection-unread";
 
 /// Whether a recorded `ci-fallback` cause says required CI declined the
 /// snapshot its run validated. A word this table does not hold is no
@@ -1452,15 +1682,26 @@ fn required_contexts_under(
     worktree: &Path,
     gh: &Gh<'_>,
     base: &str,
+    bind_origin: bool,
     log: &mut String,
 ) -> Option<(Vec<String>, bool, String)> {
-    let repo = match crate::repo::of(&crate::repo::resolver(&settings.roots.project), worktree) {
+    let resolver = crate::repo::resolver(&settings.roots.project);
+    let repo = match crate::repo::of(&resolver, worktree) {
         Ok(repo) => repo,
         Err(unread) => {
             log.push_str(&format!("repo-unresolved {unread}\n"));
             return None;
         }
     };
+    if bind_origin
+        && !crate::repo::forge_origin(&resolver, worktree).is_ok_and(|origin| {
+            origin
+                .strip_prefix("github.com/")
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(&repo))
+        })
+    {
+        return None;
+    }
     match crate::verify::required_contexts(gh, &repo, base) {
         Ok(read) => Some(read),
         Err(unread) => {
@@ -1475,15 +1716,15 @@ fn required_contexts_under(
     }
 }
 
-/// Whether CI may stand the checks down for the class: standard, or a
-/// measured micro or small, never docs-only or a fallback.
+/// Whether CI may cover the class: standard or measured trivial, micro,
+/// or small. Docs-only changes and classification fallbacks are ineligible.
 fn class_covered(class: &Classified) -> bool {
     if class.fallback.is_some() || class.docs_only {
         return false;
     }
     match class.class.as_str() {
         "standard" => true,
-        "micro" | "small" => class.measured,
+        "trivial" | "micro" | "small" => class.measured,
         _ => false,
     }
 }
@@ -1603,6 +1844,7 @@ fn ci_admission(
     worktree: &Path,
     branch_class: &Classified,
     may_defer_selector: bool,
+    publication_target: Option<&QueueTarget<'_>>,
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
@@ -1611,10 +1853,11 @@ fn ci_admission(
     let Some(context) = &settings.validate.ci_context else {
         return Ok(CiAdmission::Fallback(CiFallback::SettingEmpty));
     };
-    let Some(gh) = ladder_gh(settings, worktree, log) else {
+    let policy_checkout = publication_target.map_or(worktree, |target| target.checkout);
+    let Some(gh) = ladder_gh(settings, policy_checkout, log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
-    let Some(view) = pr_view(&checkout_gh(&gh), log) else {
+    let Some(view) = pr_view(&checkout_gh(&gh).in_dir(worktree), log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
     // An open pull request's base, or the resolved base where none stands
@@ -1622,16 +1865,39 @@ fn ci_admission(
     // one), is read for its rules.
     let base = match view {
         PrView::Open { base } => base,
-        PrView::None => match base_branch(settings, worktree, log)? {
-            Some(branch) => branch,
-            None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
-        },
+        PrView::None => {
+            if let Some(target) = publication_target {
+                target.branch.to_owned()
+            } else {
+                match base_branch(settings, worktree, log)? {
+                    Some(branch) => branch,
+                    None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
+                }
+            }
+        }
     };
-    let Some((contexts, queue, target_sha)) =
-        required_contexts_under(settings, worktree, &gh, &base, log)
-    else {
+    if publication_target.is_some_and(|target| target.branch != base) {
+        return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
+    }
+    let Some((contexts, queue, target_sha)) = required_contexts_under(
+        settings,
+        policy_checkout,
+        &gh,
+        &base,
+        publication_target.is_some(),
+        log,
+    ) else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
+    if let Some(target) = publication_target
+        && target_sha != target.tip
+    {
+        return Err(agent_runtime::Error::refused(
+            QUEUE_PUBLICATION_BASE_MOVED,
+            &[("fetched", target.tip), ("live", &target_sha)],
+        )
+        .into());
+    }
     // Queue-only work is proved only by the merge queue's required run.
     let merge_group = branch_class.queue_only != Some(false);
     if !contexts.iter().any(|c| c == context) {
@@ -1650,10 +1916,12 @@ fn ci_admission(
     // but it does not change the CI event already selected above.
     let preview_only = merge_group
         && may_defer_selector
-        && target_queue_only(settings, worktree, &base, &target_sha, log).unwrap_or_else(|error| {
-            log.push_str(&format!("{error}\n"));
-            false
-        });
+        && target_queue_only(settings, policy_checkout, &base, &target_sha, log).unwrap_or_else(
+            |error| {
+                log.push_str(&format!("{error}\n"));
+                false
+            },
+        );
     Ok(CiAdmission::Admitted {
         event: if merge_group {
             "merge_group"
@@ -1666,12 +1934,132 @@ fn ci_admission(
     })
 }
 
-fn admitted_conflict_range(admission: &CiAdmission, base: &str) -> bool {
-    matches!(admission, CiAdmission::Admitted { event, target_sha, .. }
-        if event == "merge_group" && target_sha == base)
+/// Recheck the current whole branch and target policy without running its
+/// validation selector. The branch comparison is its fork even when the
+/// fetched target has moved. The transport pins the target tip separately.
+pub(crate) fn queue_publication_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    (head, tree, comparison): (&str, &str, &str),
+    target: QueueTarget<'_>,
+    env: &Env,
+) -> Result<bool> {
+    let mut log = String::new();
+    let Some(committed_tree) = git(
+        target.checkout,
+        "queue-publication-tree",
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ],
+        &mut log,
+    )?
+    else {
+        return Ok(false);
+    };
+    if committed_tree.trim() != tree {
+        return Ok(false);
+    }
+    let class = classify_tree(
+        settings,
+        &Scratch::new(env)?,
+        target.checkout,
+        (target.tip, head, tree.to_owned()),
+        &[],
+        &mut log,
+    )?;
+    if class.queue_only != Some(true) || class.base.as_deref() != Some(comparison) {
+        return Ok(false);
+    }
+    let admission = ci_admission(settings, worktree, &class, true, Some(&target), &mut log)?;
+    Ok(conflict_queue(&admission) == Some((target.tip, true)))
 }
 
-/// Recheck queue admission over the whole candidate against its pinned base.
+fn conflict_queue(admission: &CiAdmission) -> Option<(&str, bool)> {
+    match admission {
+        CiAdmission::Admitted {
+            event,
+            preview_only,
+            target_sha,
+        } if event == "merge_group" => Some((target_sha, *preview_only)),
+        CiAdmission::Admitted { .. } | CiAdmission::Fallback(_) => None,
+    }
+}
+
+/// A pending conflict run authorizes its exact candidate only while the
+/// whole branch still qualifies for the target's required CI event.
+pub(crate) fn conflict_deferral_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    expected_event: &str,
+    env: &Env,
+) -> Result<bool> {
+    let has_selector = settings.validate.selection_cmd.is_some();
+    let (admission, class) =
+        conflict_ci_admission(settings, worktree, head, base, env, has_selector)?;
+    Ok(matches!(
+        admission,
+        CiAdmission::Admitted { event, target_sha, preview_only }
+            if event == expected_event && target_sha == base && (!has_selector || preview_only)
+    ) && conflict_snapshot_matches(worktree, head, base, &class)?)
+}
+
+fn conflict_snapshot_matches(
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    class: &Classified,
+) -> Result<bool> {
+    let tree = git(
+        worktree,
+        "restack-tree",
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ],
+        &mut String::new(),
+    )?;
+    // The classifier snapshots the checkout. Only the committed candidate
+    // will reach transport, so its tree must be the one admitted.
+    Ok(class.base.as_deref() == Some(base)
+        && tree.as_deref().map(str::trim) == Some(class.tree.as_str()))
+}
+
+fn conflict_ci_admission(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+    may_defer_selector: bool,
+) -> Result<(CiAdmission, Classified)> {
+    let mut log = String::new();
+    let class = classify(
+        settings,
+        &Scratch::new(env)?,
+        worktree,
+        Some(base),
+        head,
+        &mut log,
+    )?;
+    let admission = ci_admission(
+        settings,
+        worktree,
+        &class,
+        may_defer_selector,
+        None,
+        &mut log,
+    )?;
+    Ok((admission, class))
+}
+
+/// A recorded range worker pass still needs admission at its pinned base.
 pub(crate) fn conflict_range_admitted(
     settings: &Settings,
     worktree: &Path,
@@ -1682,19 +2070,23 @@ pub(crate) fn conflict_range_admitted(
     if settings.validate.selection_cmd.is_some() || settings.validate.range_cmd.is_none() {
         return Ok(false);
     }
-    let mut log = String::new();
-    let class = classify(
-        settings,
-        &Scratch::new(env)?,
-        worktree,
-        Some(base),
-        head,
-        &mut log,
-    )?;
-    Ok(admitted_conflict_range(
-        &ci_admission(settings, worktree, &class, false, &mut log)?,
-        base,
-    ))
+    conflict_queue_worker_admitted(settings, worktree, head, base, env)
+}
+
+/// A standalone merge-group worker can carry a narrowed comparison. Its
+/// own record cannot move a pull-request branch onto that legacy route.
+pub(crate) fn conflict_queue_worker_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+) -> Result<bool> {
+    let (admission, class) = conflict_ci_admission(settings, worktree, head, base, env, false)?;
+    Ok(
+        conflict_queue(&admission).is_some_and(|(target, _)| target == base)
+            && conflict_snapshot_matches(worktree, head, base, &class)?,
+    )
 }
 
 // --- The resolved run ------------------------------------------------------------
@@ -1749,10 +2141,8 @@ struct Settled {
     class: Classified,
     class_base: String,
     scoped: bool,
-    /// The queue policy left an admitted round's selected suites to
-    /// required merge-group CI: the start ran nothing and recorded CI
-    /// pending over its base.
-    queue_deferred: bool,
+    /// The comparison whose validation the start left to required merge-group CI.
+    queue_deferred: Option<String>,
     cmd: String,
     preview: Preview,
     merge_group: Option<std::result::Result<MergeGroupContext, String>>,
@@ -1828,14 +2218,12 @@ fn settle(
     } else {
         base_sha.clone()
     };
-    let class_base_of = |m: ValidateMode| {
-        if m == ValidateMode::Range || req.restack_conflict {
-            round_class_base.clone()
-        } else {
-            String::new()
-        }
+    let pinned_comparison = req.restack_conflict || matches!(source, RunSource::Publication { .. });
+    let mut class_base = if mode == ValidateMode::Range || pinned_comparison {
+        round_class_base.clone()
+    } else {
+        String::new()
     };
-    let mut class_base = class_base_of(mode);
     let read = |base: &str, log: &mut String| -> Result<Classified> {
         classify(
             settings,
@@ -1846,15 +2234,15 @@ fn settle(
             log,
         )
     };
-    // The old remote HEAD may disagree with the base the guarded restack
-    // fetched. Use the pinned comparison for every conflict classification.
-    let branch_base = if req.restack_conflict {
+    // A later remote ref read may disagree with a restack or publication's
+    // prepared base. Use the pinned comparison throughout classification.
+    let branch_base = if pinned_comparison {
         round_class_base.as_str()
     } else {
         ""
     };
     let branch_docs = read(branch_base, &mut log)?;
-    let mut class = if req.restack_conflict {
+    let mut class = if pinned_comparison {
         branch_docs.clone()
     } else {
         read(&class_base, &mut log)?
@@ -1863,7 +2251,11 @@ fn settle(
         && branch_docs.docs_only
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
-    if docs_mode && !req.restack_conflict {
+    // A publication's docs run keeps the prepared base: its selector and
+    // command compare from the commit the push confirms, not from whatever
+    // an empty base makes them resolve.
+    let publication_docs = docs_mode && matches!(source, RunSource::Publication { .. });
+    if docs_mode && !pinned_comparison {
         class = read("", &mut log)?;
         class_base.clear();
         base_sha.clear();
@@ -1871,18 +2263,26 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
-    let mut preview_only = matches!(source, RunSource::Admitted { checkpoint: true });
+    let mut preview_only = matches!(
+        source,
+        RunSource::Admitted {
+            checkpoint: true,
+            ..
+        }
+    );
     let mut deferred = false;
+    let mut merge_group_conflict = false;
     let mut preview = Preview::default();
     let mut merge_group = None;
     let mut conflict_source = None;
     let mut empty_narrowed_conflict = false;
     let paths_file = scratch.0.join("paths");
     let preview_context = scratch.0.join(MERGE_GROUP_CONTEXT_FILE);
+    let worker_selection = !req.restack || req.restack_conflict;
     // CI admission decides where the published head's required checks run.
     // The selector decides which worker checks this tree needs.
     if !docs_mode && !req.reproduce {
-        let branch = if req.restack_conflict {
+        let branch = if pinned_comparison {
             branch_docs
         } else {
             read("", &mut log)?
@@ -1890,44 +2290,97 @@ fn settle(
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
-        let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
-            && !req.restack
-            && settings.validate.selection_cmd.is_some();
-        let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
-        match admission {
-            CiAdmission::Admitted { ref event, .. }
-                if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
-            {
-                ci_fallback = Some(CiFallback::SelectionUndeclared);
-                if settings.validate.range_cmd.is_some()
-                    && admitted_conflict_range(&admission, &round_class_base)
-                {
-                    mode = ValidateMode::Ci;
-                    ci_event.clone_from(event);
+        let has_selector = settings.validate.selection_cmd.is_some();
+        let may_defer_selector = has_selector
+            && (req.restack_conflict
+                || (!req.restack
+                    && matches!(
+                        source,
+                        RunSource::Admitted {
+                            checkpoint: false,
+                            ..
+                        }
+                    )));
+        // A start no round admitted asks whether the queue would defer it,
+        // only to refuse below where it would.
+        let unadmitted = matches!(source, RunSource::Standalone);
+        let admission = ci_admission(
+            settings,
+            worktree,
+            &branch,
+            may_defer_selector || unadmitted,
+            None,
+            &mut log,
+        )?;
+        // Where required merge-group CI takes the change on a queue-only
+        // target, `preview_only` reads true, and the queue's run is the
+        // change's proof: only the round's admitted start defers to it, where
+        // an unadmitted one would repeat the queue's checks locally, whatever
+        // mode it names. Nothing is recorded yet.
+        if unadmitted
+            && matches!(
+                admission,
+                CiAdmission::Admitted {
+                    preview_only: true,
+                    ..
                 }
+            )
+        {
+            return Err(agent_runtime::Error::refused(
+                "queue-only-unadmitted",
+                &[("route", "--run-id")],
+            )
+            .into());
+        }
+        if req.restack_conflict
+            && let CiAdmission::Admitted {
+                event,
+                target_sha,
+                preview_only,
+            } = &admission
+        {
+            merge_group_conflict = event == "merge_group";
+            if (merge_group_conflict || !has_selector)
+                && (target_sha != &round_class_base
+                    || ((!has_selector || *preview_only)
+                        && branch.base.as_deref() != Some(target_sha.as_str())))
+            {
+                return Err(Error::ValidateUnreadable {
+                    read: "restack-ci-base",
+                    cause: format!(
+                        "pinned={round_class_base} target={target_sha} comparison={}",
+                        branch.base.as_deref().unwrap_or("unreadable")
+                    ),
+                });
             }
+        }
+        match admission {
             CiAdmission::Admitted {
                 event,
                 preview_only: defer_selector,
                 ..
             } => {
-                preview_only |= defer_selector;
-                deferred = defer_selector;
+                deferred = defer_selector || (merge_group_conflict && !has_selector);
+                preview_only |= deferred;
                 ci_event = event;
-                if req.restack || settings.validate.selection_cmd.is_none() {
+                if !worker_selection || merge_group_conflict || !has_selector {
                     mode = ValidateMode::Ci;
-                    // Only a conflict run CI admits with a declared selector
-                    // narrows: required CI and the merge queue still prove
-                    // the whole combined tree, and a local fallback's row is
-                    // the merge proof, so it keeps the whole branch.
-                    if req.restack_conflict
+                    // A merge-group conflict may narrow because the queue
+                    // still checks the whole combined tree.
+                    if merge_group_conflict
+                        && has_selector
                         && let Some(narrowed) = narrow_conflict(
                             settings,
                             scratch,
                             worktree,
                             &round_class_base,
                             &class,
-                            &ci_event,
+                            match source {
+                                RunSource::Admitted { stages, .. } => stages,
+                                RunSource::Standalone
+                                | RunSource::ModeRead
+                                | RunSource::Publication { .. } => &[],
+                            },
                             &mut log,
                         )
                     {
@@ -1938,14 +2391,16 @@ fn settle(
                         class = narrowed.class;
                         conflict_source = narrowed.requires_pass.then_some(narrowed.source);
                     }
-                    if req.restack_conflict && ci_event == "merge_group" {
+                    if merge_group_conflict {
                         merge_group = Some(MergeGroupContext::from_class(&class));
                     }
                 } else {
                     previewed = true;
                     ci_fallback = Some(CiFallback::SelectionUnread);
                     class_base = round_class_base.clone();
-                    class = read(&class_base, &mut log)?;
+                    if !pinned_comparison {
+                        class = read(&class_base, &mut log)?;
+                    }
                     if ci_event == "merge_group" {
                         merge_group = Some(
                             MergeGroupContext::from_class(&class)
@@ -1979,7 +2434,7 @@ fn settle(
             }
             CiAdmission::Fallback(cause) => ci_fallback = Some(cause),
         }
-        if mode != ValidateMode::Ci && !req.restack_conflict {
+        if mode != ValidateMode::Ci && !pinned_comparison {
             class = read(&class_base, &mut log)?;
         }
     }
@@ -1990,7 +2445,7 @@ fn settle(
         } else {
             ValidateMode::Full
         };
-        if mode == ValidateMode::Full {
+        if mode == ValidateMode::Full && !publication_docs {
             base_sha.clear();
         }
     }
@@ -2013,27 +2468,40 @@ fn settle(
         merge_group = None;
     }
     let context_failed = matches!(merge_group, Some(Err(_)));
+    let conflict_pr_pending = req.restack_conflict
+        && ci_event == "pull_request"
+        && settings.validate.selection_cmd.is_none();
     // A queue-only round or intermediate review checkpoint previews the
     // selection, but neither can turn an unreadable context into a pass.
     let mut scoped = mode == ValidateMode::Ci
-        && (req.restack_conflict || (!req.restack && (!preview_only || context_failed)))
+        && worker_selection
+        && if merge_group_conflict {
+            !deferred
+        } else {
+            !preview_only || context_failed
+        }
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
     if !docs_mode
         && !req.reproduce
-        && !req.restack
+        && worker_selection
         && mode != ValidateMode::Ci
         && !previewed
         && settings.validate.selection_cmd.is_some()
     {
+        let preview_base = if req.restack_conflict {
+            &round_class_base
+        } else {
+            &base_sha
+        };
         preview = preview_selection(
             settings,
             worktree,
             &class,
             &paths_file,
             None,
-            &base_sha,
+            preview_base,
             requested,
             ci_env(
                 &ci_event,
@@ -2048,14 +2516,15 @@ fn settle(
             && ci_fallback == Some(CiFallback::ClassUncovered)
         {
             scoped = true;
+            // A selector still compares the pinned base when it replaces the full battery.
+            if req.restack_conflict {
+                base_sha.clone_from(&round_class_base);
+            }
         }
     }
-    if mode == ValidateMode::Ci && ci_fallback == Some(CiFallback::SelectionUndeclared) {
-        scoped = true;
-        cmd = settings.validate.range_cmd.clone().unwrap_or_default();
-    } else if scoped {
+    if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
-        if mode == ValidateMode::Ci && !req.restack {
+        if mode == ValidateMode::Ci && !merge_group_conflict {
             // Keep the comparison that the captured paths actually used.
             // A second merge-base read can observe a moved remote ref.
             class_base = class
@@ -2085,7 +2554,10 @@ fn settle(
             };
             class_base = mb.trim().to_owned();
         }
-    } else if mode == ValidateMode::Ci {
+    } else if mode == ValidateMode::Ci
+        && !(merge_group_conflict && deferred)
+        && !conflict_pr_pending
+    {
         class_base.clear();
     }
     if docs_mode {
@@ -2114,7 +2586,17 @@ fn settle(
         };
         ci_fallback = None;
     }
-    let queue_deferred = deferred && mode == ValidateMode::Ci && !scoped;
+    // Deferral records the captured comparison. A default dev request may
+    // carry no base, and a conflict restack may narrow from its pinned base.
+    let queue_deferred = if deferred
+        && mode == ValidateMode::Ci
+        && !scoped
+        && let Some(Ok(context)) = &merge_group
+    {
+        Some(context.base.clone())
+    } else {
+        None
+    };
     Ok(Settled {
         mode,
         ci_fallback,
@@ -2191,14 +2673,27 @@ fn scoped_pass(
 /// A host returns the executor's sentinel and timing. Its execution
 /// marker stays in the host's copy of the run.
 fn scoped_executed(run: &files::RunFile) -> bool {
-    !run.get("host").is_empty()
-        || fs::read_to_string(run.dir.join("execution")).is_ok_and(|mark| mark == "attempted\n")
+    !run.get("host").is_empty() || executed_locally(&run.dir).is_ok_and(|attempted| attempted)
+}
+
+pub(crate) fn executed_locally(run_dir: &Path) -> std::io::Result<bool> {
+    fs::read_to_string(run_dir.join("execution")).map(|mark| mark == "attempted\n")
 }
 
 #[derive(Clone, Copy)]
-enum RunSource {
+enum RunSource<'a> {
+    /// A start no round admitted.
     Standalone,
-    Admitted { checkpoint: bool },
+    /// `--resolve-mode`'s read of the mode a standalone start resolves,
+    /// which starts nothing and so refuses nothing a start would.
+    ModeRead,
+    Publication {
+        head: &'a str,
+    },
+    Admitted {
+        checkpoint: bool,
+        stages: &'a [Stage],
+    },
 }
 
 /// Resolve the run from the declaration and the worktree, reading
@@ -2239,13 +2734,24 @@ fn resolve(
     )?
     .map(|s| s.trim().to_owned())
     .unwrap_or_default();
+    if let RunSource::Publication { head: prepared } = source {
+        let spec = format!("{prepared}^{{tree}}");
+        let tree = git(
+            worktree,
+            "rev-parse-prepared-tree",
+            &["rev-parse", "--verify", "--end-of-options", &spec],
+            &mut log,
+        )?;
+        if head != prepared || tree.as_deref().map(str::trim) != Some(class.tree.as_str()) {
+            return Err(files::unread_value("publication-snapshot", "head", &head));
+        }
+    }
     let selection = match preview.selection.as_deref() {
         Some("selection=all") => "all",
         Some("selection=subset") => "subset",
         _ => "unreported",
     }
     .to_owned();
-    let queue_deferred = queue_deferred.then(|| base_sha.clone());
     let mut proof = Proof {
         tree: class.tree.clone(),
         head,
@@ -2264,7 +2770,7 @@ fn resolve(
         expected_secs: preview.expected_secs,
         class_base: (!class_base.is_empty()).then_some(class_base),
         ci_fallback: ci_fallback
-            .filter(|cause| mode != ValidateMode::Ci || *cause == CiFallback::SelectionUndeclared)
+            .filter(|_| mode != ValidateMode::Ci)
             .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         queue_deferred,
@@ -2504,6 +3010,11 @@ fn write_run_dir(
     }
     if let Some(source) = &resolved.conflict_source {
         start_text.push_str(&format!("restack-conflict-source={source}\n"));
+    }
+    if let Some(comparison) = &resolved.proof.queue_deferred
+        && resolved.conflict_base.is_some()
+    {
+        start_text.push_str(&format!("queue-deferred={comparison}\n"));
     }
     write(".start", &start_text)?;
     fs::rename(run_dir.join(".start"), run_dir.join("start"))
@@ -3087,7 +3598,10 @@ fn start_admitted(
             &worktree,
             &stages,
             req,
-            RunSource::Admitted { checkpoint },
+            RunSource::Admitted {
+                checkpoint,
+                stages: &stages,
+            },
             env,
         )?;
         resolved.excused = round_stage

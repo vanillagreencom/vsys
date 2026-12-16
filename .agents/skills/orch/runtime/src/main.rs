@@ -332,6 +332,29 @@ enum Verb {
         #[arg(allow_hyphen_values = true)]
         event: Option<String>,
     },
+    /// The overseer mailbox's acknowledgement a turn end hands a caller
+    /// that sends the lines on itself, the Pi wake's `kendex_ack`: the
+    /// reader's `inbox --ack` run under the fleet record's lock, only while
+    /// that record binds the controller member the lines were handed to with
+    /// no transfer open. Reads no settings. Exit 0 when the cursor moved or
+    /// the acknowledgement was held, the held line on stderr; exit 1 with the
+    /// cause on stderr when the lock, the record or the reader failed, and
+    /// the lines stay unread.
+    MailAck {
+        #[arg(long)]
+        fleet: PathBuf,
+        /// The controller member, as JSON.
+        #[arg(long, allow_hyphen_values = true)]
+        controller: String,
+        #[arg(long)]
+        reader: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        item: String,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        count: u64,
+    },
     /// Review admission reads the session and transcript bound at the lane's
     /// pane. Outside a lane, it reads a JSON object on stdin with `harness`,
     /// `session_id` and `transcript_path`. In a lane, run it from the lane's
@@ -1855,47 +1878,42 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             repo,
             summary_file,
             succession,
-            credential_selected: _,
-        } if action == "quiet" => {
-            if state.is_some()
-                || !repo.is_empty()
-                || session_start.is_some()
-                || summary_file.is_some()
-                || succession
-            {
-                return Err(
-                    agent_runtime::Error::refused("report-args", &[("action", &action)]).into(),
-                );
-            }
-            let at = at.ok_or_else(|| {
-                agent_runtime::Error::refused(
-                    "report-args",
-                    &[("action", &action), ("cause", "missing-at")],
-                )
-            })?;
-            let settings = resolve_settings(&flags)?;
-            serde_json::json!({"quiet": watch::report::Policy::of(&settings)?.quiet_at(at)?})
-        }
-        Verb::Report {
-            action,
-            at,
-            state,
-            session_start,
-            repo,
-            summary_file,
-            succession,
             credential_selected,
         } => {
-            let invalid = at.is_some()
-                || match action.as_str() {
-                    "due" => summary_file.is_some() || succession,
-                    "render" => summary_file.is_some() || succession || session_start.is_some(),
-                    "write" => session_start.is_some(),
-                    _ => unreachable!("clap checks report actions; quiet answers above"),
-                };
-            if invalid {
-                return Err(
-                    agent_runtime::Error::refused("report-args", &[("action", &action)]).into(),
+            let quiet = action == "quiet";
+            let rejected = [
+                (!quiet && at.is_some(), "--at"),
+                (quiet && state.is_some(), "--state"),
+                (quiet && !repo.is_empty(), "--repo"),
+                (
+                    action != "due" && session_start.is_some(),
+                    "--session-start",
+                ),
+                (
+                    action != "write" && summary_file.is_some(),
+                    "--summary-file",
+                ),
+                (action != "write" && succession, "--succession"),
+            ]
+            .into_iter()
+            .find_map(|(rejected, flag)| rejected.then_some(flag));
+            if let Some(flag) = rejected {
+                return Err(agent_runtime::Error::refused(
+                    "report-args",
+                    &[("action", &action), ("cause", flag)],
+                )
+                .into());
+            }
+            if quiet {
+                let at = at.ok_or_else(|| {
+                    agent_runtime::Error::refused(
+                        "report-args",
+                        &[("action", &action), ("cause", "missing-at")],
+                    )
+                })?;
+                let settings = resolve_settings(&flags)?;
+                return Ok(
+                    serde_json::json!({"quiet": watch::report::Policy::of(&settings)?.quiet_at(at)?}),
                 );
             }
             // A session's due names its start alone; every fleet request
@@ -2363,7 +2381,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         }
         Verb::Tier(args) => {
             let settings = resolve_settings(&flags)?;
-            std::process::exit(ops::tier::run(&settings.scope_paths_cli, &args));
+            std::process::exit(ops::tier::run(&settings.scope_paths_cli, &args, &flags));
         }
         Verb::Pr { op } => pr_verb(op, &flags)?,
         Verb::CiProof { pr, head, repo } => {
@@ -2393,6 +2411,30 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 &mut std::io::stdin().lock(),
             );
             std::process::exit(answer.write());
+        }
+        Verb::MailAck {
+            fleet,
+            controller,
+            reader,
+            item,
+            root,
+            count,
+        } => {
+            let recorded = match serde_json::from_str(&controller) {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    let _ = writeln!(std::io::stderr().lock(), "mail-ack: controller={e}");
+                    std::process::exit(1);
+                }
+            };
+            let ack =
+                orch_runtime::turnend::mail::Ack::gated(reader, item, root, count, fleet, recorded);
+            let settled = ack.settle();
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(settled.stderr().as_bytes());
+            let failed = matches!(settled, orch_runtime::turnend::mail::Settled::Failed(_));
+            std::process::exit(i32::from(failed));
         }
         Verb::Admission {
             item,
@@ -3033,7 +3075,15 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                     };
                     let run =
                         effects::reconcile(&path, &reconcile_settings, &env, locking, tick.clock)?;
-                    Ok(reconcile_lines(&run, tick.baseline))
+                    let mut produced = reconcile_lines(&run, tick.baseline);
+                    watch::hosted::close_reconciled(
+                        &run,
+                        &path,
+                        &reconcile_settings,
+                        tick,
+                        &mut produced,
+                    )?;
+                    Ok(produced)
                 }),
             );
             Ok(serde_json::to_value(runner.run()?)?)
@@ -4395,8 +4445,9 @@ fn relaunch_lane(
         effects::relaunch::Close::Confirmed(id) => Retire::Sent(id),
     };
     let launch = admitted(path, read_request(&relaunch.launch)?, &settings)?;
-    let close_id = match close {
+    let (close_id, preflight) = match close {
         Retire::Send(close) => {
+            let preflight = ops::preflight_local_copilot(path, &launch.request, &settings)?;
             let server = effects::relaunch::launch_server(&settings, path, item, locking)?;
             let mut close_settings = settings.clone();
             close_settings.reach = Some(agent_runtime::effects::Reach {
@@ -4405,18 +4456,18 @@ fn relaunch_lane(
             });
             let id = relaunch_closed(path, item, *close, &close_settings, locking)?;
             settings.lane_relaunch = Some(effects::relaunch::LaunchReach::Preflight(server));
-            id
+            (id, preflight)
         }
         // The lane is already closed: the launch resolves its own server and
         // session, so a refusal there is a failed launch naming that close.
         Retire::Sent(id) => {
             settings.lane_relaunch = Some(effects::relaunch::LaunchReach::AfterClose);
-            id
+            (id, None)
         }
     };
     // The lane is closed: a refusal of its launch from here on is a failed
     // launch, never an exit 1 that reads as nothing done.
-    let launched = match applied_live(path, launch, &settings, locking) {
+    let launched = match relaunch_live(path, launch, &settings, locking, preflight.as_ref()) {
         Ok(launched) => launched,
         Err(Error::Persisted { intent, error }) => answered(
             false,
@@ -4469,6 +4520,60 @@ fn relaunch_lane(
             status,
         ),
     }
+}
+
+/// Run a fresh local Copilot replacement with the evidence already read
+/// before its close. A relaunch has no detached launch job to wait for.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the relaunch command commits the replacement with the capability read before it closed the predecessor"
+)]
+fn relaunch_live(
+    path: &Path,
+    launch: Admitted,
+    settings: &Settings,
+    locking: Locking,
+    preflight: Option<&confine::CopilotLaunch>,
+) -> Result<controller_run::Settled> {
+    let Some(copilot) = preflight else {
+        return applied_live(path, launch, settings, locking);
+    };
+    let env = Env::system()?;
+    let Admitted {
+        request,
+        held_brief,
+    } = launch;
+    effects::send_owed_notices(path, &request, settings, &env, locking, &SystemClock)?;
+    let host = kernel_host(settings);
+    let applied = ops::apply_preflighted_launch(path, &request, &env, locking, &host, copilot)?;
+    let effected = || -> Result<_> {
+        if let Some(held) = &held_brief {
+            held.write()?;
+        }
+        let Some(effects::Effected::Recorded(outcome)) = effects::run(
+            path,
+            &request,
+            &applied.report,
+            settings,
+            &env,
+            locking,
+            &SystemClock,
+        )?
+        else {
+            unreachable!("a local replacement settles its live launch effect")
+        };
+        let ops::Report::RecordOutcome(outcome) = outcome.report else {
+            unreachable!("record-outcome returns its own report")
+        };
+        Ok(controller_run::Settled::Recorded(outcome.intent))
+    };
+    effected().map_err(|error| match effects::persisted_intent(&applied.report) {
+        Some(intent) => Error::Persisted {
+            intent: intent.to_owned(),
+            error: Box::new(error),
+        },
+        None => error,
+    })
 }
 
 /// A relaunch's close: one to send before its launch, or the confirmed

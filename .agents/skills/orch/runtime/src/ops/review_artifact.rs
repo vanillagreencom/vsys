@@ -16,6 +16,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use agent_runtime::clock;
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::artifact::Answer;
@@ -166,11 +167,9 @@ fn artifact_prefix(agent: &str, round: Option<&str>) -> String {
     }
 }
 
-/// The item records' directory by its one key: the `--state-dir` flag, else the caller's `ORCH_STATE_DIR`, else the
-/// checkout's settings files and private env file, else `tmp`; a relative
-/// directory joins the common root. No other setting is read, so no other
-/// key can refuse the check; a directory that cannot be resolved refuses as
-/// its record would.
+/// Resolve the item records' directory from `--state-dir`, the caller's
+/// `ORCH_STATE_DIR`, the checkout's private env and settings files, the
+/// user's file, then `tmp`. A relative directory joins the common root.
 pub fn state_dir(
     issue: &str,
     worktree: &Path,
@@ -178,19 +177,69 @@ pub fn state_dir(
     caller: Option<&str>,
 ) -> Result<PathBuf> {
     let roots = agent_runtime::settings::roots(worktree).map_err(|_| unread_state(issue))?;
-    let dir = match (flag, caller.filter(|v| !v.is_empty())) {
+    let environment: Vec<_> = std::env::vars_os().collect();
+    state_dir_from_sources(&roots, flag, caller, &environment)
+}
+
+fn state_dir_from_sources(
+    roots: &agent_runtime::settings::Roots,
+    flag: Option<&Path>,
+    caller: Option<&str>,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<PathBuf> {
+    let dir = match (flag, caller) {
         (Some(dir), _) => dir.to_path_buf(),
+        (None, Some("")) => PathBuf::from(settings::DEFAULT_STATE_DIR),
         (None, Some(dir)) => PathBuf::from(dir),
-        (None, None) => settings::state_dir_named(&roots.project, &|p: &Path| {
-            agent_runtime::settings::read_text(p)
-        })
-        .map_err(|_| unread_state(issue))?,
+        (None, None) => settings::local_state_dir_named(&roots.project, environment)?,
     };
     Ok(if dir.is_absolute() {
         dir
     } else {
         roots.common.join(dir)
     })
+}
+
+#[cfg(test)]
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the row writes its own scratch settings sources"
+)]
+fn state_lookup_honors_an_empty_caller_and_names_the_failed_source() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let roots = agent_runtime::settings::Roots {
+        project: root.to_owned(),
+        common: root.to_owned(),
+    };
+    let settings_file = root.join("kendex.settings.toml");
+    fs::write(&settings_file, "[env]\nORCH_STATE_DIR = 'checkout-state'\n").unwrap();
+    assert_eq!(
+        state_dir_from_sources(&roots, None, Some(""), &[]).unwrap(),
+        root.join("tmp")
+    );
+    assert_eq!(
+        state_dir_from_sources(&roots, Some(Path::new("flag")), Some(""), &[]).unwrap(),
+        root.join("flag")
+    );
+
+    fs::write(&settings_file, "[env]\nORCH_STATE_DIR = bare\n").unwrap();
+    let error = state_dir_from_sources(&roots, None, None, &[]).unwrap_err();
+    let Error::Runtime(agent_runtime::Error::Refused { key, fields }) = error else {
+        panic!("wrong settings error: {error}");
+    };
+    assert_eq!(key, "settings-invalid");
+    assert!(
+        fields
+            .iter()
+            .any(|(key, value)| key == "path" && Path::new(value) == settings_file)
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(key, value)| key == "reason" && value == "value-syntax")
+    );
 }
 
 fn unread_state(issue: &str) -> Error {
@@ -280,7 +329,20 @@ enum Read {
         artifact: Value,
         declared: Option<String>,
         suppressed: Option<String>,
+        identity: (u32, usize),
     },
+}
+
+/// Copied from `check` to the round writer by the collecting workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckedArtifact {
+    pub path: PathBuf,
+    pub head: String,
+    pub agent: Option<String>,
+    pub round_id: Option<String>,
+    pub identity: (u32, usize),
+    pub finding_count: Option<usize>,
 }
 
 #[allow(
@@ -358,7 +420,7 @@ fn read(path: &Path, meta: &fs::Metadata, boundary: Option<u64>, worktree: &Path
             ),
         )));
     }
-    Ok(gates(artifact, worktree))
+    Ok(gates(artifact, worktree, &bytes))
 }
 
 fn type_word(v: &Value) -> &'static str {
@@ -395,7 +457,7 @@ fn qa_object(artifact: &Value) -> bool {
     matches!(artifact.get("qa_metadata"), Some(Value::Object(_)))
 }
 
-fn gates(artifact: Value, worktree: &Path) -> Read {
+fn gates(artifact: Value, worktree: &Path, bytes: &[u8]) -> Read {
     let head = match store::git_head(worktree) {
         Ok(head) => head,
         Err(_) => {
@@ -438,6 +500,7 @@ fn gates(artifact: Value, worktree: &Path) -> Read {
         artifact,
         suppressed: zero.filter(|_| declared.is_some()),
         declared,
+        identity: (agent_runtime::record::cksum(bytes), bytes.len()),
     }
 }
 
@@ -959,18 +1022,49 @@ fn repeats(artifact: &Value, declined: &[Declined]) -> Value {
 }
 
 fn answer(outcome: Outcome, declined: Option<&[Declined]>) -> Answer {
+    let degraded = matches!(
+        outcome.read.as_ref(),
+        Some(Read::Accepted { artifact, .. }) if artifact["qa_metadata"]["coverage"] == "degraded"
+    );
     let (ok, reason, detail, declared, suppressed, artifact) = match outcome.read {
         Some(Read::Accepted {
             artifact,
             declared,
             suppressed,
+            identity,
         }) => {
             let reason = if declared.is_some() {
                 "valid_undermeasured"
             } else {
                 "valid"
             };
-            (true, reason, None, declared, suppressed, Some(artifact))
+            let checked = outcome.path.as_ref().map(|path| {
+                let arrays = ["blockers", "suggestions"].map(|key| artifact[key].as_array());
+                let count = arrays.iter().flatten().map(|items| items.len()).sum();
+                CheckedArtifact {
+                    path: path.clone(),
+                    head: artifact["head"]
+                        .as_str()
+                        .expect("checked review head")
+                        .to_owned(),
+                    agent: artifact["agent"].as_str().map(str::to_owned),
+                    round_id: artifact["qa_metadata"]["review_round_id"]
+                        .as_str()
+                        .map(str::to_owned),
+                    identity,
+                    finding_count: (count > 0
+                        || (!degraded && declared.is_none() && arrays.iter().all(Option::is_some)))
+                    .then_some(count),
+                }
+            });
+            (
+                true,
+                reason,
+                None,
+                declared,
+                suppressed,
+                Some((artifact, checked)),
+            )
         }
         Some(Read::Stale(f) | Read::Unread(f) | Read::Rejected(f)) => {
             (false, f.reason, Some(f.detail), None, None, None)
@@ -978,6 +1072,9 @@ fn answer(outcome: Outcome, declined: Option<&[Declined]>) -> Answer {
         None => (false, "missing", outcome.missing, None, None, None),
     };
     let mut value = json!({"ok": ok, "path": outcome.path, "reason": reason});
+    if degraded {
+        value["coverage"] = json!("degraded");
+    }
     if let Some(detail) = detail {
         value["detail"] = json!(detail);
     }
@@ -987,8 +1084,11 @@ fn answer(outcome: Outcome, declined: Option<&[Declined]>) -> Answer {
     if let Some(suppressed) = suppressed {
         value["measurement_suppressed"] = json!(suppressed);
     }
-    if let (Some(declined), Some(artifact)) = (declined, &artifact) {
-        value["repeats"] = repeats(artifact, declined);
+    if let Some((artifact, checked)) = artifact {
+        value["checked"] = json!(checked);
+        if let Some(declined) = declined {
+            value["repeats"] = repeats(&artifact, declined);
+        }
     }
     Answer {
         text: value.to_string(),

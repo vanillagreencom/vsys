@@ -10,7 +10,7 @@ use crate::record::Locking;
 use crate::settings::EngineSettings;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::harness::Harness;
 use crate::host;
@@ -263,6 +263,35 @@ pub enum Binding {
     Absent,
     Ambiguous(Vec<String>),
     Unreadable { cause: &'static str },
+}
+
+fn session_baseline(read: Reading<Vec<String>>) -> Result<SessionFloor> {
+    match read {
+        Reading::Live(ids) => Ok(SessionFloor::Baseline(ids)),
+        Reading::Gone => Ok(SessionFloor::Baseline(Vec::new())),
+        Reading::Unreadable { cause } => {
+            Err(Error::refused("baseline-unreadable", &[("cause", cause)]))
+        }
+    }
+}
+
+fn appeared_binding(read: Reading<Vec<session::SessionRef>>) -> Binding {
+    let mut found = match read {
+        Reading::Live(found) => found,
+        Reading::Gone => return Binding::Absent,
+        Reading::Unreadable { cause } => return Binding::Unreadable { cause },
+    };
+    match found.len() {
+        0 => Binding::Absent,
+        1 => {
+            let lead = found.remove(0);
+            Binding::Bound(BoundSession {
+                session_id: lead.id,
+                file: lead.file.display().to_string(),
+            })
+        }
+        _ => Binding::Ambiguous(found.into_iter().map(|s| s.id).collect()),
+    }
 }
 
 /// Whether the process that persisted the intent still runs under its
@@ -2700,21 +2729,73 @@ impl Operation<'_> {
         Ok(())
     }
 
-    /// Mint the session id where the harness takes one, else read the
+    /// The absolute local CLI and the help facts that permit a worker's
+    /// confined route. Read before orch takes its admission lock.
+    pub fn copilot_launch(configured: Option<&Path>) -> Result<crate::confine::CopilotLaunch> {
+        crate::confine::CopilotLaunch::read(configured, true)
+    }
+
+    pub fn export_pi_sign_in(
+        &self,
+        home: &Path,
+        binary: &Path,
+        model: Option<&str>,
+        scratch: &Path,
+    ) -> Result<crate::accounts::renewal::PiSignIn> {
+        crate::accounts::renewal::export_pi_sign_in(home, binary, model, scratch)
+    }
+
+    pub fn pi_sign_in_root(&self) -> Result<PathBuf> {
+        crate::confine::pi_sign_in_root()?
+            .ok_or_else(|| Error::refused("pi-sign-in-store-missing", &[]))
+    }
+
+    pub fn pi_resume_file(dir: &Path, cwd: &Path, id: &str) -> Reading<session::ResumeFile> {
+        session::pi_resume_file(dir, cwd, id)
+    }
+
+    /// Pi can draw its composer before persisting a transcript.
+    pub fn pi_session_floor(&self) -> Result<SessionFloor> {
+        Ok(SessionFloor::Fixed(session::fresh_session_id()?))
+    }
+
+    pub fn pi_session_dir(&self, home: &Path, cwd: &Path) -> Result<PathBuf> {
+        crate::effects::prepare::gate::pi_session_dir(home, cwd)
+    }
+
+    pub fn appeared_pi_session(
+        &self,
+        dir: &Path,
+        cwd: &Path,
+        opened: &OpenedPane,
+    ) -> Result<Binding> {
+        let since = UNIX_EPOCH + Duration::from_millis(opened.since_ms);
+        self.wait_for_session(|| {
+            appeared_binding(session::pi_new_leads(dir, cwd, since, &opened.baseline))
+        })
+    }
+
+    /// Mint the session id where the harness and its executable take one, else read the
     /// baseline of lead sessions for `cwd` under `home`. A store with no root
     /// is an empty baseline; one that could not be read refuses before any
     /// window opens.
-    pub fn session_floor(&self, harness: Harness, home: &Path, cwd: &Path) -> Result<SessionFloor> {
-        if harness.fixes_session_id() {
+    pub fn session_floor(
+        &self,
+        harness: Harness,
+        home: &Path,
+        cwd: &Path,
+        copilot: Option<&crate::confine::CopilotLaunch>,
+    ) -> Result<SessionFloor> {
+        let fixed = match harness {
+            Harness::Copilot => {
+                copilot.is_some_and(crate::confine::CopilotLaunch::fixes_session_id)
+            }
+            Harness::Claude | Harness::Codex | Harness::Pi => harness.fixes_session_id(),
+        };
+        if fixed {
             return Ok(SessionFloor::Fixed(session::fresh_session_id()?));
         }
-        match session::lead_ids(harness, home, cwd) {
-            Reading::Live(ids) => Ok(SessionFloor::Baseline(ids)),
-            Reading::Gone => Ok(SessionFloor::Baseline(Vec::new())),
-            Reading::Unreadable { cause } => {
-                Err(Error::refused("baseline-unreadable", &[("cause", cause)]))
-            }
-        }
+        session_baseline(session::lead_ids(harness, home, cwd))
     }
 
     /// The one lead session for `cwd` under `home` that appeared since the
@@ -2731,9 +2812,13 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Result<Binding> {
+        self.wait_for_session(|| self.appeared_now(harness, home, cwd, opened))
+    }
+
+    fn wait_for_session(&self, read: impl Fn() -> Binding) -> Result<Binding> {
         let deadline = self.now() + self.run.settings.verify.get()?;
         loop {
-            match self.appeared_now(harness, home, cwd, opened) {
+            match read() {
                 Binding::Absent if self.now() < deadline => self.sleep(POLL),
                 binding => return Ok(binding),
             }
@@ -2777,23 +2862,14 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Binding {
-        let since = std::time::UNIX_EPOCH + Duration::from_millis(opened.since_ms);
-        let mut found = match session::new_leads(harness, home, cwd, since, &opened.baseline) {
-            Reading::Live(found) => found,
-            Reading::Gone => Vec::new(),
-            Reading::Unreadable { cause } => return Binding::Unreadable { cause },
-        };
-        match found.len() {
-            0 => Binding::Absent,
-            1 => {
-                let lead = found.remove(0);
-                Binding::Bound(BoundSession {
-                    session_id: lead.id,
-                    file: lead.file.display().to_string(),
-                })
-            }
-            _ => Binding::Ambiguous(found.into_iter().map(|s| s.id).collect()),
-        }
+        let since = UNIX_EPOCH + Duration::from_millis(opened.since_ms);
+        appeared_binding(session::new_leads(
+            harness,
+            home,
+            cwd,
+            since,
+            &opened.baseline,
+        ))
     }
 
     /// Type `text` and Enter into the standing pane: the held brief delivered
@@ -2976,7 +3052,7 @@ fn adopt_target(r: &AdoptController) -> Result<AdoptHost> {
             AdoptHost::Herdr(host::HerdrTerminal::local(address.clone())?)
         }
         Some(_) => return Err(Error::refused("adoption-target-ambiguous", &[])),
-        None => AdoptHost::Tmux(None),
+        None => AdoptHost::Tmux(None, None),
     })
 }
 
@@ -2993,7 +3069,7 @@ enum Unnamed {
 }
 
 enum AdoptHost {
-    Tmux(Option<host::Server>),
+    Tmux(Option<host::Server>, Option<Identity>),
     Herdr(host::HerdrTerminal),
     Caller(host::HerdrController),
 }
@@ -3089,7 +3165,7 @@ fn adoption_plan(
     let request;
     let mut r = r;
     let (identity, host, pane, same) = match host {
-        AdoptHost::Tmux(confirmed) => {
+        AdoptHost::Tmux(confirmed, expected) => {
             if !is_pane_id(&r.pane) {
                 return Err(Error::refused("pane-invalid", &[("pane", &r.pane)]));
             }
@@ -3103,6 +3179,12 @@ fn adoption_plan(
             };
             let fields = pane_read(&server, &r.pane)?;
             let identity = selected_foreground(settings, harness, &r.pane, fields.pid)?;
+            if expected.is_some_and(|expected| expected != identity) {
+                return Err(Error::refused(
+                    "registration-process-moved",
+                    &[("pane", &r.pane)],
+                ));
+            }
             let same = overseer
                 .as_ref()
                 .is_some_and(|o| names_pane(o, server.pid, server.start, &r.pane));
@@ -3203,6 +3285,10 @@ fn adoption_plan(
         same,
         overseer.as_ref(),
         &identity,
+        match &host {
+            AdoptionHostRead::Tmux { .. } => crate::rows::RowWriter::Tmux(Some(&identity)),
+            AdoptionHostRead::Herdr(_) => crate::rows::RowWriter::Herdr,
+        },
         r.session_id.as_deref(),
     );
     let (posture, permission_unread) = recorded_or_refused(
@@ -3616,7 +3702,7 @@ pub fn heal_controller(
     adopt_on(
         path,
         &request,
-        AdoptHost::Tmux(Some(server)),
+        AdoptHost::Tmux(Some(server), None),
         Unnamed::Kept,
         None,
         settings,
@@ -3962,6 +4048,7 @@ fn adopted_posture(
     same: bool,
     recorded: Option<&Overseer>,
     identity: &Identity,
+    writer: crate::rows::RowWriter<'_>,
     session_id: Option<&str>,
 ) -> std::result::Result<Option<(Permission, Vec<String>)>, &'static str> {
     let recorded_process = || {
@@ -3982,7 +4069,7 @@ fn adopted_posture(
                 None => Some((Permission::Native, Vec::new())),
             }),
             (Harness::Claude, rows) => {
-                let window = crate::rows::mode_window(rows?, harness.name(), session_id)?;
+                let window = crate::rows::mode_window(rows?, harness.name(), session_id, writer)?;
                 match window.mode {
                     crate::rows::WindowMode::Reported(mode) => {
                         let words: Vec<String> = recorded
@@ -4060,39 +4147,48 @@ pub fn register_controller(
     };
     let given = account.map(str::to_owned);
     let mut notices = Vec::new();
-    // A start row is the harness's own statement only where it names the
-    // harness and the directory it started in.
+    // A tmux pane's file survives its harness. Only a start stamped by the
+    // foreground process can name this registration's launch fields.
     let stated = match crate::rows::start_row(&rows) {
         Reading::Live(crate::rows::StartRow {
-            harness: Some(harness),
+            harness: Some(row_harness),
+            process,
             session_id,
             account,
             model,
             cwd: Some(cwd),
             ..
-        }) => Ok((harness, session_id, account, model, cwd)),
+        }) => {
+            let owner = match &resolved {
+                Some((harness, binding)) => {
+                    if Harness::named(&row_harness)? != *harness {
+                        return Err(Error::refused("hc-caller-harness-mismatch", &[]));
+                    }
+                    Some((*harness, binding.foreground.clone()))
+                }
+                None => match (Harness::parse(&row_harness), process) {
+                    (Some(harness), Some(writer)) => {
+                        let root = tmux.as_ref().expect("tmux registration").1.pid;
+                        match harness_in_pane(settings, harness, &pane, root)? {
+                            Ok(identity) if identity == writer => Some((harness, identity)),
+                            Ok(_) | Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                },
+            };
+            owner
+                .map(|(harness, identity)| (harness, identity, session_id, account, model, cwd))
+                .ok_or("start-row-unowned")
+        }
         Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
-    let mut native_id = None;
-    let (harness, identity, row_account, row_model, cwd) = match (stated, &resolved) {
-        (Ok((row_harness, session_id, account, model, cwd)), Some((harness, binding))) => {
-            if Harness::named(&row_harness)? != *harness {
-                return Err(Error::refused("hc-caller-harness-mismatch", &[]));
-            }
-            native_id = session_id;
-            (*harness, binding.foreground.clone(), account, model, cwd)
-        }
-        (Ok((row_harness, session_id, account, model, cwd)), None) => {
-            let harness = Harness::named(&row_harness)?;
-            let root = tmux.as_ref().expect("tmux registration").1.pid;
-            let identity = selected_foreground(settings, harness, &pane, root)?;
-            native_id = session_id;
-            (harness, identity, account, model, cwd)
-        }
-        (Err(cause), host) => {
+    let (harness, identity, native_id, row_account, row_model, cwd) = match stated {
+        Ok(stated) => stated,
+        Err(cause) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));
-            let (harness, identity) = match host {
+            let (harness, identity) = match &resolved {
                 Some((harness, binding)) => (*harness, binding.foreground.clone()),
                 None => foreground_harness(
                     settings,
@@ -4103,7 +4199,14 @@ pub fn register_controller(
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
                 .or_else(|_| std::env::current_dir())
                 .map_err(|e| Error::io("cwd", Path::new("."), e))?;
-            (harness, identity, None, None, cwd.display().to_string())
+            (
+                harness,
+                identity,
+                None,
+                None,
+                None,
+                cwd.display().to_string(),
+            )
         }
     };
     // The process's own environment and words where the host keeps them;
@@ -4189,7 +4292,10 @@ pub fn register_controller(
         &request,
         match resolved {
             Some((_, binding)) => AdoptHost::Caller(binding),
-            None => AdoptHost::Tmux(tmux.as_ref().map(|(server, _)| server.clone())),
+            None => AdoptHost::Tmux(
+                tmux.as_ref().map(|(server, _)| server.clone()),
+                Some(identity),
+            ),
         },
         Unnamed::Launched,
         registered,
@@ -4763,7 +4869,7 @@ mod tests {
         let launched_only = dir.path().join("session-rows.jsonl");
         std::fs::write(
             &launched_only,
-            "{\"at\":1,\"event\":\"SessionStart\",\"harness\":\"claude\",\"session_id\":\"s1\",\"source\":\"startup\"}\n",
+            "{\"at\":1,\"event\":\"SessionStart\",\"harness\":\"claude\",\"session_id\":\"s1\",\"source\":\"startup\",\"harness_pid\":4242,\"harness_start\":\"ticks:100\"}\n",
         )
         .unwrap();
         let same_process = json!({"harness_pid": 4242, "harness_start": "ticks:100"});
@@ -4857,6 +4963,7 @@ mod tests {
                     same,
                     Some(&recorded),
                     &read,
+                    crate::rows::RowWriter::Tmux(Some(&read)),
                     Some("s1"),
                 ),
                 expected,
@@ -4879,6 +4986,7 @@ mod tests {
                     true,
                     Some(&record(extra)),
                     &read,
+                    crate::rows::RowWriter::Tmux(Some(&read)),
                     Some("s1"),
                 ),
                 expected,

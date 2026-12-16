@@ -177,7 +177,8 @@ impl Harness {
     /// The kind of account a launch of this harness on `model` spends: its
     /// own, except a Pi launch, which spends what its model's provider
     /// bills: a Claude seat for `pi-claude/`, a Codex account for
-    /// `openai-codex/`, the Pi root for `github-copilot/` and `anthropic/`.
+    /// `openai-codex/`, the Pi root for `github-copilot/`, `anthropic/` and
+    /// `vercel-ai-gateway/`.
     /// A Pi model naming any other provider or none is unmeasured (`None`).
     pub fn billed(self, model: &str) -> Option<Harness> {
         match self {
@@ -185,7 +186,9 @@ impl Harness {
             Harness::Pi if model.starts_with("pi-claude/") => Some(Harness::Claude),
             Harness::Pi if model.starts_with("openai-codex/") => Some(Harness::Codex),
             Harness::Pi
-                if model.starts_with("github-copilot/") || model.starts_with("anthropic/") =>
+                if model.starts_with("github-copilot/")
+                    || model.starts_with("anthropic/")
+                    || model.starts_with("vercel-ai-gateway/") =>
             {
                 Some(Harness::Pi)
             }
@@ -210,18 +213,23 @@ impl Harness {
     }
 
     /// Whether an opted-in local task checks the credential in its Pi root.
-    /// Pi's native Codex OAuth reads that root, as do unbilled providers
-    /// (Pi 1.6.0, the package's `models.md` and `configuration.md`).
+    /// The gateway budget is measured by the fleet provider. A local task
+    /// uses Pi's credential check, as it does for native Codex OAuth and
+    /// providers with no budget reader.
     pub fn checks_pi_root_key(self, model: &str) -> bool {
-        self.names_unbilled_provider(model) || self.is_pi_codex_model(model)
+        self.names_unbilled_provider(model)
+            || self.is_pi_codex_model(model)
+            || self.pool(model) == "gateway"
     }
 
     /// The pool a launch of this harness on `model` spends: a Pi
-    /// `anthropic/` model the API credit, Copilot and a Pi `github-copilot/`
-    /// model the Copilot pool, any other launch its plan.
+    /// `anthropic/` model the API credit, a Pi `vercel-ai-gateway/` model
+    /// the gateway budget, Copilot and a Pi `github-copilot/` model the
+    /// Copilot pool, any other launch its plan.
     pub fn pool(self, model: &str) -> &'static str {
         match self {
             Harness::Pi if model.starts_with("anthropic/") => "api-credit",
+            Harness::Pi if model.starts_with("vercel-ai-gateway/") => "gateway",
             Harness::Copilot => "copilot",
             Harness::Pi if model.starts_with("github-copilot/") => "copilot",
             Harness::Claude | Harness::Codex | Harness::Pi => "plan",
@@ -268,18 +276,22 @@ impl Harness {
     }
 
     /// The words that fix the session id a fresh launch records under, so
-    /// the session's own native file is known before it is written. Only
-    /// Claude Code takes one (`--session-id <uuid>`); Codex, Copilot and Pi
-    /// mint their own, and a launch of those binds the file that appears
-    /// instead.
+    /// the session's own native file is known before it is written. Claude
+    /// Code and Copilot CLI take one (`--session-id <uuid>`, which Copilot
+    /// 1.0.124's `--help` gives as setting a new session's UUID); Codex and
+    /// Pi mint their own, and a launch of those binds the file that appears
+    /// instead. Callers use the Copilot executable's help to establish
+    /// whether that installed version accepts the option.
     pub fn session_id_words(self, id: &str) -> Option<Vec<String>> {
         match self {
-            Harness::Claude => Some(vec!["--session-id".to_owned(), id.to_owned()]),
-            Harness::Codex | Harness::Copilot | Harness::Pi => None,
+            Harness::Claude | Harness::Copilot => {
+                Some(vec!["--session-id".to_owned(), id.to_owned()])
+            }
+            Harness::Codex | Harness::Pi => None,
         }
     }
 
-    /// Whether a launch of this harness can fix its session id.
+    /// Whether this harness has a spelling for a fixed session id.
     pub fn fixes_session_id(self) -> bool {
         self.session_id_words("").is_some()
     }
@@ -1260,13 +1272,16 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_takes_a_fixed_session_id() {
-        assert_eq!(
-            Harness::Claude.session_id_words("5c3b"),
-            Some(vec!["--session-id".to_owned(), "5c3b".to_owned()])
-        );
-        assert!(Harness::Claude.fixes_session_id());
-        for h in [Harness::Codex, Harness::Copilot, Harness::Pi] {
+    fn claude_and_copilot_take_a_fixed_session_id() {
+        for h in [Harness::Claude, Harness::Copilot] {
+            assert_eq!(
+                h.session_id_words("5c3b"),
+                Some(vec!["--session-id".to_owned(), "5c3b".to_owned()]),
+                "{h}"
+            );
+            assert!(h.fixes_session_id(), "{h}");
+        }
+        for h in [Harness::Codex, Harness::Pi] {
             assert_eq!(h.session_id_words("5c3b"), None, "{h}");
             assert!(!h.fixes_session_id(), "{h}");
         }
