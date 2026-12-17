@@ -223,6 +223,36 @@ fn say_invalid(id: &str, words: &str) {
     );
 }
 
+fn invalid_line(id: &str, cause: &str) -> String {
+    format!("verifying {id} invalid cause={}", one_line(cause))
+}
+
+fn invalid_checklist_cause(evidence: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<Parsed>(evidence) else {
+        // The repository rule already returns a one-line cause.
+        return evidence.to_owned();
+    };
+    // The full reply includes the issue's text. Keep the heartbeat to the
+    // parser's diagnostic fields and leave the full reply on stderr.
+    let mut cause = INVALID_TEXT.to_owned();
+    if !parsed.errors.is_empty() {
+        cause.push_str(&format!(" errors={}", Value::Array(parsed.errors)));
+    }
+    if !parsed.unmet_branch_boxes.is_empty() {
+        cause.push_str(&format!(
+            " unmet_branch_boxes={:?}",
+            parsed.unmet_branch_boxes
+        ));
+    }
+    if !parsed.missing_evidence_boxes.is_empty() {
+        cause.push_str(&format!(
+            " missing_evidence_boxes={:?}",
+            parsed.missing_evidence_boxes
+        ));
+    }
+    cause
+}
+
 // --- the parser's reply ----------------------------------------------------------
 
 /// `linear done-when parse`'s checklist (`done_when_parse`): the fields the
@@ -370,6 +400,7 @@ struct Judged {
     release: Option<(String, String)>,
     /// `merged=<UTC>` on a release box, whether its publication resolved.
     merged: Option<String>,
+    blocked_by: Vec<String>,
     status: &'static str,
     numeric: Option<Numeric>,
     /// A due or overdue box's reading.
@@ -384,11 +415,11 @@ impl Judged {
 
     /// The `verifying` line a reader of the watch log and of
     /// `reconcile-items`' `result.lines` parses, its fields in this order.
-    fn line(&self, id: &str, blocked: &[String], source: &str) -> String {
-        let blocked = if blocked.is_empty() {
+    fn line(&self, id: &str, source: &str) -> String {
+        let blocked = if self.blocked_by.is_empty() {
             "-".to_owned()
         } else {
-            blocked.join(",")
+            self.blocked_by.join(",")
         };
         let merged = self
             .merged
@@ -508,11 +539,12 @@ fn json_text(text: &str) -> String {
 /// on its boxes itself.
 fn judged_boxes(
     parsed: &Parsed,
-    container: bool,
+    item: &VerifyingItem,
+    verifying_blockers: Option<&BTreeSet<String>>,
     merge_proves_branch: bool,
     comment_checklist: bool,
 ) -> Option<Vec<Judged>> {
-    let rows: Vec<&ParsedBox> = if container {
+    let rows: Vec<&ParsedBox> = if item.container {
         parsed
             .boxes
             .iter()
@@ -539,7 +571,7 @@ fn judged_boxes(
     Some(
         rows.into_iter()
             .map(|b| {
-                if container {
+                if item.container {
                     Judged {
                         number: b.number,
                         trigger: "outcome".to_owned(),
@@ -553,11 +585,27 @@ fn judged_boxes(
                         why: "-".to_owned(),
                         release: None,
                         merged: None,
+                        blocked_by: item.blocked_by_open.clone(),
                         status: "due",
                         numeric: None,
                         read: None,
                     }
                 } else {
+                    // The open relation holds until we know the blocker merged.
+                    // After that, an explicit issue reference holds this box alone.
+                    let blocked_by = item
+                        .blocked_by_open
+                        .iter()
+                        .filter(|id| {
+                            verifying_blockers.is_none_or(|known| !known.contains(*id))
+                                || b.text
+                                    .split(|c: char| {
+                                        !c.is_ascii_alphanumeric() && c != '-' && c != '_'
+                                    })
+                                    .any(|word| word.eq_ignore_ascii_case(id))
+                        })
+                        .cloned()
+                        .collect();
                     Judged {
                         number: b.number,
                         trigger: b.trigger.clone().unwrap_or_else(|| "merge".to_owned()),
@@ -571,6 +619,7 @@ fn judged_boxes(
                         why: b.why.clone().unwrap_or_default(),
                         release: b.release_repo.clone().zip(b.release_glob.clone()),
                         merged: None,
+                        blocked_by,
                         status: "due",
                         numeric: b.numeric.clone(),
                         read: None,
@@ -1025,7 +1074,6 @@ fn judge(
     gh: &Path,
     boxes: &mut [Judged],
     merged: Option<&Merge>,
-    blocked: bool,
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> std::result::Result<(), (&'static str, String)> {
@@ -1054,7 +1102,7 @@ fn judge(
         }
         // A recorded open blocker holds the box past its deadline too: the
         // check waits on the blocker, not on a date.
-        b.status = if blocked {
+        b.status = if !b.blocked_by.is_empty() {
             "blocked"
         } else if b.deadline_epoch.is_some_and(|d| d <= now) {
             "overdue"
@@ -1135,13 +1183,11 @@ fn own_repository_only(
     Ok(())
 }
 
-/// `issue_repo` is a GitHub item's repository: its merge proves its
-/// branch boxes ([`judged_boxes`]) and its boxes read it alone
-/// ([`own_repository_only`]).
+/// Judge a Linear item against the tracker reconciliation inventory.
 pub(super) fn judge_item(
     ctx: &Context,
     item: &VerifyingItem,
-    issue_repo: Option<&str>,
+    verifying_blockers: Option<&BTreeSet<String>>,
     merged_keys: Option<&[String]>,
     now: u64,
     read: &mut BTreeMap<String, Value>,
@@ -1149,7 +1195,8 @@ pub(super) fn judge_item(
     judge_with_merge(
         ctx,
         item,
-        issue_repo,
+        verifying_blockers,
+        None,
         MergeEvidence::Read(merged_keys.unwrap_or_default()),
         now,
         read,
@@ -1174,6 +1221,7 @@ impl MergeEvidence<'_> {
 fn judge_with_merge(
     ctx: &Context,
     item: &VerifyingItem,
+    verifying_blockers: Option<&BTreeSet<String>>,
     issue_repo: Option<&str>,
     merge: MergeEvidence<'_>,
     now: u64,
@@ -1240,7 +1288,8 @@ fn judge_with_merge(
     };
     let Some(mut boxes) = judged_boxes(
         &parsed,
-        item.container,
+        item,
+        verifying_blockers,
         issue_repo.is_some(),
         !source.is_empty(),
     ) else {
@@ -1271,15 +1320,7 @@ fn judge_with_merge(
     } else {
         None
     };
-    let blocked = &item.blocked_by_open;
-    if let Err((key, cause)) = judge(
-        &ctx.gh,
-        &mut boxes,
-        merged.as_ref(),
-        !blocked.is_empty(),
-        now,
-        read,
-    ) {
+    if let Err((key, cause)) = judge(&ctx.gh, &mut boxes, merged.as_ref(), now, read) {
         return Ok(Item::Unread { key, cause });
     }
     let at = clock::iso_utc(now);
@@ -1301,10 +1342,7 @@ fn judge_with_merge(
         let read_failed = matches!(b.read, Some(Reading::Unread("read-failed" | "job-fields")));
         due.push((key, read_failed));
     }
-    let mut lines: Vec<String> = boxes
-        .iter()
-        .map(|b| b.line(&item.id, blocked, source))
-        .collect();
+    let mut lines: Vec<String> = boxes.iter().map(|b| b.line(&item.id, source)).collect();
     let key = if lines.is_empty() {
         let key = format!("boxes=0{source}");
         lines.push(format!("verifying {} {key}", item.id));
@@ -1576,28 +1614,58 @@ struct CloseOutPass<'a> {
     merge_unread: bool,
 }
 
-#[cfg(test)]
-impl<'a> From<&'a Baseline> for CloseOutPass<'a> {
-    fn from(baseline: &'a Baseline) -> Self {
-        Self {
-            baseline,
-            github_tracker_pass: None,
-            merge_unread: false,
+enum CloseOutHold {
+    SignInFailed,
+    AwaitingGithubInventory,
+    Owned,
+}
+
+impl CloseOutHold {
+    fn cause(self) -> &'static str {
+        match self {
+            Self::SignInFailed => "github-sign-in-failed",
+            Self::AwaitingGithubInventory => "awaiting-fresh-github-inventory",
+            Self::Owned => "lane-close-out-owns-boxes",
         }
     }
 }
 
-/// Allow one interval for GitHub to record a merge and one for verification to read it.
-fn close_out_owns_boxes<'a>(
+#[cfg(test)]
+fn close_out_owns_boxes(
     evidence: Option<&str>,
     fleet: &Path,
-    pass: impl Into<CloseOutPass<'a>>,
+    baseline: &Baseline,
     id: &str,
     state_dir: &Path,
     project: &Path,
     now: u64,
 ) -> std::result::Result<bool, String> {
-    let pass = pass.into();
+    close_out_hold(
+        evidence,
+        fleet,
+        CloseOutPass {
+            baseline,
+            github_tracker_pass: None,
+            merge_unread: false,
+        },
+        id,
+        state_dir,
+        project,
+        now,
+    )
+    .map(|hold| hold.is_some())
+}
+
+/// Allow one interval for GitHub to record a merge and one for verification to read it.
+fn close_out_hold(
+    evidence: Option<&str>,
+    fleet: &Path,
+    pass: CloseOutPass<'_>,
+    id: &str,
+    state_dir: &Path,
+    project: &Path,
+    now: u64,
+) -> std::result::Result<Option<CloseOutHold>, String> {
     let baseline = pass.baseline;
     let parsed = evidence.and_then(|reply| serde_json::from_str::<Parsed>(reply).ok());
     if !parsed.is_some_and(|parsed| {
@@ -1606,7 +1674,7 @@ fn close_out_owns_boxes<'a>(
             && parsed.missing_evidence_boxes.is_empty()
             && parsed.outside_boxes.iter().all(|b| b["checked"] == true)
     }) {
-        return Ok(false);
+        return Ok(None);
     }
     let interval = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
     let snapshot = lanes::read_fleet(fleet).map_err(|error| error.to_string())?;
@@ -1616,7 +1684,7 @@ fn close_out_owns_boxes<'a>(
         | Err(crate::error::Error::Runtime(agent_runtime::Error::Refused {
             key: "lane-missing",
             ..
-        })) => return Ok(false),
+        })) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
     let Some(began) = lane
@@ -1652,7 +1720,7 @@ fn close_out_owns_boxes<'a>(
             .delivery_key(lane.repo.as_deref())?
             .ok_or("held-delivery-unresolved")?;
         let Some(pull) = as_pull(key) else {
-            return Ok(false);
+            return Ok(None);
         };
         Some(pull)
     } else {
@@ -1667,17 +1735,17 @@ fn close_out_owns_boxes<'a>(
                 })
             })
     };
+    if github::sign_in_unread(baseline) {
+        return Ok(Some(CloseOutHold::SignInFailed));
+    }
     // A shared-thread GitHub pass can see Tracker's inventory in the same
     // wall-clock second. In that case its inventory proves the order.
-    if github::sign_in_unread(baseline)
-        || baseline.passes.get(&Duty::Tracker).is_some_and(|tracker| {
-            baseline.passes.get(&Duty::GitHub).is_none_or(|github| {
-                github < tracker
-                    || (github == tracker && pass.github_tracker_pass != Some(*tracker))
-            })
+    if baseline.passes.get(&Duty::Tracker).is_some_and(|tracker| {
+        baseline.passes.get(&Duty::GitHub).is_none_or(|github| {
+            github < tracker || (github == tracker && pass.github_tracker_pass != Some(*tracker))
         })
-    {
-        return Ok(true);
+    }) {
+        return Ok(Some(CloseOutHold::AwaitingGithubInventory));
     }
     if pass.merge_unread {
         return Err("merge-history-unread".to_owned());
@@ -1686,7 +1754,7 @@ fn close_out_owns_boxes<'a>(
         return if held.is_some() {
             Err("bound-merge-unread".to_owned())
         } else {
-            Ok(false)
+            Ok(None)
         };
     };
     let Some((delivery, _)) = github::recent_close_out_merge(
@@ -1697,7 +1765,7 @@ fn close_out_owns_boxes<'a>(
         interval.saturating_mul(2),
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     close_out_stands(
         project,
@@ -1706,6 +1774,7 @@ fn close_out_owns_boxes<'a>(
         hosted::CloseOutProof::Named(&delivery),
         held.is_some(),
     )
+    .map(|owned| owned.then_some(CloseOutHold::Owned))
 }
 
 /// Whether the lane's close-out for `proof` still stands, so its boxes
@@ -1747,7 +1816,15 @@ fn close_out_stands(
 }
 
 fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
-    let (items, merged_index, merge_unread, github_tracker_pass, tracker_read, github_read) = {
+    let (
+        items,
+        verifying_blockers,
+        merged_index,
+        merge_unread,
+        github_tracker_pass,
+        tracker_read,
+        github_read,
+    ) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut items: Vec<(VerifyingItem, Option<IssueItem>)> = latest
             .tracker
@@ -1767,6 +1844,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
             .unwrap_or_default();
         (
             items,
+            latest
+                .tracker
+                .as_ref()
+                .map(|t| t.verifying_blockers.clone())
+                .unwrap_or_default(),
             index,
             latest
                 .github
@@ -1825,6 +1907,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         let judged = judge_with_merge(
             ctx,
             item,
+            verifying_blockers.get(&item.id),
             issue.as_ref().map(|i| i.repo.as_str()),
             merge,
             tick.wall,
@@ -1834,7 +1917,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         match judged {
             Item::Invalid { evidence } => {
                 held.insert(item.id.clone());
-                match close_out_owns_boxes(
+                match close_out_hold(
                     issue.is_none().then_some(&evidence),
                     fleet,
                     CloseOutPass {
@@ -1847,25 +1930,28 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                     &ctx.settings.roots.project,
                     tick.wall,
                 ) {
-                    Ok(true) => continue,
+                    Ok(Some(hold)) => {
+                        all_lines.push(invalid_line(&item.id, hold.cause()));
+                        continue;
+                    }
                     // The unread close-out holds this item's row alone: the
                     // pass judges the other items and the next pass reads again.
                     Err(cause) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "verifying-close-out-unread issue={} cause={cause}",
-                            item.id
-                        );
+                        const KEY: &str = "verifying-close-out-unread";
+                        all_lines.push(invalid_line(&item.id, &format!("{KEY} {cause}")));
+                        let _ =
+                            writeln!(std::io::stderr(), "{KEY} issue={} cause={cause}", item.id);
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(None) => {}
                 }
+                all_lines.push(invalid_line(&item.id, &invalid_checklist_cause(&evidence)));
                 say_invalid(
                     &item.id,
                     &format!("verifying-invalid issue={}\n{evidence}", item.id),
                 );
-                // The row stands while the item reads invalid, so a stuck
-                // item is named once, not on every pass.
+                // The baseline row deduplicates the event. The heartbeat's
+                // line comes from the current judgement on every pass.
                 if prior != Some(INVALID_ROW) {
                     produced.events.push(Event::VerifyingInvalid {
                         id: item.id.clone(),
@@ -1878,12 +1964,14 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 }
             }
             Item::Unparsed { cause } => {
+                all_lines.push(invalid_line(&item.id, &cause));
                 say_invalid(&item.id, &cause);
                 if prior.is_some_and(|row| row.starts_with("box=")) {
                     held.insert(item.id.clone());
                 }
             }
             Item::Unread { key, cause } => {
+                all_lines.push(invalid_line(&item.id, &format!("{key} {cause}")));
                 let words = format!("{key} issue={} {cause}", item.id);
                 if key == "verifying-checklist-unread" {
                     let _ = writeln!(std::io::stderr(), "{words}");
@@ -2074,6 +2162,154 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_methods,
+        reason = "writes the tracker fixture and supplies the verification duty's instant"
+    )]
+    fn invalid_comment_checklist_stays_on_heartbeats_until_corrected_or_removed() {
+        use serde_json::json;
+
+        enum Input {
+            Comment(&'static str),
+            CommentRefused,
+            ParserRefused,
+            Departed,
+        }
+
+        const ID: &str = "KEN-1";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: true,
+            },
+        )
+        .unwrap();
+        let cli = &settings.reads.tracker_cli;
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        let parser = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear/scripts/linear.sh");
+        let parse = format!("exec '{}' \"$@\"", parser.display());
+        let fleet = agent_runtime::record::fleet_path(&root);
+        let ctx = Context {
+            settings,
+            gh: root.join("gh"),
+            shared: Shared::default(),
+            lines: Lines::default(),
+        };
+        let item = VerifyingItem {
+            id: ID.to_owned(),
+            description: "Synced GitHub issue description".to_owned(),
+            created_at: "2026-12-13T13:00:00Z".to_owned(),
+            priority: String::new(),
+            container: false,
+            blocked_by_open: vec![],
+        };
+        let mut baseline = Baseline::default();
+        let now = clock::Clock::now(&clock::SystemClock);
+        let wall = clock::epoch_secs("2026-12-13T14:30:00Z").unwrap();
+        let invalid_metadata = Some((INVALID_TEXT, "post-merge-fields"));
+        for (offset, (input, expected_cause, events)) in [
+            (Input::Comment("someday"), invalid_metadata, 1),
+            (Input::Comment("someday"), invalid_metadata, 0),
+            (Input::Comment("2026-12-13T15:00:00Z"), None, 0),
+            (
+                Input::CommentRefused,
+                Some(("verifying-checklist-unread ", "fixture-comment-refusal")),
+                0,
+            ),
+            (
+                Input::ParserRefused,
+                Some(("done-when parse exit=2: ", "fixture-parser-refusal")),
+                0,
+            ),
+            (Input::Comment("someday"), invalid_metadata, 1),
+            (Input::Departed, None, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let present = !matches!(input, Input::Departed);
+            let (comments_reply, parser_reply) = match input {
+                Input::Comment(trigger) => {
+                    let body = format!(
+                        "Triage contract:\n\n## Done when\n\n- [ ] Post-merge: Notify downstream; Where: release thread; Why after merge: consumer rollout; Trigger: {trigger}; Deadline: +1h"
+                    );
+                    let comments = json!({ID: [{"id": "base", "user_id": "owner", "bot_actor_id": null, "created_at": "2026-12-13T13:01:00Z", "body": body}]});
+                    (
+                        format!("cat <<'COMMENTS'\n{comments}\nCOMMENTS\n"),
+                        parse.as_str(),
+                    )
+                }
+                Input::CommentRefused => (
+                    "printf 'fixture-comment-refusal\\n' >&2; exit 2".to_owned(),
+                    parse.as_str(),
+                ),
+                Input::ParserRefused => (
+                    "exit 1".to_owned(),
+                    "printf 'fixture-parser-refusal\\n' >&2; exit 2",
+                ),
+                Input::Departed => ("exit 1".to_owned(), "exit 1"),
+            };
+            crate::write_executable(
+                &ctx.settings.reads.tracker_cli,
+                format!(
+                    "#!/bin/sh\ncase \"$1 $2\" in\n'comments bulk-list') {comments_reply} ;;\n'done-when parse') {parser_reply} ;;\n*) exit 1 ;;\nesac\n"
+                ),
+            );
+            ctx.shared.lock().unwrap().tracker = Some(crate::watch::tracker::TrackerInventory {
+                verifying: present.then(|| item.clone()).into_iter().collect(),
+                ..Default::default()
+            });
+            let produced = run(
+                &ctx,
+                &Tick {
+                    duty: Duty::Verification,
+                    now: now + Duration::from_secs(offset as u64),
+                    wall: wall + offset as u64,
+                    baseline: &baseline,
+                    clock: &clock::SystemClock,
+                },
+                &fleet,
+            )
+            .unwrap();
+            let lines = ctx.lines.lock().unwrap();
+            assert_eq!(lines.len(), usize::from(present), "pass {offset}");
+            if let Some((prefix, detail)) = expected_cause {
+                let cause = lines[0]
+                    .strip_prefix("verifying KEN-1 invalid cause=")
+                    .unwrap();
+                assert!(
+                    cause.starts_with(prefix) && cause.contains(detail),
+                    "{cause}"
+                );
+                assert!(!cause.contains('\n'), "{cause}");
+                assert!(!cause.contains("Notify downstream"), "{cause}");
+            } else if present {
+                assert!(lines[0].starts_with("verifying KEN-1 box=1 "));
+                assert!(lines[0].ends_with(" checklist=comment"));
+            }
+            assert_eq!(
+                produced
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, Event::VerifyingInvalid { id } if id == ID))
+                    .count(),
+                events,
+                "pass {offset}"
+            );
+            for change in produced.changes {
+                baseline.apply(change);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
         reason = "writes test records and supplies the duty's instant"
     )]
     fn an_open_branch_box_waits_for_a_newer_github_pass() {
@@ -2146,8 +2382,11 @@ mod tests {
             ..Default::default()
         };
         let prior = github::Inventory::default();
-        for (case, github, inventory, merge, auth, events) in [
-            ("older", Some(TRACKER - 59), &prior, None, false, 0),
+        let waiting = "awaiting-fresh-github-inventory";
+        let sign_in_failed = "github-sign-in-failed";
+        let invalid = format!("{INVALID_TEXT} unmet_branch_boxes=[1]");
+        for (case, github, inventory, merge, auth, events, cause) in [
+            ("older", Some(TRACKER - 59), &prior, None, false, 0, waiting),
             (
                 "older with a merge before the attempt",
                 Some(TRACKER - 59),
@@ -2155,6 +2394,7 @@ mod tests {
                 Some(TRACKER - 61),
                 false,
                 0,
+                waiting,
             ),
             (
                 "same second, order unknown",
@@ -2163,8 +2403,9 @@ mod tests {
                 None,
                 false,
                 0,
+                waiting,
             ),
-            ("no GitHub pass", None, &prior, None, false, 0),
+            ("no GitHub pass", None, &prior, None, false, 0, waiting),
             (
                 "newer but merge history unread",
                 Some(TRACKER + 1),
@@ -2172,6 +2413,7 @@ mod tests {
                 None,
                 false,
                 0,
+                "verifying-close-out-unread merge-history-unread",
             ),
             (
                 "newer but sign-in failed",
@@ -2180,6 +2422,25 @@ mod tests {
                 None,
                 true,
                 0,
+                sign_in_failed,
+            ),
+            (
+                "older and sign-in failed",
+                Some(TRACKER - 59),
+                &unread,
+                None,
+                true,
+                0,
+                sign_in_failed,
+            ),
+            (
+                "newer with a current merge",
+                Some(TRACKER + 1),
+                &github_saw_tracker,
+                Some(TRACKER - 30),
+                false,
+                0,
+                "lane-close-out-owns-boxes",
             ),
             (
                 "newer",
@@ -2188,6 +2449,7 @@ mod tests {
                 None,
                 false,
                 1,
+                invalid.as_str(),
             ),
         ] {
             ctx.shared.lock().unwrap().github = Some(inventory.clone());
@@ -2220,6 +2482,11 @@ mod tests {
                 clock: &clock::SystemClock,
             };
             let produced = run(&ctx, &tick, &fleet).unwrap();
+            assert_eq!(
+                *ctx.lines.lock().unwrap(),
+                [format!("verifying {ID} invalid cause={cause}")],
+                "{case}"
+            );
             assert_eq!(
                 produced
                     .events
@@ -2501,6 +2768,7 @@ mod tests {
             why: String::new(),
             release: release.map(|repo| (repo.to_owned(), "v*".to_owned())),
             merged: None,
+            blocked_by: Vec::new(),
             status: "due",
             numeric: Some(Numeric {
                 comparator: ">=".to_owned(),
@@ -2516,10 +2784,7 @@ mod tests {
         let mut boxes = vec![judged("https://github.com/other/private/releases", None)];
         assert_eq!(own_repository_only(&mut boxes, Some("owner/repo")), Ok(()));
         let mut read = BTreeMap::new();
-        assert_eq!(
-            judge(&gh, &mut boxes, Some(&merge), false, 100, &mut read),
-            Ok(())
-        );
+        assert_eq!(judge(&gh, &mut boxes, Some(&merge), 100, &mut read), Ok(()));
         assert_eq!(
             (boxes[0].status, &boxes[0].read),
             ("due", &Some(Reading::Unread("no-reader")))
@@ -2568,6 +2833,7 @@ mod tests {
             why: String::new(),
             release: None,
             merged: None,
+            blocked_by: Vec::new(),
             status: "due",
             numeric: None,
             read: None,
@@ -2582,7 +2848,10 @@ mod tests {
             (make("merge", None, None), false, "due"),
             (make("outcome", None, None), false, "due"),
         ];
-        for (judged, blocked, want) in rows {
+        for (mut judged, blocked, want) in rows {
+            if blocked {
+                judged.blocked_by.push("KEN-2".to_owned());
+            }
             let mut boxes = vec![judged];
             judge(
                 &gh,
@@ -2591,7 +2860,6 @@ mod tests {
                     at: 50,
                     oids: BTreeMap::new(),
                 }),
-                blocked,
                 100,
                 &mut read,
             )
@@ -2603,7 +2871,7 @@ mod tests {
             ..make("merge", None, None)
         }];
         assert_eq!(
-            judge(&gh, &mut plus, None, false, 100, &mut read),
+            judge(&gh, &mut plus, None, 100, &mut read),
             Err(("verifying-merge-unread", String::new()))
         );
         judge(
@@ -2613,7 +2881,6 @@ mod tests {
                 at: 50,
                 oids: BTreeMap::new(),
             }),
-            false,
             100,
             &mut read,
         )
@@ -2621,5 +2888,69 @@ mod tests {
         assert_eq!(plus[0].deadline_epoch, Some(50 + 7200));
         assert_eq!(plus[0].deadline.as_deref(), Some("1970-01-01T02:00:50Z"));
         assert_eq!(plus[0].status, "due");
+    }
+
+    #[test]
+    fn post_merge_box_waits_only_for_unmerged_blockers_and_named_results() {
+        let parsed: Parsed = serde_json::from_value(serde_json::json!({
+            "description": "", "ticked": 0, "errors": [],
+            "unmet_branch_boxes": [], "missing_evidence_boxes": [],
+            "boxes": [
+                {"number": 1, "checked": false, "post_merge": true,
+                 "text": "Read the published results of KEN-60755"},
+                {"number": 2, "checked": false, "post_merge": true,
+                 "text": "Read the result of [KEN-6075]"},
+                {"number": 3, "checked": false, "post_merge": true,
+                 "text": "Read the result after the scheduled launch",
+                 "trigger_kind": "time", "trigger_epoch": 200}
+            ]
+        }))
+        .unwrap();
+        let verifying = BTreeSet::from(["KEN-6075".to_owned(), "KEN-6273".to_owned()]);
+        for (open, expected) in [
+            (
+                vec!["KEN-6075", "KEN-6273"],
+                [
+                    ("due", vec![]),
+                    ("blocked", vec!["KEN-6075"]),
+                    ("waiting", vec![]),
+                ],
+            ),
+            (
+                vec!["KEN-6075", "KEN-6273", "FLT-1"],
+                [
+                    ("blocked", vec!["FLT-1"]),
+                    ("blocked", vec!["KEN-6075", "FLT-1"]),
+                    ("blocked", vec!["FLT-1"]),
+                ],
+            ),
+            (
+                vec![],
+                [("due", vec![]), ("due", vec![]), ("waiting", vec![])],
+            ),
+        ] {
+            let item = VerifyingItem {
+                id: "KEN-6281".to_owned(),
+                created_at: String::new(),
+                description: String::new(),
+                priority: "-".to_owned(),
+                container: false,
+                blocked_by_open: open.into_iter().map(str::to_owned).collect(),
+            };
+            let mut boxes = judged_boxes(&parsed, &item, Some(&verifying), false, false).unwrap();
+            judge(
+                Path::new("gh-never-run"),
+                &mut boxes,
+                None,
+                100,
+                &mut BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(boxes.len(), expected.len());
+            for (b, (status, blockers)) in boxes.iter().zip(expected) {
+                assert_eq!(b.status, status, "box {}", b.number);
+                assert_eq!(b.blocked_by, blockers, "box {}", b.number);
+            }
+        }
     }
 }
