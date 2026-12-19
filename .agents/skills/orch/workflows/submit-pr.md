@@ -109,7 +109,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). A publication sent from that worktree also refuses `cause=publisher-is-candidate` where the commit's tracked settings, its base's tracked settings or that worktree's settings declare the selector gate, so a quick change, which publishes from its own checkout, takes [micro.md § Escape](micro.md#escape) condition 11 in such a repository:
+**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). Where that selector gate holds, a quick change takes [micro.md § Escape](micro.md#escape) condition 11. On a publication refusal with `cause=publisher-is-candidate`, an ordinary lane binds `[PUBLISHER_ROOT]` to the refusal's `publisher-root=` and takes [merge-pr-restack.md](merge-pr-restack.md) step 3's one-resend route with § 2 step 1's request:
 
 ```bash
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
@@ -304,7 +304,8 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it from `[PUBLISHER_ROOT]` with the publisher's runtime:
 
    ```bash
-   [PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json
+   (cd -- "[PUBLISHER_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json")
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.
@@ -434,7 +435,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ### Validation-only publication round
 
-A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. The fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
+A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. A local fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. A fix that defers to required merge-group CI previews the whole branch comparison. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
 
 Run this round after a branch publication refuses `selector-worker-unproved` with `cause=unproved`. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
 
