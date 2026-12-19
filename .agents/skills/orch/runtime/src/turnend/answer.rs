@@ -183,6 +183,11 @@ pub enum Said {
         tokens: u64,
         instruction: String,
     },
+    /// A managed Jarvis session's own account reached its stated UTC end.
+    JarvisRetirement {
+        date: String,
+        instruction: String,
+    },
     /// A gap a managed Jarvis session's mark meets, under the gap's own
     /// key: said and passed, since its succession cannot clear it.
     JarvisUnjudged(Box<Said>),
@@ -460,6 +465,7 @@ pub struct Routes {
 /// and the succession that clears it.
 pub struct Reached {
     pub kind: agent_runtime::controller::views::MarkKind,
+    pub retiring: bool,
     pub value: String,
     pub mark: String,
     pub window: String,
@@ -532,6 +538,7 @@ impl Said {
                 ("context-gap-unrecorded", path.display().to_string())
             }
             Said::JarvisContext { tokens, .. } => ("context", tokens.to_string()),
+            Said::JarvisRetirement { date, .. } => ("retired", date.clone()),
             Said::JarvisUnjudged(gap) => gap.key(),
             Said::OverseerUnread { count, .. } => ("unread", count.to_string()),
             Said::FleetState(path) => ("fleet-state", path.display().to_string()),
@@ -743,6 +750,7 @@ impl Said {
             Said::ControllerMark(reached) => {
                 let Reached {
                     kind,
+                    retiring,
                     value,
                     mark,
                     window,
@@ -756,6 +764,9 @@ impl Said {
                 ),
                 (agent_runtime::controller::views::MarkKind::Context, None) => format!(
                     "this overseer requires handoff under the shared context rule at {value} tokens used. Handoff is required at {cap} tokens used, or strictly past {mark} percent of the printed window ({window} tokens). Succeed this session yourself at the next safe point. Context is reported at every tool call and turn end; the watch reports account triggers.\n{instruction}"
+                ),
+                (agent_runtime::controller::views::MarkKind::Headroom, _) if *retiring => format!(
+                    "The account this overseer runs on has reached its stated UTC retire date. Succeed this session yourself at the next safe point, with a fresh handoff.\n{instruction}"
                 ),
                 (agent_runtime::controller::views::MarkKind::Headroom, _) => format!(
                     "The orch runtime reads the account this overseer runs its credential out of as having {value} percent headroom left, at or below the AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT mark of {mark}. Succeed this session yourself: a walled overseer runs no turn at all, so it reads no mail, handles no event and cannot hand over once the wall lands.\n{instruction}"
@@ -780,6 +791,9 @@ impl Said {
             ),
             Said::JarvisContext { tokens, instruction } => format!(
                 "This managed Jarvis session reached its context handoff mark at {tokens} tokens used.\n{instruction}"
+            ),
+            Said::JarvisRetirement { date, instruction } => format!(
+                "This managed Jarvis session's account reached its stated UTC retire date ({date}).\n{instruction}"
             ),
             Said::JarvisUnjudged(_) => "This managed Jarvis session's succession mark is unjudged: the input named above could not be read or bound to this session, and succeeding the session would not repair it, so the turn ends and the gap is reported. The cause follows:".to_owned(),
             Said::OverseerUnread {

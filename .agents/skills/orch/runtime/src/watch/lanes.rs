@@ -743,6 +743,7 @@ fn identity_word(identity: Option<&Identity>) -> String {
 /// asked.
 pub(super) struct HostRead {
     status: Option<Result<HostStatus, String>>,
+    last_activity: Option<u64>,
     screen: Option<Result<String, String>>,
     rows: Option<Result<Reading<rows::Row>, String>>,
 }
@@ -751,19 +752,33 @@ impl HostRead {
     fn failed(cause: String) -> Self {
         Self {
             status: Some(Err(cause)),
+            last_activity: None,
             screen: None,
             rows: None,
         }
     }
 
-    pub(super) fn of(scripts: &Path, lane: &Lane, caps: Capabilities) -> HostRead {
+    pub(super) fn of(scripts: &Path, lane: &Lane, caps: Capabilities, activity: bool) -> HostRead {
+        let mut last_activity = None;
         let status = match (caps.status, lane.harness.as_deref()) {
-            (Status::Verb, Some(harness)) => Some(hosted::status(
-                scripts,
-                hosted::host_of(lane),
-                &lane.item,
-                harness,
-            )),
+            (Status::Verb, Some(harness)) => Some(
+                hosted::status_read(
+                    scripts,
+                    hosted::host_of(lane),
+                    &lane.item,
+                    harness,
+                    activity
+                        && caps.status_activity
+                        && matches!(
+                            Harness::parse(harness),
+                            Some(Harness::Claude | Harness::Codex)
+                        ),
+                )
+                .map(|(status, activity)| {
+                    last_activity = activity;
+                    status
+                }),
+            ),
             (Status::Verb, None) | (Status::Pane | Status::Task | Status::None, _) => None,
         };
         let screen = match (caps.pane, &status) {
@@ -789,6 +804,7 @@ impl HostRead {
         };
         HostRead {
             status,
+            last_activity,
             screen,
             rows,
         }
@@ -1218,10 +1234,11 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         Ok(caps) if caps.status == Status::None => {
             (HostRead::failed("status-none".to_owned()), Some(caps.files))
         }
-        Ok(caps) => (HostRead::of(&scripts, lane, caps), Some(caps.files)),
+        Ok(caps) => (HostRead::of(&scripts, lane, caps, true), Some(caps.files)),
     };
     let readers = Readers::kernel();
     let sockets = fleet.tmux_sockets(path, crate::effects::fleet_reach(settings)?.socket)?;
+    let last_activity = host.last_activity;
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
@@ -1233,6 +1250,14 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
     );
     let since = lane.session_since.as_deref().and_then(clock::epoch_secs);
     let (stage, stage_start) = stage_fact(&doc, since);
+    let counts_cause = said.failed.or_else(|| match files {
+        Some(Files::Local | Files::Verb) => match &doc {
+            Reading::Gone => Some("state-absent".to_owned()),
+            Reading::Unreadable { cause } => Some((*cause).to_owned()),
+            Reading::Live(_) => None,
+        },
+        Some(Files::None) | None => None,
+    });
     let mut reply = json!({
         "item": lane.item,
         "window": observed.name,
@@ -1249,7 +1274,8 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         "stage": stage,
         "stage_start": stage_start,
         "post_pr_stop": stop_fact(&doc, since),
-        "counts_cause": said.failed,
+        "counts_cause": counts_cause,
+        "last_activity": last_activity,
     });
     let state = serde_json::to_value(&observed.state).unwrap_or_default();
     if let (Value::Object(reply), Value::Object(state)) = (&mut reply, state) {
@@ -1300,7 +1326,7 @@ pub(super) fn judge_with_capabilities(
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
     let host = match capabilities(&scripts) {
         Err(cause) => HostRead::failed(cause),
-        Ok(caps) => HostRead::of(&scripts, lane, caps),
+        Ok(caps) => HostRead::of(&scripts, lane, caps, false),
     };
     let readers = Readers::kernel();
     let sockets = agent_runtime::effects::fleet_sockets(
@@ -1607,7 +1633,7 @@ pub(super) fn observe_with_runner(
             let mut host = match hosts.of(lane) {
                 // This kind has no harness for this duty to judge.
                 Ok(caps) if caps.status == Status::None => return None,
-                Ok(caps) => HostRead::of(pass.scripts, lane, caps),
+                Ok(caps) => HostRead::of(pass.scripts, lane, caps, false),
                 Err(cause) => HostRead::failed(cause),
             };
             if lane.status == LaneStatus::Running
@@ -4912,6 +4938,20 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// Before the next landing writes its state, no review or fix stage stands.
+    pub(super) fn absent() -> Counters {
+        Counters {
+            review_rounds: "0".to_owned(),
+            review_rounds_with_findings: "0".to_owned(),
+            review_rounds_without_findings: "0".to_owned(),
+            review_round_coverage: "complete",
+            fix_receipts: "0".to_owned(),
+            validation_runs: "unread".to_owned(),
+            restacks: "0".to_owned(),
+            repeated_class_rounds: "unread".to_owned(),
+        }
+    }
+
     pub fn unread() -> Counters {
         let unread = || "unread".to_owned();
         Counters {
@@ -5078,8 +5118,8 @@ fn stop_fact(doc: &Reading<Document>, since: Option<u64>) -> Value {
 /// state directory its checkout names ([`lane_state_dir`]), or under the
 /// fleet's where the record names no worktree on this disk; the
 /// validation run index under the worktree; a state the lane has not
-/// written, or one that cannot be read, counts nothing, and a checkout
-/// whose files could not be read says so.
+/// written has zero review and fix counts; a checkout or state whose files
+/// could not be read has unread counts.
 fn lane_counters(
     lane: &Lane,
     state_dir: &Path,
@@ -5124,7 +5164,8 @@ fn lane_counters(
     let doc = item_doc(&state::item_path(&state_dir, &lane.item));
     let counters = match &doc {
         Reading::Live(doc) => counters_of(doc, runs).unwrap_or_else(Counters::unread),
-        Reading::Gone | Reading::Unreadable { .. } => Counters::unread(),
+        Reading::Gone => Counters::absent(),
+        Reading::Unreadable { .. } => Counters::unread(),
     };
     (counters, doc)
 }
@@ -5234,8 +5275,9 @@ pub fn validation_runs_of(text: &str) -> Option<usize> {
 }
 
 /// The counts the `lane_state_rounds` read from the item's workflow state:
-/// review rounds as the first panel, the re-review cycles and the
-/// comment-review iterations; fix receipts as the `stages` of kind `fix`,
+/// review rounds as the `stages` of kind `review`, or the first panel,
+/// re-review cycles and comment-review iterations without a stages list;
+/// fix receipts as the `stages` of kind `fix`,
 /// unread without a `stages` list; the restacks; repeated class rounds as the
 /// later distinct patch commits that repeat an equal cause or a shared
 /// location or owner key, unread without any patch. `None` where a field has a
@@ -5248,26 +5290,22 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
             Some(Value::Bool(true) | Value::String(_) | Value::Array(_) | Value::Object(_)) => None,
         }
     }
-    let first_panel = match doc.get("first_panel") {
-        None | Some(Value::Null | Value::Bool(false)) => 0,
-        Some(
-            Value::Bool(true)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_)
-            | Value::Object(_),
-        ) => 1,
-    };
     let review = doc.get("pr_comment_review").and_then(Value::as_object);
-    let rounds = first_panel
-        + count(doc.get("rereview_cycles"))?
-        + count(review.and_then(|r| r.get("iterations")))?;
-    let mut review_stages = 0;
     let mut positive = 0;
     let mut quiet = 0;
-    let fixes = match doc.get("stages") {
-        None | Some(Value::Null) => "unread".to_owned(),
+    let (rounds, fixes) = match doc.get("stages") {
+        None | Some(Value::Null) => {
+            let first_panel = match doc.get("first_panel") {
+                None | Some(Value::Null | Value::Bool(false)) => 0,
+                Some(_) => 1,
+            };
+            let rounds = first_panel
+                + count(doc.get("rereview_cycles"))?
+                + count(review.and_then(|r| r.get("iterations")))?;
+            (rounds, "unread".to_owned())
+        }
         Some(Value::Array(stages)) => {
+            let mut review_stages = 0;
             let mut fixes = 0;
             for stage in stages {
                 match stage["kind"].as_str() {
@@ -5286,7 +5324,7 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
                     _ => (),
                 }
             }
-            fixes.to_string()
+            (review_stages, fixes.to_string())
         }
         Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
             return None;
@@ -5318,8 +5356,7 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
         }
         repeated.len().to_string()
     };
-    let incomplete = !doc.get("stages").is_some_and(Value::is_array)
-        || rounds.max(review_stages) > positive + quiet;
+    let incomplete = !doc.get("stages").is_some_and(Value::is_array) || rounds > positive + quiet;
     let tally = |n: u64| {
         if n == 0 && incomplete {
             "unread".to_owned()
@@ -6408,7 +6445,7 @@ mod tests {
                 "separate_counts",
                 COUNTS_STATE,
                 four,
-                Some(["5", "3", "4", "4", "1"]),
+                Some(["1", "3", "4", "4", "1"]),
             ),
             (
                 "no_stages",
