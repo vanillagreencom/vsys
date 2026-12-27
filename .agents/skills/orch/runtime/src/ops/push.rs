@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host::{self, Place};
+use agent_runtime::reading::Reading;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -924,14 +925,7 @@ fn resolve(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
 /// record proves no writing lane.
 fn not_read_only(item: &str, git_dir: &Path) -> Result<()> {
     let record = crate::marker::read_only_path(git_dir);
-    let held = match fs::symlink_metadata(&record) {
-        Ok(meta) => !meta.is_file() || meta.len() > 0,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(agent_runtime::Error::io("read-only-record-read", &record, e).into());
-        }
-    };
-    if held {
+    if crate::marker::read_only_record(&record)? != crate::marker::ReadOnlyRecord::Clear {
         return Err(refuse(
             "push-read-only",
             &[("issue", item), ("record", &record.display().to_string())],
@@ -947,10 +941,11 @@ fn shared_unread(item: &str, cause: &str) -> Error {
     )
 }
 
-fn hosted_publisher(worktree: &Path, item: &str) -> Result<bool> {
+fn hosted_publisher_common(worktree: &Path, item: &str) -> Result<Option<PathBuf>> {
     let checkout = crate::marker::checkout(worktree)?;
     let path = crate::marker::launch_path(&checkout.common, item);
     path.try_exists()
+        .map(|exists| exists.then_some(checkout.common))
         .map_err(|e| shared_unread(item, &e.to_string()))
 }
 
@@ -998,7 +993,7 @@ fn seed_shared_check(
         && !record::fleet_path(&settings.state_dir)
             .try_exists()
             .map_err(|e| shared_unread(item, &e.to_string()))?
-        && !hosted_publisher(worktree, item)?
+        && hosted_publisher_common(worktree, item)?.is_none()
     {
         return Ok(false);
     }
@@ -1282,7 +1277,26 @@ fn check_shared(
     }
     let resolver = crate::repo::resolver(&settings.roots.project);
     let origin = || crate::repo::origin(&resolver, worktree);
-    let evidence = if hosted_publisher(worktree, item)? {
+    let evidence = if let Some(common) = hosted_publisher_common(worktree, item)? {
+        // The watch reads the mailbox in the worktree the hosted launch marked.
+        let recorded = match crate::marker::read_in(&common, item) {
+            Reading::Live(root) => root,
+            Reading::Gone => return Err(shared_unread(item, "marker-missing")),
+            Reading::Unreadable { cause } => return Err(shared_unread(item, cause)),
+        };
+        let recorded = fs::canonicalize(recorded)
+            .map_err(|_| shared_unread(item, "marker-worktree-unread"))?;
+        if recorded != worktree {
+            return Err(refuse(
+                "push-shared-evidence-unread",
+                &[
+                    ("item", item),
+                    ("cause", "publisher-worktree-mismatch"),
+                    ("recorded", &recorded.display().to_string()),
+                    ("worktree", &worktree.display().to_string()),
+                ],
+            ));
+        }
         let repo = origin().map_err(|e| shared_unread(item, &e.to_string()))?;
         crate::mailbox::Mailbox::new(settings.lane_mail_cli.clone()).request_shared_publication(
             worktree,
