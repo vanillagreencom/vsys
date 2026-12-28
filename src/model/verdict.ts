@@ -4,11 +4,12 @@ import type { Config } from "../config/config";
 import { damageCounts, integrities } from "./integrity";
 import {
   coveringGroup,
+  escaped,
   inSlice,
-  lanePressure,
   sliceCompared,
   standIn,
   standInLane,
+  worstPressure,
 } from "./lanes";
 import { laneText, unitLabel } from "./naming";
 import type {
@@ -122,23 +123,12 @@ export interface DamageFigures {
   unnamed: number | null;
   blocks: number | null;
 }
-/**
- * What a cause or a meter names as its consumer: the lane itself, so each
- * reader writes it in its own form, or the text naming anything else.
- */
+/** A lane or the text naming another consumer. */
 export type Consumer = Lane | string;
-/** How a reader writes a lane it names. */
-export type LaneName = (lane: Lane) => string;
-/**
- * A consumer written as text: a lane through `laneName`, `laneText()` unless
- * the caller writes lanes another way, and anything else as it is.
- */
-export function consumerText(
-  consumer: Consumer,
-  laneName: LaneName = laneText,
-): string {
-  return typeof consumer === "string" ? consumer : laneName(consumer);
+export function consumerText(consumer: Consumer): string {
+  return typeof consumer === "string" ? consumer : laneText(consumer);
 }
+type Wait = { lane: Lane; resource: "cpu" | "memory" | "io"; some: number };
 export interface Cause {
   id: CauseId;
   level: Level;
@@ -150,6 +140,10 @@ export interface Cause {
    * on Timeline rise for something that never went wrong. Use `at` for that.
    */
   lanes: Lane[];
+  /** Only waits assigned to this cause. A disk writer can be a subject alone. */
+  waits: Wait[];
+  /** The qualifying agents in each escaped lane, in lane order. */
+  escapes: { lane: Lane; procs: Proc[] }[];
   /** A system service is a cgroup outside the watched tree, so it sits here. */
   groups: (Group | Service)[];
   paths: string[];
@@ -180,16 +174,35 @@ export interface Meter {
   holder?: Consumer;
   values: Record<string, number | null>;
 }
-export type Kind = "cpu" | "memory" | "io";
-/** The resource a lane stalls on most, so one card can own that lane. */
-export function worstKind(l: Lane): Kind | null {
-  const r: [Kind, number | null][] = [
-    ["cpu", l.pressure],
-    ["memory", l.memoryPressure],
-    ["io", l.ioPressure],
-  ];
-  const best = r.filter(([, v]) => v !== null);
-  return best.sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0]?.[0] ?? null;
+export function escapedAgent(
+  p: Proc,
+  s: Snapshot,
+  c: CollectionConfig,
+): boolean {
+  return p.age >= c.pressureHoldSeconds && escaped(p, c, s.capabilities);
+}
+function escapedWorkers(s: Snapshot, c: Config): Cause["escapes"] {
+  const lanes = s.lanes.filter((lane) => lane.unconfined);
+  if (!lanes.length) return [];
+  const byPid = new Map(s.procs.map((p) => [p.pid, p]));
+  const escapes: Cause["escapes"] = [];
+  for (const lane of lanes) {
+    const procs: Proc[] = [];
+    let retained = false;
+    for (const pid of lane.pids) {
+      const proc = byPid.get(pid);
+      if (!proc) continue;
+      retained = true;
+      if (escapedAgent(proc, s, c)) procs.push(proc);
+    }
+    // Older snapshots can retain a lane's escape and age without its members.
+    if (
+      procs.length ||
+      (!retained && lane.age !== null && lane.age >= c.pressureHoldSeconds)
+    )
+      escapes.push({ lane, procs });
+  }
+  return escapes;
 }
 function covers(group: Group, path: string): boolean {
   return (
@@ -348,9 +361,8 @@ export function consumerOf(
 export function consumerName(
   group: Pick<Group, "path" | "name"> | undefined,
   s: Snapshot,
-  laneName?: LaneName,
 ): string {
-  return consumerText(consumerOf(group, s), laneName);
+  return consumerText(consumerOf(group, s));
 }
 function busiest(lanes: Lane[]): Lane | undefined {
   return [...lanes].sort((a, b) => (b.cpu ?? 0) - (a.cpu ?? 0))[0];
@@ -376,6 +388,37 @@ function judge(
 interface Judgment<T> {
   subject: T;
   judged: Judged;
+}
+/** Sharing a core can cause CPU waits while other cores sit idle. */
+export function cpuShort(s: Snapshot): boolean {
+  const minute = s.system.load[0];
+  return minute !== undefined && minute >= s.system.cores;
+}
+function stallJudgment(lane: Lane, short: boolean, c: Config) {
+  const wait = worstPressure(short ? lane : { ...lane, pressure: null });
+  if (wait && wait.some > c.pressureAmber)
+    return {
+      subject: lane,
+      judged: "fired" as const,
+      wait: { lane, ...wait },
+    };
+  const unread =
+    lane.memoryPressure === null ||
+    lane.ioPressure === null ||
+    (short && lane.pressure === null);
+  const judged: Judged = unread ? "unjudged" : "absent";
+  return { subject: lane, judged, wait: null };
+}
+/** A suppressed wait gets a null summary entry only in the absence of a stall. */
+export function suppressedCpuWait(s: Snapshot, c: Config): boolean {
+  if (cpuShort(s)) return false;
+  let suppressed = false;
+  for (const lane of s.lanes) {
+    if (stallJudgment(lane, false, c).wait) return false;
+    if (lane.pressure !== null && lane.pressure > c.pressureAmber)
+      suppressed = true;
+  }
+  return suppressed;
 }
 /**
  * Working memory, the figure the warden judges by under
@@ -485,7 +528,7 @@ interface Judgments {
   swap: number | null;
   writer: Group | undefined;
   host: Record<HostCause, Judged>;
-  stalls: Judgment<Lane>[];
+  stalls: ReturnType<typeof stallJudgment>[];
   "memory-high": Judgment<Group>[];
   "free-space": Judgment<Volume>[];
   scratch: Judgment<ScratchRoot>[];
@@ -494,6 +537,7 @@ interface Judgments {
 function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
   const io = s.system.pressure.io?.some ?? null;
   const cpu = s.system.pressure.cpu?.some ?? null;
+  const short = cpuShort(s);
   const memory = s.system.pressure.memory?.some ?? null;
   const swap = sliceSum(s.groups, c.desktopSlice, (g) => g.swap);
   const writer = topWriter(s.groups);
@@ -512,17 +556,9 @@ function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
         ? judge([swap], (n) => n > c.swapFloor)
         : "absent",
       "system-memory": judge([memory], (n) => n > c.pressureRed),
-      "system-cpu": judge([cpu], (n) => n > c.pressureRed),
+      "system-cpu": judge([cpu], (n) => short && n > c.pressureRed),
     },
-    // Each resource's pressure is read on its own, so one that failed leaves
-    // the stall unjudged unless another already crossed.
-    stalls: s.lanes.map((lane) => ({
-      subject: lane,
-      judged: judge(
-        [lane.pressure, lane.memoryPressure, lane.ioPressure],
-        (n) => n > c.pressureAmber,
-      ),
-    })),
+    stalls: s.lanes.map((lane) => stallJudgment(lane, short, c)),
     "memory-high": memoryHighJudgments(s, ladder),
     "free-space": s.storage.volumes.map((volume) => ({
       subject: volume,
@@ -601,6 +637,8 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
       id,
       level,
       lanes: [],
+      waits: [],
+      escapes: [],
       groups: [],
       paths: [],
       procs: [],
@@ -617,23 +655,24 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
   const diskFired = j.host.disk === "fired";
   const cpuFired = j.host["system-cpu"] === "fired";
   const memoryFired = j.host["system-memory"] === "fired";
-  const covered = new Set<Kind>();
+  const covered = new Set<Wait["resource"]>();
   if (diskFired) covered.add("io");
   if (cpuFired) covered.add("cpu");
   if (memoryFired) covered.add("memory");
-  const stalling = where(j.stalls, "fired");
-  const owned = (kind: Kind) => stalling.filter((l) => worstKind(l) === kind);
-  const loose = stalling.filter((l) => {
-    const kind = worstKind(l);
-    return kind === null || !covered.has(kind);
-  });
-  const escaped = s.lanes.filter((l) => l.unconfined);
-  const [firstEscaped] = escaped;
+  const stalling = j.stalls
+    .flatMap(({ wait }) => (wait ? [wait] : []))
+    .sort((a, b) => b.some - a.some);
+  const owned = (kind: Wait["resource"]) =>
+    stalling.filter((wait) => wait.resource === kind);
+  const loose = stalling.filter((wait) => !covered.has(wait.resource));
+  const escapes = escapedWorkers(s, c);
+  const [firstEscaped] = escapes;
   if (firstEscaped)
     add("unconfined", "danger", {
-      lanes: escaped,
-      consumer: firstEscaped,
-      values: { lanes: escaped.length },
+      escapes,
+      lanes: escapes.map(({ lane }) => lane),
+      consumer: firstEscaped.lane,
+      values: { lanes: escapes.length },
     });
   const readOnly = s.storage.volumes.filter((v) => v.readOnly);
   const [firstReadOnly] = readOnly;
@@ -718,8 +757,12 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
     });
   if (diskFired && writer) {
     const lane = s.lanes.find((l) => l.id === writer.path);
-    const stalled = owned("io").filter((l) => l.id !== lane?.id);
+    const waits = owned("io");
+    const stalled = waits
+      .map((wait) => wait.lane)
+      .filter((l) => l.id !== lane?.id);
     add("disk", io !== null && io > c.pressureRed ? "danger" : "warn", {
+      waits,
       lanes: [...(lane ? [lane] : []), ...stalled],
       groups: [writer],
       consumer: consumerOf(writer, s),
@@ -766,26 +809,33 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
     });
   const [firstLoose] = loose;
   if (firstLoose) {
-    const worst = Math.max(...loose.map((l) => lanePressure(l) ?? 0));
+    const worst = firstLoose.some;
     add("stalls", worst > c.pressureRed ? "danger" : "warn", {
-      lanes: loose,
-      consumer: firstLoose,
+      waits: loose,
+      lanes: loose.map((wait) => wait.lane),
+      consumer: firstLoose.lane,
       values: { lanes: loose.length, worst },
     });
   }
-  if (memoryFired)
+  if (memoryFired) {
+    const waits = owned("memory");
     add("system-memory", "warn", {
-      lanes: owned("memory"),
+      waits,
+      lanes: waits.map((wait) => wait.lane),
       consumer: swapConsumer,
       at: holderAt,
       values: { some: memory },
     });
-  if (cpuFired)
+  }
+  if (cpuFired) {
+    const waits = owned("cpu");
     add("system-cpu", "warn", {
-      lanes: owned("cpu"),
+      waits,
+      lanes: waits.map((wait) => wait.lane),
       consumer: busiest(s.lanes) ?? "",
       values: { some: cpu },
     });
+  }
   const busyUnits = where(j["service-cpu"], "fired").sort(
     (a, b) => (b.cpuHourPercent ?? 0) - (a.cpuHourPercent ?? 0),
   );
@@ -865,7 +915,12 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
     });
   // A real agent can run temporary stand-ins without making them installs.
   const unconfirmed = s.procs.filter((proc) => {
-    if (!proc.unconfirmedTool || standIn(proc, c)) return false;
+    if (
+      !proc.unconfirmedTool ||
+      proc.age < c.pressureHoldSeconds ||
+      standIn(proc, c)
+    )
+      return false;
     const lane = s.lanes.find((lane) => lane.pids.includes(proc.pid));
     return lane ? !standInLane(lane, s.procs, c) : true;
   });

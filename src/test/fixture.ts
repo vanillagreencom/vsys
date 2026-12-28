@@ -409,6 +409,7 @@ export function volumeSnapshot(
 /** A snapshot that triggers every cause the ladder knows, one of each. */
 export function everyCauseSnapshot(c: Config): Snapshot {
   const s = emptySnapshot();
+  s.system.load = [s.system.cores, 0, 0];
   const g = (path: string, name: string, o: Partial<Group> = {}) =>
     groupSnapshot({ path, name, ...o });
   s.system.pressure = {

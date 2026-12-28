@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { closeSync, constants, openSync, rmSync, writeSync } from "node:fs";
+import { cpus } from "node:os";
 import { join } from "node:path";
 import { shippedAgentTools } from "../config/agent-tools";
 import type { Snapshot } from "../model/types";
@@ -195,6 +196,11 @@ test("a process read that misses its deadline closes, clears and drops nothing",
   f.write(join(tmp, "session/file"), "1234");
   f.group("background.slice/run-b.scope", [40]);
   f.proc(40, "background.slice/run-b.scope", { env: `TMPDIR=${tmp}\0` });
+  f.write(join(f.config.procRoot, "loadavg"), `${cpus().length} 0 0 1/100 10`);
+  f.write(
+    join(f.config.procRoot, "pressure/cpu"),
+    "some avg10=15.00 avg60=15.00 avg300=15.00 total=100\n",
+  );
   f.write(
     join(f.config.cgroupRoot, "background.slice/run-b.scope/cpu.pressure"),
     "some avg10=50.00 avg60=50.00 avg300=50.00 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",

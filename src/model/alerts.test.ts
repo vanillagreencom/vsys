@@ -231,11 +231,43 @@ test("each alert condition emits its own rule and clears before rearming", () =>
     "ken PID 9152",
   ]);
 });
+test("a brief escape and CPU waits with spare cores send no desktop alerts", () => {
+  const engine = new AlertEngine();
+  const c = defaults();
+  const s = emptySnapshot();
+  s.system.cores = 32;
+  s.system.load = [9, 0, 0];
+  s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
+  const proc = processSnapshot({
+    group: "/session.slice/desktop.scope",
+    age: 3,
+  });
+  s.procs = [proc];
+  s.groups = [
+    groupSnapshot({
+      pressure: { cpu: { some: 34, full: 0, total: 0 } },
+    }),
+  ];
+  const hold = c.pressureHoldSeconds * 1000;
+  expect(engine.evaluate(s, c)).toEqual([]);
+  s.time += hold;
+  proc.age = c.pressureHoldSeconds;
+  expect(engine.evaluate(s, c).map((alert) => alert.rule)).toEqual([
+    "unconfined",
+  ]);
+  s.system.load = [32, 0, 0];
+  expect(engine.evaluate(s, c)).toEqual([]);
+  s.time += hold;
+  expect(engine.evaluate(s, c).map((alert) => alert.rule)).toEqual([
+    "pressure",
+  ]);
+});
 test("pressure holds for elapsed seconds and resets when samples recover", () => {
   const engine = new AlertEngine();
   const c = defaults();
   c.pressureHoldSeconds = 5;
   const s = emptySnapshot(1000);
+  s.system.load = [s.system.cores, 0, 0];
   const group = groupSnapshot({
     pressure: { cpu: { some: 15, full: 0, total: 1 } },
   });
@@ -246,11 +278,14 @@ test("pressure holds for elapsed seconds and resets when samples recover", () =>
   s.time = 6000;
   expect(engine.evaluate(s, c).map((a) => a.rule)).toEqual(["pressure"]);
   group.pressure.cpu = { some: 0, full: 0, total: 1 };
+  s.system.pressure.cpu = null;
   s.time = 7000;
   expect(engine.evaluate(s, c)).toEqual([]);
   group.pressure.cpu = { some: 15, full: 0, total: 1 };
   s.time = 8000;
   expect(engine.evaluate(s, c)).toEqual([]);
+  s.time = 13000;
+  expect(engine.evaluate(s, c).map((a) => a.rule)).toEqual(["pressure"]);
 });
 test("each new escaped agent is reported even in an already alarmed scope", () => {
   const c = defaults();
@@ -401,6 +436,7 @@ test("pressure notification keeps its hold through one unread pressure file", ()
   const engine = new AlertEngine();
   const at = (time: number, read: boolean) => {
     const s = emptySnapshot(time);
+    s.system.load = [s.system.cores, 0, 0];
     s.groups = [
       groupSnapshot({
         pressure: { cpu: read ? { some: 15, full: 0, total: 1 } : null },

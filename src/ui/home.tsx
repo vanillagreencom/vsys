@@ -8,6 +8,7 @@ import type { TimelineEvent } from "../store/events";
 import {
   type Attention,
   cardDetail,
+  concernCount,
   laneLink,
   meterTile,
   type Target,
@@ -326,6 +327,7 @@ export function Home({
   // after a full stop and would split `agents.slice` across a row these
   // never counted.
   const lead = verdictItem(items);
+  const concerns = concernCount(items);
   const headline = verdictLine(items, s);
   const verdictStatus = lead
     ? levelStatus(lead.danger ? "danger" : "warn")
@@ -687,7 +689,7 @@ export function Home({
           </Line>
         ))}
         <Line height={1} flexShrink={0} truncate attributes={ui.dim}>
-          {`${agentCount} · ${s.system.cores} cores · ${items.length ? `${items.length} ${plural(items.length, "concern", "concerns")}` : "nothing needs attention"}`}
+          {`${agentCount} · ${s.system.cores} cores · ${concerns ? count(concerns, "concern") : "nothing needs attention"}`}
         </Line>
         <LeftoversLines rows={leftovers} />
         <box height={1} flexShrink={0} />
@@ -732,7 +734,7 @@ export function Home({
           >
             <Section
               {...heading(1)}
-              count={items.length || undefined}
+              count={concerns || undefined}
               width={panel}
             />
             {!items.length && (
@@ -749,13 +751,17 @@ export function Home({
                     // detail repeats what a cut can lose.
                     <>
                       <Disclosure open={marked(i)} name="" />
-                      <Ink
-                        color={statusColor(
-                          row.item.danger ? "Error" : "Warning",
-                        )}
-                      >
-                        {row.item.danger ? "Error" : "Warning"}
-                      </Ink>{" "}
+                      {row.item.note ? (
+                        <Ink color={statusColor("Note")}>Note</Ink>
+                      ) : (
+                        <Ink
+                          color={statusColor(
+                            row.item.danger ? "Error" : "Warning",
+                          )}
+                        >
+                          {row.item.danger ? "Error" : "Warning"}
+                        </Ink>
+                      )}{" "}
                       {fit(safe(row.item.title), panel - 11)}
                     </>,
                     {

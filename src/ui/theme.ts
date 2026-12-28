@@ -113,6 +113,7 @@ export const statusClasses = {
   "Alert closed": "success",
   live: "success",
   Warning: "warning",
+  Note: "neutral",
   unread: "warning",
   "not available": "warning",
   missing: "warning",

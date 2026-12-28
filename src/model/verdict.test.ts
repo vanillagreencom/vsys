@@ -43,7 +43,6 @@ import {
   topWriter,
   type Unjudged,
   unjudged,
-  worstKind,
 } from "./verdict";
 
 const g = (path: string, name: string, o: Partial<Group> = {}) =>
@@ -267,40 +266,191 @@ test.each([
 );
 
 test("a saturated disk names the writing scope and carries its numbers", () => {
+  const c = defaults();
   const s = healthy();
+  s.system.load = [s.system.cores, 0, 0];
+  s.system.pressure.cpu = { some: c.pressureAmber + 1, full: 0, total: 0 };
   s.system.pressure.io = { some: 70, full: 41, total: 0 };
   s.groups = [
     g("a/x.scope", "x.scope", { writeRate: 10 }),
     g("a/510341.scope", "510341.scope", { writeRate: 200 }),
   ];
   const waiter = laneSnapshot({ id: "other", name: "waiter", ioPressure: 30 });
-  const cruncher = laneSnapshot({
-    id: "cpu-bound",
-    name: "cruncher",
+  const writer = laneSnapshot({
+    id: "a/510341.scope",
+    name: "lane-510341",
+    pids: [1],
     pressure: 30,
   });
-  s.lanes = [
-    laneSnapshot({ id: "a/510341.scope", name: "lane-510341", pids: [1] }),
-    waiter,
-    cruncher,
-  ];
+  s.lanes = [writer, waiter];
   s.procs = [processSnapshot({ pid: 1, build: "ld.mold" })];
-  expect(worstKind(waiter)).toBe("io");
-  expect(worstKind(cruncher)).toBe("cpu");
-  const ladder = causes(s, defaults());
+  const ladder = causes(s, c);
   expect(ladder[0]).toMatchObject({
     id: "disk",
     level: "danger",
-    consumer: s.lanes[0],
+    consumer: writer,
+    lanes: [writer, waiter],
+    waits: [{ lane: waiter, resource: "io", some: 30 }],
     values: { some: 70, full: 41, writeRate: 200, linkers: 1, stalling: 1 },
   });
-  // Storage stallers join the disk card; only the CPU one stays generic.
-  expect(ladder.map((cause) => cause.id)).toEqual(["disk", "stalls"]);
-  expect(ladder[0]?.lanes.map((l) => l.name)).toEqual([
-    "lane-510341",
-    "waiter",
+  expect(ladder[1]).toMatchObject({
+    id: "stalls",
+    lanes: [writer],
+    waits: [{ lane: writer, resource: "cpu", some: 30 }],
+  });
+  const writing = { ...writer, pressure: 0, ioPressure: 20 };
+  s.lanes = [writing, waiter];
+  expect(causes(s, c)).toMatchObject([
+    {
+      id: "disk",
+      lanes: [writing, waiter],
+      waits: [
+        { lane: waiter, resource: "io", some: 30 },
+        { lane: writing, resource: "io", some: 20 },
+      ],
+    },
   ]);
-  expect(ladder[1]?.lanes.map((l) => l.name)).toEqual(["cruncher"]);
+});
+
+test("a crowded CPU card puts the longest wait first even when collected last", () => {
+  const c = defaults();
+  const s = healthy();
+  s.system.load = [s.system.cores, 0, 0];
+  s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
+  for (const [i, some] of [15, 20, 25, 30, 35, 40, 45, 80].entries()) {
+    const pid = 40 + i;
+    const name = `${pid}.scope`;
+    const path = `${c.agentSlice}/${name}`;
+    s.procs.push(processSnapshot({ pid, group: `/${path}` }));
+    s.groups.push(
+      groupSnapshot({
+        path,
+        name,
+        pids: [pid],
+        pressure: { cpu: { some, full: 0, total: 0 } },
+      }),
+    );
+  }
+  s.lanes = lanes(s.groups, s.procs, c, s.system.cores);
+  const card = present(
+    causes(s, c).find((cause) => cause.id === "system-cpu"),
+    "the CPU card",
+  );
+  expect(card.waits.map((wait) => wait.some)).toEqual([
+    80, 45, 40, 35, 30, 25, 20, 15,
+  ]);
+  expect(card.lanes).toEqual([...s.lanes].reverse());
+});
+
+test("the one-minute load gates CPU waits on the machine and each lane", () => {
+  const c = defaults();
+  const s = healthy();
+  s.system.cores = 32;
+  s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
+  s.groups = [groupSnapshot({ path: ".", cpuPercent: 32 * 20 })];
+  const lane = laneSnapshot({ cpu: 97, pressure: 29.11 });
+  s.lanes = [lane, laneSnapshot({ id: "b.scope", pressure: 34 })];
+  s.system.load = [9, 40, 40];
+  expect(causes(s, c)).toEqual([]);
+  expect(summarySnapshot(s, c).verdict).toEqual([
+    { cause: "stalls", level: null, subject: null },
+  ]);
+  expect(meterOf(s, c, "cpu").values.system).toBe(42);
+  for (const load of [32, 40]) {
+    s.system.load = [load, 9, 9];
+    expect(causes(s, c)).toMatchObject([
+      { id: "system-cpu", lanes: [...s.lanes].reverse(), values: { some: 42 } },
+    ]);
+  }
+  s.system.load = [32, 0, 0];
+  s.lanes = [lane];
+  for (const [host, id] of [
+    [0, "stalls"],
+    [c.pressureRed, "stalls"],
+    [c.pressureRed + 1, "system-cpu"],
+  ] as const) {
+    s.system.pressure.cpu = { some: host, full: 0, total: 0 };
+    expect(causes(s, c).map((cause) => cause.id)).toEqual([id]);
+  }
+  s.system.pressure.cpu = null;
+  s.system.pressure.io = { some: 0, full: 0, total: 0 };
+  s.lanes = [{ ...lane, pressure: 40 }];
+  expect(causes(s, c)).toMatchObject([
+    { id: "stalls", level: "danger", values: { worst: 40 } },
+  ]);
+  expect(unjudged(s, c)).toEqual({
+    "system-cpu": new Set(["", lane.id, "."]),
+  });
+  expect(summarySnapshot(s, c).verdict).toMatchObject([
+    { cause: "stalls", level: "danger", subject: lane.id },
+  ]);
+  s.system.load = [9, 0, 0];
+  for (const [resource, reading, level] of [
+    ["memory", { memoryPressure: 14 }, "warn"],
+    ["io", { ioPressure: 27 }, "danger"],
+  ] as const) {
+    s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
+    const waiting = { ...lane, ...reading };
+    s.lanes = [waiting];
+    expect(causes(s, c)).toMatchObject([
+      { id: "stalls", level, waits: [{ lane: waiting, resource }] },
+    ]);
+    expect(summarySnapshot(s, c).verdict).toMatchObject([
+      { cause: "stalls", level },
+    ]);
+    expect(waiting.pressure).toBe(29.11);
+  }
+});
+
+test("only the age of the agent or candidate counts in an older scope", () => {
+  const c = defaults();
+  const s = healthy();
+  const group = "/session.slice/desktop.scope";
+  const launcher = processSnapshot({ pid: 1, group, tool: null, age: 3600 });
+  const agent = processSnapshot({ pid: 2, group, tool: "codex" });
+  const candidate = processSnapshot({
+    pid: 3,
+    group,
+    tool: null,
+    command: ["bash", "/home/user/.local/bin/codex", "app-server"],
+    unconfirmedTool: "codex",
+    unconfirmedPath: "/home/user/.local/bin/codex",
+  });
+  const hold = c.pressureHoldSeconds;
+  for (const [agentAge, candidateAge, expected] of [
+    [3, 3, []],
+    [hold + 1, 3, ["unconfined"]],
+    [3, hold + 1, ["unconfirmed-tool"]],
+    [hold, hold, ["unconfined", "unconfirmed-tool"]],
+  ] as const) {
+    s.procs = [
+      launcher,
+      { ...agent, age: agentAge },
+      { ...candidate, age: candidateAge },
+    ];
+    s.lanes = [
+      laneSnapshot({
+        mainPid: 1,
+        pids: [1, 2, 3],
+        age: 3600,
+        unconfined: true,
+      }),
+    ];
+    const ladder = causes(s, c);
+    expect(ladder.map((cause) => cause.id)).toEqual([...expected]);
+    const escaped = ladder.find((cause) => cause.id === "unconfined");
+    const pids = escaped?.escapes.flatMap(({ procs }) =>
+      procs.map((p) => p.pid),
+    );
+    expect(pids ?? []).toEqual(agentAge >= hold ? [agent.pid] : []);
+    const summary = summarySnapshot(s, c).verdict;
+    expect(summary.map(({ cause, level }) => [cause, level])).toEqual(
+      expected.map((cause) => [
+        cause,
+        cause === "unconfirmed-tool" ? null : "danger",
+      ]),
+    );
+  }
 });
 
 test("the free-space cause names every low filesystem and reports the minimum", () => {
@@ -704,7 +854,7 @@ test("the cause order table is the ladder's own tie order", () => {
   // quiet host with one stalling lane raises it, so the two ladders together
   // cover every cause the order table ranks.
   const quiet = healthy();
-  quiet.lanes = [laneSnapshot({ pressure: c.pressureRed + 1 })];
+  quiet.lanes = [laneSnapshot({ memoryPressure: c.pressureRed + 1 })];
   const stalls = causes(quiet, c).map((cause) => cause.id);
   expect(stalls).toContain("stalls");
   const covered = new Set([...ladder.map((cause) => cause.id), ...stalls]);
@@ -1405,7 +1555,10 @@ test("unjudged names each cause whose own reading could not be taken", () => {
     ["lane pressure", laneUnread, { stalls: new Set([laneId]) }],
     [
       "one lane resource",
-      pressures({ pressure: null }),
+      (s) => {
+        s.system.load = [s.system.cores, 0, 0];
+        pressures({ pressure: null })(s);
+      },
       { stalls: new Set([laneId]) },
     ],
     // A resource that crossed fires the stall whatever another failed to read.
@@ -1419,6 +1572,7 @@ test("unjudged names each cause whose own reading could not be taken", () => {
     [
       "lane pressure under host CPU that fired",
       (s) => {
+        s.system.load = [s.system.cores, 0, 0];
         s.system.pressure.cpu = { some: c.pressureRed + 1, full: 0, total: 0 };
         laneUnread(s);
       },

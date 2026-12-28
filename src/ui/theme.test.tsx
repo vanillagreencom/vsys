@@ -91,6 +91,7 @@ test("each severity has one colour and an untroubled reading keeps the default",
   for (const [word, expected] of [
     ["OK", RGBA.fromIndex(2)],
     ["Warning", RGBA.fromIndex(3)],
+    ["Note", RGBA.defaultForeground()],
     ["Error", RGBA.fromIndex(1)],
     ["measuring", RGBA.defaultForeground()],
     ["Stop", RGBA.fromIndex(1)],

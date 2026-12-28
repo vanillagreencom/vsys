@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { defaults } from "../config/config";
-import { processSnapshot } from "../test/fixture";
+import { laneSnapshot, processSnapshot } from "../test/fixture";
 import {
   accountName,
   jobserver,
@@ -8,7 +8,37 @@ import {
   paneName,
   programName,
   unitLabel,
+  workerName,
 } from "./naming";
+
+test.each([
+  ["fix/vgs-2935-retry", "/work/vgs-2928", "on", "VGS-2935"],
+  ["main", "/work/vgs-2928", "on", "VGS-2928"],
+  ["main", "/work/vgshell", "in", "vgshell"],
+  ["", "", "", "40"],
+])("worker label for branch %s in %s", (branch, cwd, place, name) => {
+  expect(workerName(laneSnapshot({ branch, cwd }), new Map())).toEqual({
+    place,
+    name,
+    mainPid: 40,
+  });
+});
+
+test("a scope takes one confirmed agent's work and PID together", () => {
+  const lane = laneSnapshot({ cwd: "/work/vgs-2928", pids: [40, 41, 42] });
+  const shell = processSnapshot({ pid: 40, tool: null });
+  const agent = processSnapshot({ pid: 41, cwd: "/work/vgshell" });
+  const other = processSnapshot({ pid: 42, cwd: "/work/vgs-2935" });
+  const scope = { name: "VGS-2928", place: "on", mainPid: 40 };
+  for (const [members, expected] of [
+    [[shell], scope],
+    [[shell, agent], { name: "vgshell", place: "in", mainPid: 41 }],
+    [[shell, agent, other], scope],
+  ] as const) {
+    const byPid = new Map(members.map((proc) => [proc.pid, proc]));
+    expect(workerName(lane, byPid)).toEqual(expected);
+  }
+});
 
 test("program names follow argv rather than a renamed main thread", () => {
   const rows: [string[], string, string][] = [

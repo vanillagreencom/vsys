@@ -767,7 +767,3 @@ export function worstPressure(
       worst = { resource, some };
   return worst;
 }
-/** Agents colouring considers every resource while its pressure column shows CPU. */
-export function lanePressure(lane: Lane): number | null {
-  return worstPressure(lane)?.some ?? null;
-}
