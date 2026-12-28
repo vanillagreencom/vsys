@@ -716,7 +716,7 @@ function run(
   let closes = 0;
   for (let i = 0; i < samples; i++) {
     const s = emptySnapshot(1000 + i * held.refreshMs);
-    hostCpu(s, held.pressureAmber + 1);
+    s.system.load = [s.system.cores, 0, 0];
     s.lanes = [laneSnapshot({ pressure: pressure(i) })];
     for (const e of log.advance(s, held)) {
       if (e.kind === "alert-open") opens++;
@@ -850,7 +850,8 @@ test("a cause turning from a warning to danger is a new verdict", () => {
   const log = new EventLog();
   const stalling = (time: number, pressure: number): Snapshot => {
     const s = emptySnapshot(time);
-    hostCpu(s, held.pressureAmber + 1);
+    s.system.load = [s.system.cores, 0, 0];
+    s.system.pressure.cpu = null;
     s.lanes = [laneSnapshot({ name: "busy", pressure })];
     return s;
   };
@@ -1352,11 +1353,11 @@ test("an open alert stays open while its input cannot be read", () => {
       cause: "stalls",
       subjectId: "agents.slice/l.scope",
       firing: (s) => {
-        hostCpu(s, held.pressureAmber + 1);
+        s.system.load = [s.system.cores, 0, 0];
         s.lanes = [lane(0, { pressure: held.pressureRed + 1 })];
       },
       unread: (s) => {
-        hostCpu(s, held.pressureAmber + 1);
+        s.system.load = [s.system.cores, 0, 0];
         s.lanes = [lane(0, { pressure: null })];
       },
       quiet: (s) => {

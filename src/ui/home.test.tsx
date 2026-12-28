@@ -169,8 +169,8 @@ test("an 80-column Home shortens a folder before dropping the wait period", asyn
   const t = await mount(s, defaults(), { width: 80, height: 24 });
   try {
     await t.settle();
-    expect(t.frame()).toMatch(
-      /fea[^\n]*… PID 40 waited for memory 35% of the time over the last 10 seconds\./,
+    expect(t.frame()).toContain(
+      "feat… PID 40 waited for memory 35% of the time over the last 10 seconds.",
     );
   } finally {
     await t.close();
@@ -178,11 +178,11 @@ test("an 80-column Home shortens a folder before dropping the wait period", asyn
 });
 
 test.each([
-  { count: 2, height: 24 },
-  { count: 9, height: 31 },
+  { count: 2, shown: 2 },
+  { count: 32, shown: 3 },
 ])(
-  "all $count waits are reachable on an 80×$height Home",
-  async ({ count, height }) => {
+  "Home keeps the actions visible for $count waits at 80×31",
+  async ({ count, shown }) => {
     const s = emptySnapshot();
     s.lanes = Array.from({ length: count }, (_, i) =>
       laneSnapshot({
@@ -192,29 +192,31 @@ test.each([
         ioPressure: 40,
       }),
     );
-    const t = await mount(s, defaults(), { width: 80, height });
+    const t = await mount(s, defaults(), { width: 80, height: 31 });
     try {
       await t.settle();
-      const frames = [t.frame()];
-      for (let i = 0; i < count; i++) {
-        await t.wheel(40, 10, "down");
-        await t.settle();
-        frames.push(t.frame());
-      }
-      // The 10-second period may wrap onto the following row.
-      const text = frames
-        .join("\n")
+      const text = t
+        .frame()
         .split("\n")
         .map((row) => row.slice(0, -2))
         .join(" ")
         .replace(/[ │]+/g, " ");
-      for (let i = 0; i < count; i++)
-        expect(text).toContain(
-          `VGS-${2935 + i} PID ${100 + i} waited for the disk 40% of the time over the last 10 seconds.`,
-        );
       expect(text).toContain(
         "Next Open Agents and check what else is using the disk.",
       );
+      expect(text).toContain("Enter opens Agents");
+      expect(text.match(/waited for the disk/g)).toHaveLength(shown);
+      for (let i = 0; i < shown; i++)
+        expect(text).toContain(
+          `VGS-${2935 + i} PID ${100 + i} waited for the disk 40% of the time over the last 10 seconds.`,
+        );
+      if (shown === count) {
+        expect(text).not.toContain("Agents lists every worker.");
+      } else {
+        expect(text).toContain(
+          `And ${count - shown} more. Agents lists every worker.`,
+        );
+      }
     } finally {
       await t.close();
     }
@@ -2221,6 +2223,10 @@ test("Home wraps its single truthful verdict status, including unknown pressure"
       cpu: 95,
     }),
   ];
+  const waiting = emptySnapshot();
+  waiting.system.load = [waiting.system.cores, 0, 0];
+  waiting.system.pressure = { cpu: null, io: { some: 0, full: 0, total: 0 } };
+  waiting.lanes = [laneSnapshot({ cwd: "/work/vgs-2935", pressure: 40 })];
   for (const [sample, expected] of [
     [missing, "Health unknown: no pressure data on this kernel"],
     [
@@ -2228,6 +2234,10 @@ test("Home wraps its single truthful verdict status, including unknown pressure"
       "Warning: busy.service used 40% of a CPU core for an hour and may be stuck",
     ],
     [slow, "Warning: This computer is short of CPU, so all work runs slower"],
+    [
+      waiting,
+      "Error: The worker on VGS-2935 runs slower: it waits for the CPU 40% of the time",
+    ],
   ] as const) {
     const t = await mount(sample, c, { width: 80, height: 40 });
     try {

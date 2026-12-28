@@ -390,43 +390,33 @@ interface Judgment<T> {
   judged: Judged;
 }
 /** Sharing a core can cause CPU waits while other cores sit idle. */
-export function cpuJudgment(s: Snapshot, threshold: number): Judged {
-  const minute = s.system.load?.[0];
-  const pressure = s.system.pressure.cpu?.some;
-  if (minute === undefined || !Number.isFinite(minute) || pressure == null)
-    return "unjudged";
-  return minute >= s.system.cores && pressure > threshold ? "fired" : "absent";
+export function cpuShort(s: Snapshot): boolean {
+  const minute = s.system.load[0];
+  return minute !== undefined && minute >= s.system.cores;
 }
-function stallJudgment(lane: Lane, cpu: Judged, c: Config) {
-  const pressure = cpu === "fired" ? lane.pressure : null;
-  const wait = worstPressure({ ...lane, pressure });
+function stallJudgment(lane: Lane, short: boolean, c: Config) {
+  const wait = worstPressure(short ? lane : { ...lane, pressure: null });
   if (wait && wait.some > c.pressureAmber)
     return {
       subject: lane,
       judged: "fired" as const,
       wait: { lane, ...wait },
-      suppressedCpu: false,
     };
   const unread =
     lane.memoryPressure === null ||
     lane.ioPressure === null ||
-    lane.pressure === null ||
-    (cpu === "unjudged" && lane.pressure > c.pressureAmber);
+    (short && lane.pressure === null);
   const judged: Judged = unread ? "unjudged" : "absent";
-  const suppressedCpu =
-    cpu === "absent" &&
-    lane.pressure !== null &&
-    lane.pressure > c.pressureAmber;
-  return { subject: lane, judged, wait: null, suppressedCpu };
+  return { subject: lane, judged, wait: null };
 }
 /** A suppressed wait gets a null summary entry only in the absence of a stall. */
 export function suppressedCpuWait(s: Snapshot, c: Config): boolean {
-  const cpu = cpuJudgment(s, c.pressureAmber);
+  if (cpuShort(s)) return false;
   let suppressed = false;
   for (const lane of s.lanes) {
-    const result = stallJudgment(lane, cpu, c);
-    if (result.wait) return false;
-    if (result.suppressedCpu) suppressed = true;
+    if (stallJudgment(lane, false, c).wait) return false;
+    if (lane.pressure !== null && lane.pressure > c.pressureAmber)
+      suppressed = true;
   }
   return suppressed;
 }
@@ -547,7 +537,7 @@ interface Judgments {
 function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
   const io = s.system.pressure.io?.some ?? null;
   const cpu = s.system.pressure.cpu?.some ?? null;
-  const cpuWait = cpuJudgment(s, c.pressureAmber);
+  const short = cpuShort(s);
   const memory = s.system.pressure.memory?.some ?? null;
   const swap = sliceSum(s.groups, c.desktopSlice, (g) => g.swap);
   const writer = topWriter(s.groups);
@@ -566,9 +556,9 @@ function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
         ? judge([swap], (n) => n > c.swapFloor)
         : "absent",
       "system-memory": judge([memory], (n) => n > c.pressureRed),
-      "system-cpu": cpuJudgment(s, c.pressureRed),
+      "system-cpu": judge([cpu], (n) => short && n > c.pressureRed),
     },
-    stalls: s.lanes.map((lane) => stallJudgment(lane, cpuWait, c)),
+    stalls: s.lanes.map((lane) => stallJudgment(lane, short, c)),
     "memory-high": memoryHighJudgments(s, ladder),
     "free-space": s.storage.volumes.map((volume) => ({
       subject: volume,

@@ -1029,34 +1029,42 @@ test("a card's description holds the rows the screen gives it", () => {
       const items = attention(s, c, { basePath: base, width });
       for (const item of items) {
         measured.add(item.id);
+        // Below the usual floor the count still has to fit in full.
+        const floor = item.waits?.count
+          ? drawnRows(
+              [`And ${item.waits.count} more. Agents lists every worker.`],
+              width,
+            )
+          : item.keep === ""
+            ? 2
+            : 5;
         // Every room from the one a card is given on a crowded screen up to
         // one no card needs, written out rather than read from the production
         // rule the fitting used.
-        for (const rows of [4, sixRows, 12]) {
+        for (const rows of [1, 4, sixRows, 12]) {
           const drawn = fitted(item, width, rows);
-          if (item.scrollDetail) {
-            expect(drawn.join(" ")).toBe(said(item));
-            continue;
-          }
-          // The floor is what a card writes however short the room, and it is
-          // the card's own: one row of the first thing it says and the blank
-          // above the action lines, plus, where the card names lanes, the two
-          // rows that sentence is written to and the break above it.
-          const floor = item.keep === "" ? 2 : 5;
           expect(drawnRows(drawn, width)).toBeLessThanOrEqual(
             Math.max(rows, floor),
           );
+          if (item.waits?.count) {
+            const text = drawn.join(" ");
+            const { start, count } = item.waits;
+            const waits = present(item.ways[0], "wait detail").slice(
+              start,
+              start + count,
+            );
+            const hidden = waits.filter((wait) => !text.includes(wait)).length;
+            if (hidden > 0)
+              expect(text).toEndWith(
+                `And ${hidden} more. Agents lists every worker.`,
+              );
+            else expect(text).not.toContain("Agents lists every worker.");
+            continue;
+          }
+          if (rows === 1 && item.keep === "")
+            expect(drawnRows(drawn, width)).toBe(2);
           if (drawn.join(" ").includes("…")) cut++;
         }
-        // Asked for a room under its floor, a card writes that floor. A card
-        // naming no lane, which every storage card is, holds one row of the
-        // first thing it says and the blank above the action lines; one that
-        // names lanes holds that sentence too, at the rows it needs.
-        const atFloor = drawnRows(fitted(item, width, 1), width);
-        if (item.scrollDetail)
-          expect(fitted(item, width, 1).join(" ")).toBe(said(item));
-        else if (item.keep === "") expect(atFloor).toBe(2);
-        else expect(atFloor).toBeLessThanOrEqual(5);
         // Given the rows its best way of writing itself needs, a card writes
         // that way: every paragraph of its own, nothing given up, nothing cut.
         const whole = [
@@ -1066,12 +1074,13 @@ test("a card's description holds the rows the screen gives it", () => {
         expect(fitted(item, width, drawnRows(whole, width))).toEqual(whole);
       }
     }
-  // Even a narrow card keeps the wait period and leaves its rows to the scroll box.
+  // The machine's own wait is not a worker in the count.
   const narrow = fitted(
     attention(everyCauseSnapshot(c), c, { basePath: base, width: 20 }).find(
       (item) => item.id === "disk",
     ),
     20,
+    10,
   ).join(" ");
   expect(narrow).toContain("over the last 10 seconds.");
   expect(narrow).toContain("Tasks waited for the disk");
@@ -2253,7 +2262,7 @@ test.each([
       path: scope(n),
       name: `agent-confine-${n}-1.scope`,
       kernelPath: `/${scope(n)}`,
-      memory: 95,
+      memory: 99,
       high: 100,
     }),
   );
@@ -2263,6 +2272,11 @@ test.each([
   }));
   const card = attention(s, c, { basePath: base }).find(
     (item) => item.id === "memory-high",
+  );
+  expect(card?.next).toBe(
+    warden.length === groups
+      ? "Open Resources and reduce the work running there or raise the memory limit."
+      : "Open Resources and reduce the work running there or raise Memory high.",
   );
   expect({ title: card?.title, ways: card?.ways, keep: card?.keep }).toEqual({
     title,

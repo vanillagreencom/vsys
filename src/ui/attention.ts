@@ -52,8 +52,8 @@ export interface Attention {
   namesWorkers?: boolean;
   /** Informational cards stay visible without adding a concern. */
   note?: boolean;
-  /** A wait list can extend into the existing Home scroll area. */
-  scrollDetail?: boolean;
+  /** Worker paragraphs in the first way, excluding machine readings. */
+  waits?: { start: number; count: number };
   /**
    * The ways this card can write its description, best first, each of them the
    * paragraphs that way draws, one per idea. The screen picks one against the
@@ -185,28 +185,48 @@ export function cardDetail(
   width: number,
   rows: number,
 ): string[] {
-  if (card.scrollDetail) {
-    const paragraphs = card.ways[0] ?? [];
-    if (blockRows(paragraphs, width) + blockGap <= rows) return paragraphs;
-    return [join(paragraphs)];
+  if (!card.waits?.count) return fitDetail(card.ways, card.keep, width, rows);
+  const paragraphs = card.ways[0] ?? [];
+  const room = Math.max(1, rows - blockGap);
+  if (blockRows(paragraphs, width) <= room) return paragraphs;
+  const compact = join(paragraphs);
+  if (wrapLines(compact, width).length <= room) return [compact];
+
+  // Keep the machine reading and the longest waits. A trailing swap holder
+  // is a separate fact, so dropping it never adds a worker to the count.
+  const { start, count } = card.waits;
+  const lead = paragraphs.slice(0, start);
+  const waits = paragraphs.slice(start, start + count);
+  const ending = (shown: number) =>
+    shown === count
+      ? ""
+      : `And ${count - shown} more. Agents lists every worker.`;
+  let detail = ending(0);
+  for (let shown = 0; shown <= count; shown++) {
+    const candidate = join([...lead, ...waits.slice(0, shown), ending(shown)]);
+    if (wrapLines(candidate, width).length > room) break;
+    detail = candidate;
   }
-  return fitDetail(card.ways, card.keep, width, rows);
+  return [detail];
 }
 /**
  * Every affected lane, behind the head its card writes, for a detail that
  * opens under a title a narrow row cut. What it cannot fit it counts.
  */
 function laneSentence(names: string[], width: number, head: string): string {
-  const whole = `${head}${names.join(", ")}.`;
-  if (wrapLines(whole, width).length <= laneLines) return whole;
-  // One name is the whole sentence, and there is no second name to count, so
-  // it is cut with the mark rather than followed by a count of nothing.
-  if (names.length === 1) return capLines(whole, width, laneLines);
-  const shortened = (keep: number) =>
-    `${head}${names.slice(0, keep).join(", ")} and ${names.length - keep} more.`;
-  for (let keep = names.length - 1; keep >= 1; keep--)
-    if (wrapLines(shortened(keep), width).length <= laneLines)
-      return shortened(keep);
+  // Each name takes at least one cell, plus the comma and space between
+  // names. A wrap can consume the space at the end of a row.
+  const limit = Math.floor(
+    (laneLines * width - textWidth(head) + laneLines) / 3,
+  );
+  for (let keep = Math.min(limit, names.length); keep >= 1; keep--) {
+    const more =
+      keep === names.length ? "" : ` and ${names.length - keep} more`;
+    const sentence = `${head}${names.slice(0, keep).join(", ")}${more}.`;
+    if (wrapLines(sentence, width).length <= laneLines) return sentence;
+  }
+  if (names.length <= 1)
+    return capLines(`${head}${names.join("")}.`, width, laneLines);
   // Not even one name fits beside the count of the rest. The name gives way
   // and the count stays: the names are on the screen Enter opens, the count
   // of how many there are is only here.
@@ -252,11 +272,20 @@ function workerTitle(worker: Lane | Proc, count: number, effect: string) {
   return `${short}${label ? ` ${label}` : ""}${suffix}`;
 }
 
-function waitDetails(cause: Cause, width: number) {
-  return cause.waits.map(({ lane, resource, some }) => {
+function waitDetails(
+  cause: Cause,
+  width: number,
+  lead: string[] = [],
+  tail: string[] = [],
+) {
+  const waits = cause.waits.map(({ lane, resource, some }) => {
     const reading = ` waited for ${resources[resource]} ${wholePercent(some)} of the time ${period}.`;
     return `${workerText(lane, width - textWidth(reading))}${reading}`;
   });
+  return {
+    ways: [[...lead, ...waits, ...tail]],
+    waits: { start: lead.length, count: waits.length },
+  };
 }
 
 /** Every word and every formatted number the Overview shows lives here. */
@@ -271,12 +300,6 @@ function copy(
   const v = cause.values;
   const n = cause.lanes.length;
   const consumer = consumerText(cause.consumer);
-  const laneNames = cause.lanes.map(laneText);
-  const every = laneSentence(
-    laneNames,
-    width,
-    `${p(n, "Worker", "Workers")}: `,
-  );
   const mounts = list(cause.paths);
   const [firstLane] = cause.lanes;
   const lane: Target | undefined =
@@ -572,13 +595,9 @@ function copy(
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
         title: "The disk is overloaded, so all work runs slower",
-        scrollDetail: true,
-        ways: [
-          [
-            `Tasks waited for the disk ${wholePercent(v.some)} of the time ${period}. ${consumer} wrote ${b(v.writeRate)}/s.`,
-            ...waitDetails(cause, width),
-          ],
-        ],
+        ...waitDetails(cause, width, [
+          `Tasks waited for the disk ${wholePercent(v.some)} of the time ${period}. ${consumer} wrote ${b(v.writeRate)}/s.`,
+        ]),
         next: writer
           ? `Reduce the number of build jobs for ${workerText(writer)}.`
           : "Open Resources and check what is writing to disk.",
@@ -643,7 +662,11 @@ function copy(
           : "",
         namesWorkers: true,
         ways: ["The limit can stop work before it finishes."],
-        keep: every,
+        keep: laneSentence(
+          cause.lanes.map(laneText),
+          width,
+          `${p(n, "Worker", "Workers")}: `,
+        ),
         next: "Open Agents and check the memory limit for each worker.",
         command: shellLine([
           "systemctl",
@@ -679,8 +702,7 @@ function copy(
         word: cause.level === "danger" ? "Slow" : "Busy",
         title: workerTitle(worst.lane, n, effect),
         namesWorkers: true,
-        scrollDetail: true,
-        ways: [waitDetails(cause, width)],
+        ...waitDetails(cause, width),
         next: `Open Agents and check what else is using ${resource}.`,
         view: "Agents",
         target: lane,
@@ -690,14 +712,14 @@ function copy(
       return {
         word: "Slow",
         title: "This computer is short of memory, so all work runs slower",
-        scrollDetail: true,
-        ways: [
+        ...waitDetails(
+          cause,
+          width,
           [
             `Tasks waited for memory ${wholePercent(v.some)} of the time ${period}.`,
-            ...waitDetails(cause, width),
-            ...(consumer ? [`${consumer} holds the most swap.`] : []),
           ],
-        ],
+          consumer ? [`${consumer} holds the most swap.`] : [],
+        ),
         next: "Open Resources and reduce the work using the most memory.",
         view: "Resources",
         target: group,
@@ -706,13 +728,9 @@ function copy(
       return {
         word: "Slow",
         title: "This computer is short of CPU, so all work runs slower",
-        scrollDetail: true,
-        ways: [
-          [
-            `Tasks waited for the CPU ${wholePercent(v.some)} of the time ${period}.`,
-            ...waitDetails(cause, width),
-          ],
-        ],
+        ...waitDetails(cause, width, [
+          `Tasks waited for the CPU ${wholePercent(v.some)} of the time ${period}.`,
+        ]),
         next: "Open Agents and sort by CPU to find the lane to pause.",
         view: "Agents",
       };
@@ -782,7 +800,9 @@ function copy(
               width,
               `${p(groups, "Group", "Groups")}: `,
             ),
-        next: "Open Resources and reduce the work running there or raise the memory limit.",
+        next: wardens
+          ? "Open Resources and reduce the work running there or raise the memory limit."
+          : "Open Resources and reduce the work running there or raise Memory high.",
         view: "Resources",
         target: group,
       };
@@ -882,8 +902,8 @@ function copy(
   }
 }
 /**
- * Cards are grouped by cause, never by lane. Nine lanes stalling on one
- * saturated disk produce one card that names all nine in its detail.
+ * Cards are grouped by cause, never by lane. The detail lists waits in
+ * descending order and counts the workers beyond the visible rows.
  */
 export function attention(
   s: Snapshot,

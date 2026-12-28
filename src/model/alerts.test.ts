@@ -268,7 +268,6 @@ test("pressure holds for elapsed seconds and resets when samples recover", () =>
   c.pressureHoldSeconds = 5;
   const s = emptySnapshot(1000);
   s.system.load = [s.system.cores, 0, 0];
-  s.system.pressure.cpu = { some: 15, full: 0, total: 0 };
   const group = groupSnapshot({
     pressure: { cpu: { some: 15, full: 0, total: 1 } },
   });
@@ -279,11 +278,14 @@ test("pressure holds for elapsed seconds and resets when samples recover", () =>
   s.time = 6000;
   expect(engine.evaluate(s, c).map((a) => a.rule)).toEqual(["pressure"]);
   group.pressure.cpu = { some: 0, full: 0, total: 1 };
+  s.system.pressure.cpu = null;
   s.time = 7000;
   expect(engine.evaluate(s, c)).toEqual([]);
   group.pressure.cpu = { some: 15, full: 0, total: 1 };
   s.time = 8000;
   expect(engine.evaluate(s, c)).toEqual([]);
+  s.time = 13000;
+  expect(engine.evaluate(s, c).map((a) => a.rule)).toEqual(["pressure"]);
 });
 test("each new escaped agent is reported even in an already alarmed scope", () => {
   const c = defaults();
@@ -435,7 +437,6 @@ test("pressure notification keeps its hold through one unread pressure file", ()
   const at = (time: number, read: boolean) => {
     const s = emptySnapshot(time);
     s.system.load = [s.system.cores, 0, 0];
-    s.system.pressure.cpu = { some: 15, full: 0, total: 0 };
     s.groups = [
       groupSnapshot({
         pressure: { cpu: read ? { some: 15, full: 0, total: 1 } : null },

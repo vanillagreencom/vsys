@@ -332,27 +332,28 @@ test("the one-minute load gates CPU waits on the machine and each lane", () => {
       { id: "system-cpu", lanes: s.lanes, values: { some: 42 } },
     ]);
   }
-  s.system.load = [];
-  expect(causes(s, c)).toEqual([]);
-  const unread = unjudged(s, c);
-  expect(unread["system-cpu"]).toEqual(new Set(["", lane.id, "b.scope", "."]));
-  expect(unread.stalls).toEqual(new Set([lane.id, "b.scope"]));
-  expect(summarySnapshot(s, c).verdict).toEqual([]);
   s.system.load = [32, 0, 0];
   s.lanes = [lane];
   for (const [host, id] of [
-    [c.pressureAmber, undefined],
-    [c.pressureAmber + 1, "stalls"],
+    [0, "stalls"],
     [c.pressureRed, "stalls"],
     [c.pressureRed + 1, "system-cpu"],
   ] as const) {
     s.system.pressure.cpu = { some: host, full: 0, total: 0 };
-    expect(causes(s, c).map((cause) => cause.id)).toEqual(id ? [id] : []);
+    expect(causes(s, c).map((cause) => cause.id)).toEqual([id]);
   }
   s.system.pressure.cpu = null;
-  expect(causes(s, c)).toEqual([]);
-  expect(unjudged(s, c).stalls).toEqual(new Set([lane.id]));
-  expect(summarySnapshot(s, c).verdict).toEqual([]);
+  s.system.pressure.io = { some: 0, full: 0, total: 0 };
+  s.lanes = [{ ...lane, pressure: 40 }];
+  expect(causes(s, c)).toMatchObject([
+    { id: "stalls", level: "danger", values: { worst: 40 } },
+  ]);
+  expect(unjudged(s, c)).toEqual({
+    "system-cpu": new Set(["", lane.id, "."]),
+  });
+  expect(summarySnapshot(s, c).verdict).toMatchObject([
+    { cause: "stalls", level: "danger", subject: lane.id },
+  ]);
   s.system.load = [9, 0, 0];
   for (const [resource, reading, level] of [
     ["memory", { memoryPressure: 14 }, "warn"],
@@ -1524,7 +1525,10 @@ test("unjudged names each cause whose own reading could not be taken", () => {
     ["lane pressure", laneUnread, { stalls: new Set([laneId]) }],
     [
       "one lane resource",
-      pressures({ pressure: null }),
+      (s) => {
+        s.system.load = [s.system.cores, 0, 0];
+        pressures({ pressure: null })(s);
+      },
       { stalls: new Set([laneId]) },
     ],
     // A resource that crossed fires the stall whatever another failed to read.
