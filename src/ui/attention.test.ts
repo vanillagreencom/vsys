@@ -97,7 +97,7 @@ test("the verdict is the worst cause, formatted with its numbers", () => {
   // A card whose title names lanes names them again in its detail.
   const detail = (id: string) => said(items.find((item) => item.id === id));
   expect(detail("memory-cap")).toEndWith(" Worker: capped PID 40.");
-  expect(detail("unconfined")).toEndWith(" Worker: escaped PID 40.");
+  expect(detail("unconfined")).toEndWith(" Worker: repo PID 40.");
   s.lanes = s.lanes.filter((l) => !l.unconfined);
   s.storage.volumes = [];
   expect(verdictLine(attention(s, c, { basePath: base }), s)).toBe(
@@ -445,6 +445,23 @@ test("a disk writer only gets a wait line when its own wait crossed", () => {
   expect(said(card)).toContain(
     "VGS-2935 PID 40 waited for the disk 40% of the time over the last 10 seconds.",
   );
+  // A top writer is the subject of the disk card even when it waits elsewhere.
+  s.system.pressure.cpu = { some: 15, full: 0, total: 0 };
+  s.system.pressure.memory = { some: 0, full: 0, total: 0 };
+  writer.ioPressure = 0;
+  for (const resource of ["the CPU", "memory"]) {
+    writer.pressure = resource === "the CPU" ? 30 : 0;
+    writer.memoryPressure = resource === "memory" ? 41 : 0;
+    const cards = attention(s, defaults());
+    const disk = present(
+      cards.find((item) => item.id === "disk"),
+      "disk",
+    );
+    const wait = `VGS-2935 PID 40 waited for ${resource}`;
+    expect(said(disk)).toContain("writer PID 40 wrote 200.0 MiB/s");
+    expect(said(disk)).not.toContain(wait);
+    expect(said(cards.find((item) => item.id === "stalls"))).toContain(wait);
+  }
 });
 
 test("nine stalling lanes produce one card that names them", () => {
@@ -975,19 +992,18 @@ test("the unconfined card writes one sentence per conclusion, not per process", 
   expect(said(card)).toContain("6 processes in the scope tmux-spawn-1.scope");
   // The marker list is named once per group, never once per process.
   expect(said(card).split("RUST_TEST_THREADS")).toHaveLength(3);
-  // The title counts lanes and the sentences count processes, so the sentence
-  // naming the lanes states both counts and reconciles them.
-  expect(said(card)).toEndWith(
-    "12 processes in 2 workers: kendex agent-0 PID 1000, kendex agent-1 PID 1006.",
+  // Each qualifying process counts as a worker, including shared scopes.
+  expect(card.title).toContain("and 11 more");
+  expect(card.keep).toStartWith(
+    "12 workers in 2 scopes: repo PID 1000, repo PID 1001",
   );
+  expect(card.keep).toEndWith("and 4 more.");
   // One process per lane is the boundary: the counts agree, so the sentence
   // states the lanes alone.
   const even = attention(escapedFleet(2, 1), c, { basePath: base }).find(
     (item) => item.id === "unconfined",
   );
-  expect(said(even)).toEndWith(
-    "Workers: kendex agent-0 PID 1000, kendex agent-1 PID 1001.",
-  );
+  expect(said(even)).toEndWith("Workers: repo PID 1000, repo PID 1001.");
 });
 
 test("a card's description holds the rows the screen gives it", () => {
@@ -1018,6 +1034,10 @@ test("a card's description holds the rows the screen gives it", () => {
         // rule the fitting used.
         for (const rows of [4, sixRows, 12]) {
           const drawn = fitted(item, width, rows);
+          if (item.scrollDetail) {
+            expect(drawn.join(" ")).toBe(said(item));
+            continue;
+          }
           // The floor is what a card writes however short the room, and it is
           // the card's own: one row of the first thing it says and the blank
           // above the action lines, plus, where the card names lanes, the two
@@ -1033,7 +1053,9 @@ test("a card's description holds the rows the screen gives it", () => {
         // first thing it says and the blank above the action lines; one that
         // names lanes holds that sentence too, at the rows it needs.
         const atFloor = drawnRows(fitted(item, width, 1), width);
-        if (item.keep === "") expect(atFloor).toBe(2);
+        if (item.scrollDetail)
+          expect(fitted(item, width, 1).join(" ")).toBe(said(item));
+        else if (item.keep === "") expect(atFloor).toBe(2);
         else expect(atFloor).toBeLessThanOrEqual(5);
         // Given the rows its best way of writing itself needs, a card writes
         // that way: every paragraph of its own, nothing given up, nothing cut.
@@ -1044,28 +1066,27 @@ test("a card's description holds the rows the screen gives it", () => {
         expect(fitted(item, width, drawnRows(whole, width))).toEqual(whole);
       }
     }
-  // A card that writes no ladder of its own is cut by the same budget: the
-  // disk card on a panel at the floor is one.
+  // Even a narrow card keeps the wait period and leaves its rows to the scroll box.
   const narrow = fitted(
     attention(everyCauseSnapshot(c), c, { basePath: base, width: 20 }).find(
       (item) => item.id === "disk",
     ),
     20,
   ).join(" ");
-  expect(narrow).toEndWith("…");
+  expect(narrow).toContain("over the last 10 seconds.");
   expect(narrow).toContain("Tasks waited for the disk");
   // A lane whose name alone overruns the rows the sentence has: the name is
   // cut with its mark, and both counts the card promises are whole, because
   // the names are on the screen Enter opens and the counts are only here.
   const long = escapedSnapshot({ lanes: 2 });
-  for (const lane of long.lanes)
-    lane.name = `${"kendex vsys/issue-1234 ".repeat(5)}hclaude`;
+  for (const proc of long.procs)
+    proc.cwd = `/work/${"kendex ".repeat(8)}hclaude`;
   const tight = attention(long, c, { basePath: base, width: 20 }).find(
     (item) => item.id === "unconfined",
   );
   expect(fitted(tight, 20)).toEqual([
     "2 groups of processes: 2 bare.",
-    "Workers: kendex vsys/is… and 1 more.",
+    "Workers: kendex kendex … and 1 more.",
   ]);
   // The rung between every idea apart and everything in one: the conclusions
   // join into one paragraph and the sentence naming the lanes stays a
@@ -1080,7 +1101,7 @@ test("a card's description holds the rows the screen gives it", () => {
     ),
   ).toEqual([
     "Launched bare: none of RUST_TEST_THREADS, CARGO_BUILD_JOBS is set on 60 processes in the scope tmux-spawn-0.scope. Launched bare: none of RUST_TEST_THREADS, CARGO_BUILD_JOBS is set on 60 processes in the scope tmux-spawn-1.scope.",
-    "120 processes in 30 workers: kendex agent-0 PID 1000 and 29 more.",
+    "120 workers in 30 scopes: repo PID 1000, repo PID 1001 and 118 more.",
   ]);
   // Every cause the ladder can report was measured, read from the ladder's
   // own table rather than a list kept here: a cause added without a fixture
@@ -1114,17 +1135,17 @@ test("a card short of room gives up the chain, then a conclusion, and counts bot
   // way the title counts the lanes it stopped at.
   expect(detail(300)).not.toContain("tmux-spawn-11.scope");
   expect(detail(300)).toContain(
-    "And 2 more groups of processes not written here.",
+    "And 1 more group of processes not written here.",
   );
   // The first conclusion stays whole with its scope, so a card is never left
   // with no conclusion at all, and what it keeps it keeps whole rather than
   // as the head of a sentence the cut took the rest of.
-  expect(detail(56)).toContain(
+  expect(detail(62)).toContain(
     "is set on PID 1000 in the scope tmux-spawn-0.scope.",
   );
-  expect(detail(56).split("Launched bare")).toHaveLength(2);
-  expect(detail(56)).not.toMatch(/Launched bare[^.]*…/);
-  expect(detail(56)).toContain(
+  expect(detail(62).split("Launched bare")).toHaveLength(2);
+  expect(detail(62)).not.toMatch(/Launched bare[^.]*…/);
+  expect(detail(62)).toContain(
     "And 11 more groups of processes not written here.",
   );
   // Two groups in one cgroup: the one given up is counted even though the one
@@ -1155,7 +1176,7 @@ test("a card short of room gives up the chain, then a conclusion, and counts bot
   // went do not fit in the rows beside the lane sentence, so the card counts
   // every conclusion instead. Nothing it shows there is cut.
   expect(detail(20)).toBe(
-    "12 groups of processes: 12 bare. Workers: kendex agent-… and 11 more.",
+    "12 groups of processes: 12 bare. Workers: repo PID 1000 and 11 more.",
   );
   // Each kind is counted under the name the sentences give it.
   expect(
@@ -1184,7 +1205,7 @@ test("a card cut to the bone still says one thing and names the lanes", () => {
   // card says is what leaves both of them on the screen.
   expect(cut).toHaveLength(1);
   expect(cut[0]).toStartWith("2 groups of");
-  expect(cut[0]).toContain("Workers: kendex agent-0 PID 1000");
+  expect(cut[0]).toContain("Workers: repo PID 1000");
 });
 
 test("the lane sentence stops rather than growing with the machine", () => {
@@ -1197,8 +1218,8 @@ test("the lane sentence stops rather than growing with the machine", () => {
   // It stops at the lanes it has room for and says how many it did not name.
   const lanes = said(card).slice(said(card).lastIndexOf("Workers: "));
   expect(lanes).toBe(
-    "Workers: kendex agent-0 PID 1000, kendex agent-1 PID 1001, " +
-      "kendex agent-2 PID 1002 and 54 more.",
+    "Workers: repo PID 1000, repo PID 1001, repo PID 1002, " +
+      "repo PID 1003, repo PID 1004, repo PID 1005 and 51 more.",
   );
   // A wider panel is more room for the same sentence, not more sentences.
   const wide = attention(s, c, { basePath: base, width: 160 }).find(
@@ -1213,12 +1234,14 @@ test("the lane sentence stops rather than growing with the machine", () => {
     basePath: base,
     width: 24,
   }).find((item) => item.id === "unconfined");
-  expect(said(four)).toEndWith("Workers: kendex agent-0 PID 1000 and 3 more.");
+  expect(said(four)).toEndWith("Workers: repo PID 1000 and 3 more.");
   // One lane has no second name to count, so a name too long for the rows it
   // has is written whole and cut by the budget, never counted as 0 more.
   const alone = escapedSnapshot({ lanes: 1 });
-  present(alone.lanes[0], "the one lane").name =
-    `${"kendex vsys/issue-1234 ".repeat(3)}hclaude`;
+  present(
+    alone.procs.find((proc) => proc.tool),
+    "the one agent",
+  ).cwd = `/work/${"kendex ".repeat(8)}hclaude`;
   const single = attention(alone, c, { basePath: base, width: 24 }).find(
     (item) => item.id === "unconfined",
   );
@@ -1226,7 +1249,7 @@ test("the lane sentence stops rather than growing with the machine", () => {
   // The name is cut to the rows the sentence has, marked where it stopped.
   expect(fitted(single, 24)).toEqual([
     "1 group of processes: 1 bare.",
-    "Worker: kendex vsys/issue-1234 kendex…",
+    "Worker: kendex kendex kendex kendex kendex…",
   ]);
 });
 

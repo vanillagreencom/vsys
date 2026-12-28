@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { defaults } from "../config/config";
+import { lanes } from "../model/lanes";
 import { causeOrder } from "../model/verdict";
 import {
   emptySnapshot,
@@ -237,13 +238,13 @@ test("each raised cause carries its card's title and the processes it names", ()
 });
 
 test.each([
-  ["cpu", { pressure: 34.6 }, "the CPU", 0],
-  ["memory", { memoryPressure: 34.6 }, "memory", 99.99],
-  ["io", { ioPressure: 34.6 }, "the disk", null],
-  ["memory", { memoryPressure: 100 }, "memory", 100],
+  ["cpu", { pressure: 34.6 }, "the CPU", 34.6, 0, 35],
+  ["memory", { memoryPressure: 100 }, "memory", 100, 99.99, 100],
+  ["io", { ioPressure: 34.6 }, "the disk", 34.6, null, 35],
+  ["memory", { memoryPressure: 100 }, "memory", 100, 100, 100],
 ] as const)(
-  "the flyout and Home name the worker waiting for %s (%o)",
-  (kind, reading, resource, full) => {
+  "the flyout and Home name the worker waiting for %s (%o, full %s)",
+  (kind, reading, resource, some, full, rounded) => {
     const c = defaults();
     const s = emptySnapshot();
     s.system.load = [s.system.cores, 0, 0];
@@ -258,14 +259,14 @@ test.each([
       groupSnapshot({
         path: lane.cgroup,
         pressure: {
-          [kind]: { some: full === 100 ? 100 : 34.6, full, total: 0 },
+          [kind]: { some, full, total: 0 },
         },
       }),
     ];
     const title =
       full === 100
         ? "The worker on VGS-2935 is stopped: it waits for memory"
-        : `The worker on VGS-2935 runs slower: it waits for ${resource} 35% of the time`;
+        : `The worker on VGS-2935 runs slower: it waits for ${resource} ${rounded}% of the time`;
     expect(summarySnapshot(s, c).verdict).toContainEqual({
       cause: "stalls",
       subject: lane.id,
@@ -280,7 +281,7 @@ test.each([
     );
     expect(card.title).toBe(title);
     expect(card.ways[0]).toEqual([
-      `VGS-2935 PID 40 waited for ${resource} ${full === 100 ? 100 : 35}% of the time over the last 10 seconds.`,
+      `VGS-2935 PID 40 waited for ${resource} ${rounded}% of the time over the last 10 seconds.`,
     ]);
     expect(card.next).toBe(
       `Open Agents and check what else is using ${resource}.`,
@@ -403,4 +404,133 @@ test("the worst wait owns both the flyout title and its target", () => {
     processes: [],
     open: [],
   });
+});
+
+test("a short folder cannot send control bytes into the flyout", () => {
+  const s = emptySnapshot();
+  s.lanes = [
+    laneSnapshot({ cwd: "/work/repo\nnext\u001bname", ioPressure: 35 }),
+  ];
+  expect(summarySnapshot(s, defaults()).verdict).toContainEqual({
+    cause: "stalls",
+    level: "danger",
+    subject: "agents.slice/a.scope",
+    title:
+      "The worker in repo next name runs slower: it waits for the disk 35% of the time",
+    processes: [],
+    open: [],
+  });
+});
+
+test("mixed waits name the longest resource and keep the whole item", () => {
+  const c = defaults();
+  const s = emptySnapshot();
+  s.system.load = [s.system.cores, 0, 0];
+  s.system.pressure.cpu = { some: 20, full: 0, total: 0 };
+  s.lanes = [
+    laneSnapshot({ id: "a", cwd: "/work/vgs-2928", pressure: 20 }),
+    laneSnapshot({ id: "b", cwd: "/work/vgs-2935", ioPressure: 40 }),
+    laneSnapshot({ id: "c", cwd: "/work/vgs-2940", memoryPressure: 30 }),
+  ];
+  expect(summarySnapshot(s, c).verdict).toContainEqual({
+    cause: "stalls",
+    subject: "b",
+    level: "danger",
+    title:
+      "The workers on VGS-2935 and 2 more run slower: the longest wait is for the disk",
+    processes: [],
+    open: [],
+  });
+  const card = present(
+    attention(s, c).find((item) => item.id === "stalls"),
+    "mixed waits",
+  );
+  expect(card.ways[0]).toEqual([
+    "VGS-2935 PID 40 waited for the disk 40% of the time over the last 10 seconds.",
+    "VGS-2940 PID 40 waited for memory 30% of the time over the last 10 seconds.",
+    "VGS-2928 PID 40 waited for the CPU 20% of the time over the last 10 seconds.",
+  ]);
+});
+
+test("the escaped worker supplies the item and restart tool in a shared launcher scope", () => {
+  const c = defaults();
+  const s = emptySnapshot();
+  const path = "app.slice/tmux-spawn-4.scope";
+  const group = `/${path}`;
+  const launcher = processSnapshot({
+    pid: 10,
+    ppid: 1,
+    start: 1,
+    age: 90,
+    tool: null,
+    comm: "bash",
+    command: ["bash"],
+    group,
+    cwd: "/work/vgs-2928",
+    branch: "vgs-2928",
+  });
+  const young = processSnapshot({
+    pid: 11,
+    ppid: 10,
+    start: 86,
+    age: 5,
+    tool: "claude",
+    group,
+    cwd: "/work/vgs-2928",
+    branch: "vgs-2928",
+  });
+  const agent = processSnapshot({
+    pid: 12,
+    ppid: 10,
+    start: 71,
+    age: 20,
+    tool: "codex",
+    group,
+    comm: "codex",
+    command: ["codex"],
+    cwd: "/work/vgs-2935",
+    branch: "vgs-2935",
+  });
+  s.groups = [
+    groupSnapshot({ path, name: "tmux-spawn-4.scope", pids: [10, 11, 12] }),
+  ];
+  for (const age of [5, 20]) {
+    s.procs = [launcher, { ...young, age }, agent];
+    s.lanes = lanes(s.groups, s.procs, c);
+    const lane = present(s.lanes[0], "the tmux scope");
+    expect(lane.mainPid).toBe(launcher.pid);
+    const card = present(
+      attention(s, c).find((item) => item.id === "unconfined"),
+      "escape",
+    );
+    const title =
+      age === 5
+        ? "The worker on VGS-2935 runs without its usual limits and can slow this computer"
+        : "The workers on VGS-2928 and 1 more run without their usual limits";
+    expect(card.title).toBe(title);
+    expect(card.target).toEqual({ kind: "lane", id: path });
+    expect(card.keep).toContain("VGS-2935 PID 12");
+    expect(card.command).toBe(
+      age === 5
+        ? "systemd-run --user --slice=agents.slice --scope -- codex"
+        : undefined,
+    );
+    expect(summarySnapshot(s, c).verdict).toContainEqual({
+      cause: "unconfined",
+      subject: path,
+      title,
+      processes: [],
+      open: [],
+      level: "danger",
+    });
+  }
+  // A retained lane from an older snapshot carries age and identity but no
+  // process that can establish which command to copy.
+  s.procs = [];
+  const legacy = present(
+    attention(s, c).find((item) => item.id === "unconfined"),
+    "recorded escape",
+  );
+  expect(legacy.command).toBeUndefined();
+  expect(legacy.target).toEqual({ kind: "lane", id: path });
 });

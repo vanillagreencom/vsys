@@ -13,7 +13,6 @@ import {
   type Level,
   memoryHighJudgment,
   processesUnread,
-  stallPressure,
   unjudged,
 } from "../model/verdict";
 
@@ -118,8 +117,7 @@ function subjectValues(
       hour: s.services?.find((u) => u.path === id)?.cpuHourPercent ?? null,
     };
   if (cause.id === "stalls") {
-    const lane = cause.lanes.find((l) => l.id === id);
-    const wait = lane && stallPressure(lane, s, c);
+    const wait = cause.waits.find(({ lane }) => lane.id === id);
     return { ...cause.values, worst: wait?.some ?? null };
   }
   return { ...cause.values };

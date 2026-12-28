@@ -233,11 +233,12 @@ export function laneText(lane: { name: string; mainPid: number }): string {
 }
 
 /** The work a warning names, independent of the account and lane label. */
-export function workerName(lane: Lane) {
-  const folder = basename(lane.cwd);
+export function workerName(worker: Lane | Proc) {
+  const folder = basename(worker.cwd ?? "");
   const item = /\b[a-z][a-z0-9]*-\d+\b/i;
-  const id = lane.branch.match(item)?.[0] ?? folder.match(item)?.[0];
+  const id = worker.branch?.match(item)?.[0] ?? folder.match(item)?.[0];
   if (id) return { name: id.toUpperCase(), place: "on" };
   if (folder) return { name: folder, place: "in" };
-  return { name: lane.mainPid ? String(lane.mainPid) : "", place: "" };
+  const pid = "pid" in worker ? worker.pid : worker.mainPid;
+  return { name: pid ? String(pid) : "", place: "" };
 }

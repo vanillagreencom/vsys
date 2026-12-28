@@ -39,7 +39,6 @@ import {
   meters,
   sliceRoots,
   sliceSum,
-  stallPressure,
   topSwapHolder,
   topWriter,
   type Unjudged,
@@ -277,33 +276,40 @@ test("a saturated disk names the writing scope and carries its numbers", () => {
     g("a/510341.scope", "510341.scope", { writeRate: 200 }),
   ];
   const waiter = laneSnapshot({ id: "other", name: "waiter", ioPressure: 30 });
-  const cruncher = laneSnapshot({
-    id: "cpu-bound",
-    name: "cruncher",
+  const writer = laneSnapshot({
+    id: "a/510341.scope",
+    name: "lane-510341",
+    pids: [1],
     pressure: 30,
   });
-  s.lanes = [
-    laneSnapshot({ id: "a/510341.scope", name: "lane-510341", pids: [1] }),
-    waiter,
-    cruncher,
-  ];
+  s.lanes = [writer, waiter];
   s.procs = [processSnapshot({ pid: 1, build: "ld.mold" })];
-  expect(stallPressure(waiter, s, c)?.resource).toBe("io");
-  expect(stallPressure(cruncher, s, c)?.resource).toBe("cpu");
   const ladder = causes(s, c);
   expect(ladder[0]).toMatchObject({
     id: "disk",
     level: "danger",
-    consumer: s.lanes[0],
+    consumer: writer,
+    lanes: [writer, waiter],
+    waits: [{ lane: waiter, resource: "io", some: 30 }],
     values: { some: 70, full: 41, writeRate: 200, linkers: 1, stalling: 1 },
   });
-  // Storage stallers join the disk card; only the CPU one stays generic.
-  expect(ladder.map((cause) => cause.id)).toEqual(["disk", "stalls"]);
-  expect(ladder[0]?.lanes.map((l) => l.name)).toEqual([
-    "lane-510341",
-    "waiter",
+  expect(ladder[1]).toMatchObject({
+    id: "stalls",
+    lanes: [writer],
+    waits: [{ lane: writer, resource: "cpu", some: 30 }],
+  });
+  const writing = { ...writer, ioPressure: 40 };
+  s.lanes = [writing, waiter];
+  expect(causes(s, c)).toMatchObject([
+    {
+      id: "disk",
+      lanes: [writing, waiter],
+      waits: [
+        { lane: writing, resource: "io", some: 40 },
+        { lane: waiter, resource: "io", some: 30 },
+      ],
+    },
   ]);
-  expect(ladder[1]?.lanes.map((l) => l.name)).toEqual(["cruncher"]);
 });
 
 test("the one-minute load gates CPU waits on the machine and each lane", () => {
@@ -355,8 +361,9 @@ test("the one-minute load gates CPU waits on the machine and each lane", () => {
     s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
     const waiting = { ...lane, ...reading };
     s.lanes = [waiting];
-    expect(stallPressure(waiting, s, c)?.resource).toBe(resource);
-    expect(causes(s, c)).toMatchObject([{ id: "stalls", level }]);
+    expect(causes(s, c)).toMatchObject([
+      { id: "stalls", level, waits: [{ lane: waiting, resource }] },
+    ]);
     expect(summarySnapshot(s, c).verdict).toMatchObject([
       { cause: "stalls", level },
     ]);
@@ -398,7 +405,13 @@ test("only the age of the agent or candidate counts in an older scope", () => {
         unconfined: true,
       }),
     ];
-    expect(causes(s, c).map((cause) => cause.id)).toEqual([...expected]);
+    const ladder = causes(s, c);
+    expect(ladder.map((cause) => cause.id)).toEqual([...expected]);
+    const escaped = ladder.find((cause) => cause.id === "unconfined");
+    const pids = escaped?.escapes.flatMap(({ procs }) =>
+      procs.map((p) => p.pid),
+    );
+    expect(pids ?? []).toEqual(agentAge >= hold ? [agent.pid] : []);
     const summary = summarySnapshot(s, c).verdict;
     expect(summary.map(({ cause, level }) => [cause, level])).toEqual(
       expected.map((cause) => [

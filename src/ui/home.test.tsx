@@ -158,6 +158,69 @@ test("a brief launcher is quiet and an older unverified install adds only a note
   }
 });
 
+test("an 80-column Home shortens a folder before dropping the wait period", async () => {
+  const s = emptySnapshot();
+  s.lanes = [
+    laneSnapshot({
+      cwd: "/work/feature-authentication-rewrite",
+      memoryPressure: 34.6,
+    }),
+  ];
+  const t = await mount(s, defaults(), { width: 80, height: 24 });
+  try {
+    await t.settle();
+    expect(t.frame()).toMatch(
+      /fea[^\n]*… PID 40 waited for memory 35% of the time over the last 10 seconds\./,
+    );
+  } finally {
+    await t.close();
+  }
+});
+
+test.each([
+  { count: 2, height: 24 },
+  { count: 9, height: 31 },
+])(
+  "all $count waits are reachable on an 80×$height Home",
+  async ({ count, height }) => {
+    const s = emptySnapshot();
+    s.lanes = Array.from({ length: count }, (_, i) =>
+      laneSnapshot({
+        id: `agents.slice/worker-${i}.scope`,
+        cwd: `/work/vgs-${2935 + i}`,
+        mainPid: 100 + i,
+        ioPressure: 40,
+      }),
+    );
+    const t = await mount(s, defaults(), { width: 80, height });
+    try {
+      await t.settle();
+      const frames = [t.frame()];
+      for (let i = 0; i < count; i++) {
+        await t.wheel(40, 10, "down");
+        await t.settle();
+        frames.push(t.frame());
+      }
+      // The 10-second period may wrap onto the following row.
+      const text = frames
+        .join("\n")
+        .split("\n")
+        .map((row) => row.slice(0, -2))
+        .join(" ")
+        .replace(/[ │]+/g, " ");
+      for (let i = 0; i < count; i++)
+        expect(text).toContain(
+          `VGS-${2935 + i} PID ${100 + i} waited for the disk 40% of the time over the last 10 seconds.`,
+        );
+      expect(text).toContain(
+        "Next Open Agents and check what else is using the disk.",
+      );
+    } finally {
+      await t.close();
+    }
+  },
+);
+
 test("Home keeps the selected concern in view and opens its agent", async () => {
   const c = defaults();
   // One card per cause, so the list is grouped and still long enough to scroll.
@@ -208,7 +271,9 @@ test("the copy key puts the selected card's command on the clipboard", async () 
     expect(t.frame()).toContain("Copied to the clipboard");
     expect(t.frame()).toContain("OSC 52");
     // A card with no command copies nothing rather than an empty clipboard.
-    const bare = items.findIndex((item) => item.command === undefined);
+    const bare = items.findIndex(
+      (item, i) => i > index && item.command === undefined,
+    );
     expect(bare).toBeGreaterThanOrEqual(0);
     for (let i = index; i < bare; i++) await t.press("j");
     await t.press("y");
@@ -1103,7 +1168,7 @@ test("the copy notice does not claim a silent terminal empties the clipboard", a
 
 test("a remediation command is copy text, never an action to run", async () => {
   const c = defaults();
-  const s = everyCauseSnapshot(c);
+  const s = escapedSnapshot({ lanes: 1 });
   const t = await mount(s, c, { width: 200, height: 40 });
   try {
     await t.ui.renderOnce();
@@ -1643,7 +1708,7 @@ test("an open card writes what its room holds, and every action line shows", asy
   expect(tall.split("Launched bare")).toHaveLength(3);
   expect(tall).toContain("tmux-spawn-0.scope. Started from PID 1000");
   expect(tall).toContain("tmux-spawn-1.scope. Started from PID 1002");
-  expect(tall).toContain("10 processes in 5 workers: kendex agent-0 PID 1000");
+  expect(tall).toContain("10 workers in 5 scopes: repo PID 1000");
   expect(tallRows.filter((row) => row === "")).toHaveLength(3);
   // The short screen spends twelve of its rows on the verdict, the tiles and
   // the headings above the list, so the card gives ground the way it is
@@ -1652,7 +1717,7 @@ test("an open card writes what its room holds, and every action line shows", asy
   expect(short).not.toContain("Started from PID");
   expect(short).not.toContain("Launched bare");
   expect(short).toContain("2 groups of processes: 2 bare.");
-  expect(short).toContain("10 processes in 5 workers: kendex agent-0 PID 1000");
+  expect(short).toContain("10 workers in 5 scopes: repo PID 1000");
   expect(shortRows.length).toBeLessThan(tallRows.length);
 });
 
@@ -1745,9 +1810,9 @@ test("a screen too short for every fact counts what the card gave up", async () 
   // rather than saying nothing, and the two lines to act on stay on screen.
   const tiny = await open({ width: 160, height: 23 });
   expect(tiny.detail).toBe(
-    "2 groups of processes: 2 bare. 10 processes in 5 workers: kendex agent-0 " +
-      "PID 1000, kendex agent-1 PID 1002, kendex agent-2 PID 1004, kendex " +
-      "agent-3 PID 1006 and 1 more.",
+    "2 groups of processes: 2 bare. 10 workers in 5 scopes: repo PID 1000, " +
+      "repo PID 1001, repo PID 1002, repo PID 1003, repo PID 1004, repo PID 1005, " +
+      "repo PID 1006 and 3 more.",
   );
   expect(tiny.copied).toBeGreaterThan(tiny.next);
   expect(tiny.footer).toBeGreaterThan(tiny.copied);

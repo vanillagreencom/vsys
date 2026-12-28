@@ -1,21 +1,20 @@
 import { agentToolsPath } from "../config/agent-tools";
 import type { Config } from "../config/config";
+import { safe } from "../model/export";
 import { inSlice, sliceCompared } from "../model/lanes";
 import { launcherCopy, launcherKnown, launcherTally } from "../model/launcher";
 import { laneText, programName, workerName } from "../model/naming";
 import { shellLine } from "../model/shell";
-import type { CapabilityId, Lane, Snapshot } from "../model/types";
+import type { CapabilityId, Lane, Proc, Snapshot } from "../model/types";
 import {
   type Cause,
   causes,
   consumerName,
   consumerText,
-  escapedAgent,
   type Ladder,
   type Level,
   type Meter,
   memoryHighJudgment,
-  stallPressure,
 } from "../model/verdict";
 import { capLines, fit, textWidth, wrapLines } from "./columns";
 import { age, amount, bytes, count, gap, plural as p, share } from "./format";
@@ -53,6 +52,8 @@ export interface Attention {
   namesWorkers?: boolean;
   /** Informational cards stay visible without adding a concern. */
   note?: boolean;
+  /** A wait list can extend into the existing Home scroll area. */
+  scrollDetail?: boolean;
   /**
    * The ways this card can write its description, best first, each of them the
    * paragraphs that way draws, one per idea. The screen picks one against the
@@ -184,6 +185,11 @@ export function cardDetail(
   width: number,
   rows: number,
 ): string[] {
+  if (card.scrollDetail) {
+    const paragraphs = card.ways[0] ?? [];
+    if (blockRows(paragraphs, width) + blockGap <= rows) return paragraphs;
+    return [join(paragraphs)];
+  }
   return fitDetail(card.ways, card.keep, width, rows);
 }
 /**
@@ -216,43 +222,40 @@ const wholePercent = (n: number | null | undefined) =>
 const resources = { cpu: "the CPU", memory: "memory", io: "the disk" };
 const period = "over the last 10 seconds";
 
-function workerText(lane: Lane): string {
-  const { name, place } = workerName(lane);
-  return laneText({ name: place ? name : "Worker", mainPid: lane.mainPid });
+function workerText(worker: Lane | Proc, width?: number): string {
+  const { name, place } = workerName(worker);
+  const mainPid = "pid" in worker ? worker.pid : worker.mainPid;
+  const label = place ? safe(name) : "Worker";
+  const room =
+    width === undefined
+      ? 0
+      : width - textWidth(laneText({ name: "", mainPid }));
+  return laneText({
+    name: place === "in" && room > 1 ? fit(label, room).trimEnd() : label,
+    mainPid,
+  });
 }
 
-function workerTitle(lane: Lane, count: number, effect: string) {
-  const { name, place } = workerName(lane);
+function workerTitle(worker: Lane | Proc, count: number, effect: string) {
+  const { name: raw, place } = workerName(worker);
+  const name = safe(raw);
   const more = count > 1 ? ` and ${count - 1} more` : "";
-  const worker = p(count, "worker", "workers");
-  const prefix = place ? `The ${worker} ${place}` : `The ${worker}`;
+  const noun = p(count, "worker", "workers");
+  const prefix = place ? `The ${noun} ${place}` : `The ${noun}`;
   const suffix = `${more} ${effect}`;
   const title = `${prefix}${name ? ` ${name}` : ""}${suffix}`;
   if (textWidth(title) <= 80) return title;
   // Reserve the reason and count before shortening the folder.
   const short = p(count, "Worker", "Workers");
   const room = 80 - textWidth(`${short} ${suffix}`);
-  const label = fit(name, room).trimEnd();
+  const label = place === "on" ? name : fit(name, room).trimEnd();
   return `${short}${label ? ` ${label}` : ""}${suffix}`;
 }
 
-function waits(lanes: Lane[], s: Snapshot, c: Config) {
-  return lanes.flatMap((lane) => {
-    const wait = stallPressure(lane, s, c);
-    if (!wait) return [];
-    const resource = resources[wait.resource];
-    const full = s.groups.find((g) => g.path === lane.cgroup)?.pressure[
-      wait.resource
-    ]?.full;
-    return [
-      {
-        lane,
-        resource,
-        stopped: full === 100,
-        some: wait.some,
-        detail: `${workerText(lane)} waited for ${resource} ${wholePercent(wait.some)} of the time ${period}.`,
-      },
-    ];
+function waitDetails(cause: Cause, width: number) {
+  return cause.waits.map(({ lane, resource, some }) => {
+    const reading = ` waited for ${resources[resource]} ${wholePercent(some)} of the time ${period}.`;
+    return `${workerText(lane, width - textWidth(reading))}${reading}`;
   });
 }
 
@@ -292,11 +295,14 @@ function copy(
   const paths = cause.paths.length;
   switch (cause.id) {
     case "unconfined": {
-      const escaped = s.procs.filter(
-        (x) =>
-          escapedAgent(x, s, c) &&
-          cause.lanes.some((l) => l.pids.includes(x.pid)),
+      const escaped = cause.escapes.flatMap(({ procs }) => procs);
+      const workers = cause.escapes.flatMap(
+        ({ lane, procs }): (Lane | Proc)[] => (procs.length ? procs : [lane]),
       );
+      const [firstWorker] = workers;
+      const tools = new Set(cause.escapes[0]?.procs.map((proc) => proc.tool));
+      const tool =
+        tools.size === 1 ? cause.escapes[0]?.procs[0]?.tool : undefined;
       // A card names a launcher only where one exists to have placed the
       // agent; anywhere else it states the limit that does not apply.
       const launcher = launcherKnown(s.capabilities, c);
@@ -304,7 +310,10 @@ function copy(
         ? launcherCopy(escaped, s.procs, c, basePath)
         : [];
       const said = groups.map((g) => g.conclusion);
-      const processHead = `${escaped.length} processes in ${n} ${p(n, "worker", "workers")}: `;
+      const workerHead =
+        workers.length > n
+          ? `${workers.length} workers in ${n} ${p(n, "scope", "scopes")}: `
+          : `${p(n, "Worker", "Workers")}: `;
       // What a narrow panel gives up, in order: the ancestor chains, then a
       // conclusion at a time from the last. The first conclusion and the lane
       // sentence are what the card exists to say. Every conclusion given up is
@@ -324,12 +333,12 @@ function copy(
       rungs.push([launcherTally(groups)]);
       return {
         word: "Danger",
-        title: firstLane
+        title: firstWorker
           ? workerTitle(
-              firstLane,
-              n,
+              firstWorker,
+              workers.length,
               p(
-                n,
+                workers.length,
                 "runs without its usual limits and can slow this computer",
                 "run without their usual limits",
               ),
@@ -339,24 +348,22 @@ function copy(
         ways: groups.length
           ? rungs
           : ["The agent limits do not apply to these processes."],
-        // The title counts lanes and the sentences above count processes, so
-        // the sentence naming the lanes states both counts rather than leave
-        // a reader to doubt either.
-        keep:
-          escaped.length > n
-            ? laneSentence(laneNames, width, processHead)
-            : every,
+        keep: laneSentence(
+          workers.map((worker) => workerText(worker)),
+          width,
+          workerHead,
+        ),
         next: launcher
           ? `Stop each process, then restart it through the agent launcher.`
           : "Stop each process and restart it with the agent limits.",
-        command: firstLane?.tool
+        command: tool
           ? shellLine([
               "systemd-run",
               "--user",
               `--slice=${c.agentSlice}`,
               "--scope",
               "--",
-              firstLane.tool,
+              tool,
             ])
           : undefined,
         view: "Agents",
@@ -565,10 +572,11 @@ function copy(
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
         title: "The disk is overloaded, so all work runs slower",
+        scrollDetail: true,
         ways: [
           [
             `Tasks waited for the disk ${wholePercent(v.some)} of the time ${period}. ${consumer} wrote ${b(v.writeRate)}/s.`,
-            ...waits(cause.lanes, s, c).map((wait) => wait.detail),
+            ...waitDetails(cause, width),
           ],
         ],
         next: writer
@@ -650,25 +658,29 @@ function copy(
       };
     }
     case "stalls": {
-      const waiting = waits(cause.lanes, s, c);
-      const [worst] = waiting;
+      const [worst] = cause.waits;
       if (!worst)
         throw new Error("Missing pressure reading for a waiting worker");
-      const kinds = [...new Set(waiting.map((wait) => wait.resource))];
-      const resource = new Intl.ListFormat("en", {
-        type: "conjunction",
-      }).format(kinds);
+      const resource = resources[worst.resource];
+      const mixed = cause.waits.some(
+        (wait) => wait.resource !== worst.resource,
+      );
       const effect =
         n > 1
-          ? `run slower: they wait for ${resource}`
-          : worst.stopped
+          ? mixed
+            ? `run slower: the longest wait is for ${resource}`
+            : `run slower: they wait for ${resource}`
+          : s.groups.find((g) => g.path === worst.lane.cgroup)?.pressure[
+                worst.resource
+              ]?.full === 100
             ? `is stopped: it waits for ${resource}`
             : `runs slower: it waits for ${resource} ${wholePercent(worst.some)} of the time`;
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
         title: workerTitle(worst.lane, n, effect),
         namesWorkers: true,
-        ways: [waiting.map((wait) => wait.detail)],
+        scrollDetail: true,
+        ways: [waitDetails(cause, width)],
         next: `Open Agents and check what else is using ${resource}.`,
         view: "Agents",
         target: lane,
@@ -678,10 +690,11 @@ function copy(
       return {
         word: "Slow",
         title: "This computer is short of memory, so all work runs slower",
+        scrollDetail: true,
         ways: [
           [
             `Tasks waited for memory ${wholePercent(v.some)} of the time ${period}.`,
-            ...waits(cause.lanes, s, c).map((wait) => wait.detail),
+            ...waitDetails(cause, width),
             ...(consumer ? [`${consumer} holds the most swap.`] : []),
           ],
         ],
@@ -693,10 +706,11 @@ function copy(
       return {
         word: "Slow",
         title: "This computer is short of CPU, so all work runs slower",
+        scrollDetail: true,
         ways: [
           [
             `Tasks waited for the CPU ${wholePercent(v.some)} of the time ${period}.`,
-            ...waits(cause.lanes, s, c).map((wait) => wait.detail),
+            ...waitDetails(cause, width),
           ],
         ],
         next: "Open Agents and sort by CPU to find the lane to pause.",
