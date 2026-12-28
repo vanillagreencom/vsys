@@ -228,16 +228,16 @@ jobs:
       - name: Check the generated review instructions
         run: |
           result=0
-          diff -qr trusted/.agents/skills/bot-instructions candidate/.agents/skills/bot-instructions || result=$?
+          diff -qr trusted/.agents/skills/github-repository-settings candidate/.agents/skills/github-repository-settings || result=$?
           case "$result" in
-            0) checker=trusted/.agents/skills/bot-instructions/scripts/bot-instructions ;;
+            0) checker=trusted/.agents/skills/github-repository-settings/scripts/bot-instructions ;;
             1)
               echo "::warning::The review package differs between the default branch and candidate; validating with the candidate package. This policy change needs human review."
-              checker=candidate/.agents/skills/bot-instructions/scripts/bot-instructions
+              checker=candidate/.agents/skills/github-repository-settings/scripts/bot-instructions
               ;;
             *) echo "::error::Could not compare review packages"; exit "$result" ;;
           esac
-          "$checker" check --repo candidate --spec candidate/.agents/skills/bot-instructions
+          "$checker" check --repo candidate --spec candidate/.agents/skills/github-repository-settings
 
   ci:
     name: CI

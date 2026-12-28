@@ -66,9 +66,6 @@ source = "kendex"
 [agents.tpm]
 source = "kendex"
 
-[skills.bot-instructions]
-source = "kendex"
-
 [skills.code-quality]
 source = "kendex"
 
