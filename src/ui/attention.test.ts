@@ -96,7 +96,7 @@ test("the verdict is the worst cause, formatted with its numbers", () => {
   );
   // A card whose title names lanes names them again in its detail.
   const detail = (id: string) => said(items.find((item) => item.id === id));
-  expect(detail("memory-cap")).toEndWith(" Worker: capped PID 40.");
+  expect(detail("memory-cap")).toEndWith(" Worker: repo PID 40.");
   expect(detail("unconfined")).toEndWith(" Worker: repo PID 40.");
   s.lanes = s.lanes.filter((l) => !l.unconfined);
   s.storage.volumes = [];
@@ -438,12 +438,14 @@ test("a disk writer only gets a wait line when its own wait crossed", () => {
     "writer",
   );
   writer.cwd = "/work/vgs-2935";
+  const agent = present(s.procs[0], "the writer");
+  agent.cwd = writer.cwd;
   const card = present(
     attention(s, defaults()).find((item) => item.id === "disk"),
     "disk",
   );
   expect(said(card)).toContain(
-    "VGS-2935 PID 40 waited for the disk 40% of the time over the last 10 seconds.",
+    "VGS-2935 PID 1 waited for the disk 40% of the time over the last 10 seconds.",
   );
   // A top writer is the subject of the disk card even when it waits elsewhere.
   s.system.pressure.cpu = { some: 15, full: 0, total: 0 };
@@ -457,7 +459,7 @@ test("a disk writer only gets a wait line when its own wait crossed", () => {
       cards.find((item) => item.id === "disk"),
       "disk",
     );
-    const wait = `VGS-2935 PID 40 waited for ${resource}`;
+    const wait = `VGS-2935 PID 1 waited for ${resource}`;
     expect(said(disk)).toContain("writer PID 40 wrote 200.0 MiB/s");
     expect(said(disk)).not.toContain(wait);
     expect(said(cards.find((item) => item.id === "stalls"))).toContain(wait);
@@ -607,8 +609,8 @@ test("a saturated disk card names the writer, the waiting worker and a read comm
     laneSnapshot({ id: "waiter", name: "waiter", ioPressure: 30 }),
   ];
   s.procs = [
-    processSnapshot({ pid: 1, build: "ld.mold" }),
-    processSnapshot({ pid: 2, build: "mold" }),
+    processSnapshot({ pid: 1, build: "ld.mold", tool: null }),
+    processSnapshot({ pid: 2, build: "mold", tool: null }),
   ];
   const card = attention(s, c, { basePath: base }).find(
     (item) => item.id === "disk",

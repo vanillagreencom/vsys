@@ -2209,11 +2209,18 @@ test("Home wraps its single truthful verdict status, including unknown pressure"
   const busy = emptySnapshot();
   busy.services = [
     serviceSnapshot({
-      name: "busy.service",
-      path: "system.slice/busy.service",
+      name: "busy\\x2dworker.service",
+      path: "system.slice/busy\\x2dworker.service",
       cpuHourPercent: 40,
     }),
   ];
+  const service = present(attention(busy, c)[0], "the busy service");
+  expect(service.command).toBe(
+    "journalctl -u 'busy\\x2dworker.service' --since '1 hour ago'",
+  );
+  expect(service.next).toEndWith(
+    "sudo systemctl restart 'busy\\x2dworker.service'",
+  );
   const slow = emptySnapshot();
   slow.system.load = [slow.system.cores, 0, 0];
   slow.system.pressure = { cpu: { some: 40, full: 0, total: 0 } };
@@ -2231,7 +2238,7 @@ test("Home wraps its single truthful verdict status, including unknown pressure"
     [missing, "Health unknown: no pressure data on this kernel"],
     [
       busy,
-      "Warning: busy.service used 40% of a CPU core for an hour and may be stuck",
+      "Warning: busy (worker) used 40% of a CPU core for an hour and may be stuck",
     ],
     [slow, "Warning: This computer is short of CPU, so all work runs slower"],
     [

@@ -659,12 +659,12 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
   if (diskFired) covered.add("io");
   if (cpuFired) covered.add("cpu");
   if (memoryFired) covered.add("memory");
-  const stalling = j.stalls.flatMap(({ wait }) => (wait ? [wait] : []));
+  const stalling = j.stalls
+    .flatMap(({ wait }) => (wait ? [wait] : []))
+    .sort((a, b) => b.some - a.some);
   const owned = (kind: Wait["resource"]) =>
     stalling.filter((wait) => wait.resource === kind);
-  const loose = stalling
-    .filter((wait) => !covered.has(wait.resource))
-    .sort((a, b) => b.some - a.some);
+  const loose = stalling.filter((wait) => !covered.has(wait.resource));
   const escapes = escapedWorkers(s, c);
   const [firstEscaped] = escapes;
   if (firstEscaped)

@@ -452,8 +452,12 @@ test("mixed waits name the longest resource and keep the whole item", () => {
   ]);
 });
 
-test("the escaped worker supplies the item and restart tool in a shared launcher scope", () => {
-  const c = defaults();
+test("a shared launcher scope names its sole worker for waits, caps and escapes", () => {
+  const c = {
+    ...defaults(),
+    units: "decimal" as const,
+    memoryFloor: 8_000_000_000,
+  };
   const s = emptySnapshot();
   const path = "app.slice/tmux-spawn-4.scope";
   const group = `/${path}`;
@@ -492,8 +496,70 @@ test("the escaped worker supplies the item and restart tool in a shared launcher
     branch: "vgs-2935",
   });
   s.groups = [
-    groupSnapshot({ path, name: "tmux-spawn-4.scope", pids: [10, 11, 12] }),
+    groupSnapshot({
+      path,
+      name: "tmux-spawn-4.scope",
+      pids: [10, 12],
+      max: 4_000_000_000,
+      writeRate: 200_000_000,
+      pressure: { io: { some: 35, full: 0, total: 0 } },
+    }),
   ];
+  const scope = present(s.groups[0], "the launcher scope");
+  for (const [members, item, pid] of [
+    [[launcher, agent], "VGS-2935", 12],
+    [[launcher, young, agent], "VGS-2928", 10],
+  ] as const) {
+    s.procs = [...members];
+    scope.pids = members.map((proc) => proc.pid);
+    s.lanes = lanes(s.groups, s.procs, c);
+    expect(present(s.lanes[0], "the tmux scope").mainPid).toBe(launcher.pid);
+    const cards = attention(s, c);
+    const summary = summarySnapshot(s, c);
+    const wait = `${item} PID ${pid} waited for the disk 35% of the time over the last 10 seconds.`;
+    const stalls = present(
+      cards.find((card) => card.id === "stalls"),
+      "wait",
+    );
+    const cap = present(
+      cards.find((card) => card.id === "memory-cap"),
+      "cap",
+    );
+    expect(stalls.ways[0]).toEqual([wait]);
+    expect(cap.keep).toBe(`Worker: ${item} PID ${pid}.`);
+    for (const [cause, card, title] of [
+      [
+        "stalls",
+        stalls,
+        `The worker on ${item} runs slower: it waits for the disk 35% of the time`,
+      ],
+      [
+        "memory-cap",
+        cap,
+        `The worker on ${item} may stop early: it may use only 4 GB of memory`,
+      ],
+    ] as const) {
+      expect(card.title).toBe(title);
+      expect(summary.verdict).toContainEqual({
+        cause,
+        subject: path,
+        title,
+        processes: [],
+        open: [],
+        level: "danger",
+      });
+    }
+    s.system.pressure.io = { some: 70, full: 0, total: 0 };
+    const disk = present(
+      attention(s, c).find((card) => card.id === "disk"),
+      "disk",
+    );
+    expect(disk.ways[0]).toContain(wait);
+    expect(disk.next).toBe(
+      `Reduce the number of build jobs for ${item} PID ${pid}.`,
+    );
+    s.system.pressure.io = { some: 0, full: 0, total: 0 };
+  }
   for (const age of [5, 20]) {
     s.procs = [launcher, { ...young, age }, agent];
     s.lanes = lanes(s.groups, s.procs, c);

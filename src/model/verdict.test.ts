@@ -298,18 +298,48 @@ test("a saturated disk names the writing scope and carries its numbers", () => {
     lanes: [writer],
     waits: [{ lane: writer, resource: "cpu", some: 30 }],
   });
-  const writing = { ...writer, ioPressure: 40 };
+  const writing = { ...writer, pressure: 0, ioPressure: 20 };
   s.lanes = [writing, waiter];
   expect(causes(s, c)).toMatchObject([
     {
       id: "disk",
       lanes: [writing, waiter],
       waits: [
-        { lane: writing, resource: "io", some: 40 },
         { lane: waiter, resource: "io", some: 30 },
+        { lane: writing, resource: "io", some: 20 },
       ],
     },
   ]);
+});
+
+test("a crowded CPU card puts the longest wait first even when collected last", () => {
+  const c = defaults();
+  const s = healthy();
+  s.system.load = [s.system.cores, 0, 0];
+  s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
+  for (const [i, some] of [15, 20, 25, 30, 35, 40, 45, 80].entries()) {
+    const pid = 40 + i;
+    const name = `${pid}.scope`;
+    const path = `${c.agentSlice}/${name}`;
+    s.procs.push(processSnapshot({ pid, group: `/${path}` }));
+    s.groups.push(
+      groupSnapshot({
+        path,
+        name,
+        pids: [pid],
+        pressure: { cpu: { some, full: 0, total: 0 } },
+      }),
+    );
+  }
+  s.lanes = lanes(s.groups, s.procs, c, s.system.cores);
+  const card = present(
+    causes(s, c).find((cause) => cause.id === "system-cpu"),
+    "the CPU card",
+  );
+  expect(card.waits.map((wait) => wait.some)).toEqual([
+    80, 45, 40, 35, 30, 25, 20, 15,
+  ]);
+  expect(card.lanes).toEqual([...s.lanes].reverse());
 });
 
 test("the one-minute load gates CPU waits on the machine and each lane", () => {
@@ -329,7 +359,7 @@ test("the one-minute load gates CPU waits on the machine and each lane", () => {
   for (const load of [32, 40]) {
     s.system.load = [load, 9, 9];
     expect(causes(s, c)).toMatchObject([
-      { id: "system-cpu", lanes: s.lanes, values: { some: 42 } },
+      { id: "system-cpu", lanes: [...s.lanes].reverse(), values: { some: 42 } },
     ]);
   }
   s.system.load = [32, 0, 0];

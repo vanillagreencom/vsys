@@ -242,9 +242,10 @@ const wholePercent = (n: number | null | undefined) =>
 const resources = { cpu: "the CPU", memory: "memory", io: "the disk" };
 const period = "over the last 10 seconds";
 
-function workerText(worker: Lane | Proc, width?: number): string {
-  const { name, place } = workerName(worker);
-  const mainPid = "pid" in worker ? worker.pid : worker.mainPid;
+type Worker = ReturnType<typeof workerName>;
+type IdentifyWorker = (worker: Lane | Proc) => Worker;
+
+function workerText({ name, place, mainPid }: Worker, width?: number): string {
   const label = place ? safe(name) : "Worker";
   const room =
     width === undefined
@@ -256,8 +257,11 @@ function workerText(worker: Lane | Proc, width?: number): string {
   });
 }
 
-function workerTitle(worker: Lane | Proc, count: number, effect: string) {
-  const { name: raw, place } = workerName(worker);
+function workerTitle(
+  { name: raw, place }: Worker,
+  count: number,
+  effect: string,
+) {
   const name = safe(raw);
   const more = count > 1 ? ` and ${count - 1} more` : "";
   const noun = p(count, "worker", "workers");
@@ -274,13 +278,14 @@ function workerTitle(worker: Lane | Proc, count: number, effect: string) {
 
 function waitDetails(
   cause: Cause,
+  identify: IdentifyWorker,
   width: number,
   lead: string[] = [],
   tail: string[] = [],
 ) {
   const waits = cause.waits.map(({ lane, resource, some }) => {
     const reading = ` waited for ${resources[resource]} ${wholePercent(some)} of the time ${period}.`;
-    return `${workerText(lane, width - textWidth(reading))}${reading}`;
+    return `${workerText(identify(lane), width - textWidth(reading))}${reading}`;
   });
   return {
     ways: [[...lead, ...waits, ...tail]],
@@ -293,6 +298,7 @@ function copy(
   cause: Cause,
   s: Snapshot,
   c: Config,
+  identify: IdentifyWorker,
   basePath: string[],
   width: number,
 ): Copy {
@@ -319,8 +325,8 @@ function copy(
   switch (cause.id) {
     case "unconfined": {
       const escaped = cause.escapes.flatMap(({ procs }) => procs);
-      const workers = cause.escapes.flatMap(
-        ({ lane, procs }): (Lane | Proc)[] => (procs.length ? procs : [lane]),
+      const workers = cause.escapes.flatMap(({ lane, procs }) =>
+        procs.length ? procs.map(identify) : [identify(lane)],
       );
       const [firstWorker] = workers;
       const tools = new Set(cause.escapes[0]?.procs.map((proc) => proc.tool));
@@ -595,11 +601,11 @@ function copy(
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
         title: "The disk is overloaded, so all work runs slower",
-        ...waitDetails(cause, width, [
+        ...waitDetails(cause, identify, width, [
           `Tasks waited for the disk ${wholePercent(v.some)} of the time ${period}. ${consumer} wrote ${b(v.writeRate)}/s.`,
         ]),
         next: writer
-          ? `Reduce the number of build jobs for ${workerText(writer)}.`
+          ? `Reduce the number of build jobs for ${workerText(identify(writer))}.`
           : "Open Resources and check what is writing to disk.",
         // No resolved group is no path, and a command naming an unresolved
         // path is one a reader would copy and run against nothing.
@@ -650,6 +656,8 @@ function copy(
       };
     }
     case "memory-cap": {
+      const workers = cause.lanes.map(identify);
+      const [firstWorker] = workers;
       const cap = firstLane?.memoryMax;
       const limit =
         cap == null
@@ -657,13 +665,13 @@ function copy(
           : `: it may use only ${b(cap).replace(".0 ", " ")} of memory`;
       return {
         word: "Danger",
-        title: firstLane
-          ? workerTitle(firstLane, n, `may stop early${n === 1 ? limit : ""}`)
+        title: firstWorker
+          ? workerTitle(firstWorker, n, `may stop early${n === 1 ? limit : ""}`)
           : "",
         namesWorkers: true,
         ways: ["The limit can stop work before it finishes."],
         keep: laneSentence(
-          cause.lanes.map(laneText),
+          workers.map((worker) => workerText(worker)),
           width,
           `${p(n, "Worker", "Workers")}: `,
         ),
@@ -700,9 +708,9 @@ function copy(
             : `runs slower: it waits for ${resource} ${wholePercent(worst.some)} of the time`;
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
-        title: workerTitle(worst.lane, n, effect),
+        title: workerTitle(identify(worst.lane), n, effect),
         namesWorkers: true,
-        ...waitDetails(cause, width),
+        ...waitDetails(cause, identify, width),
         next: `Open Agents and check what else is using ${resource}.`,
         view: "Agents",
         target: lane,
@@ -714,6 +722,7 @@ function copy(
         title: "This computer is short of memory, so all work runs slower",
         ...waitDetails(
           cause,
+          identify,
           width,
           [
             `Tasks waited for memory ${wholePercent(v.some)} of the time ${period}.`,
@@ -728,7 +737,7 @@ function copy(
       return {
         word: "Slow",
         title: "This computer is short of CPU, so all work runs slower",
-        ...waitDetails(cause, width, [
+        ...waitDetails(cause, identify, width, [
           `Tasks waited for the CPU ${wholePercent(v.some)} of the time ${period}.`,
         ]),
         next: "Open Agents and sort by CPU to find the lane to pause.",
@@ -745,7 +754,7 @@ function copy(
         title:
           units > 1
             ? `${units} services used at least ${wholePercent(v.threshold)} of a CPU core for an hour and may be stuck`
-            : `${unit} used ${wholePercent(v.hour)} of a CPU core for an hour and may be stuck`,
+            : `${consumer} used ${wholePercent(v.hour)} of a CPU core for an hour and may be stuck`,
         ways: [
           `${consumer} averaged ${wholePercent(v.hour)} of one core over the last hour, at or above the threshold of ${wholePercent(v.threshold)}. A service stuck in a loop looks like this.`,
         ],
@@ -915,11 +924,16 @@ export function attention(
 ): Attention[] {
   const basePath = o.basePath ?? (process.env.PATH ?? "").split(":");
   const width = o.width ?? defaultDetailWidth;
-  return causes(s, c, o).map((cause) => {
+  const cards = causes(s, c, o);
+  if (!cards.length) return [];
+  const byPid = new Map(s.procs.map((proc) => [proc.pid, proc]));
+  const identify: IdentifyWorker = (worker) => workerName(worker, byPid);
+  return cards.map((cause) => {
     const { word, headline, ways, keep, ...card } = copy(
       cause,
       s,
       c,
+      identify,
       basePath,
       width,
     );

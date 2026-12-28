@@ -232,13 +232,24 @@ export function laneText(lane: { name: string; mainPid: number }): string {
   return lane.mainPid ? `${lane.name} PID ${lane.mainPid}` : lane.name;
 }
 
-/** The work a warning names, independent of the account and lane label. */
-export function workerName(worker: Lane | Proc) {
-  const folder = basename(worker.cwd ?? "");
+/** A launcher can lead a scope while its only agent works on another item. */
+export function workerName(
+  worker: Lane | Proc,
+  byPid: ReadonlyMap<number, Proc>,
+) {
+  let source = worker;
+  if ("pids" in worker) {
+    const agents = worker.pids
+      .map((pid) => byPid.get(pid))
+      .filter((proc) => proc?.tool);
+    const [agent] = agents;
+    if (agents.length === 1 && agent) source = agent;
+  }
+  const mainPid = "pid" in source ? source.pid : source.mainPid;
+  const folder = basename(source.cwd ?? "");
   const item = /\b[a-z][a-z0-9]*-\d+\b/i;
-  const id = worker.branch?.match(item)?.[0] ?? folder.match(item)?.[0];
-  if (id) return { name: id.toUpperCase(), place: "on" };
-  if (folder) return { name: folder, place: "in" };
-  const pid = "pid" in worker ? worker.pid : worker.mainPid;
-  return { name: pid ? String(pid) : "", place: "" };
+  const id = source.branch?.match(item)?.[0] ?? folder.match(item)?.[0];
+  if (id) return { name: id.toUpperCase(), place: "on", mainPid };
+  if (folder) return { name: folder, place: "in", mainPid };
+  return { name: mainPid ? String(mainPid) : "", place: "", mainPid };
 }
