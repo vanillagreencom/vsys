@@ -159,7 +159,7 @@ DEV_VALIDATE_CI_CONTEXT = "CI"
 # A test file stays off the list: it is judged with the code it tests, as
 # the shipped list queues a test harness's shared library and not the tests
 # it runs. Use a glob where a category is a whole directory or file family.
-HARNESS_CI_QUEUE_PATHS = "scripts/ci.py scripts/package_file_list_check.py scripts/refusal.py scripts/build.ts scripts/sample-check.ts scripts/bench-*.ts scripts/percentile.ts package.json bun.lock .bun-version biome.json tsconfig.json bunfig.toml src/test/* warden/agent_warden_testlib.py .agents/skills/bot-instructions/scripts/* kendex.toml kendex.settings.toml"
+HARNESS_CI_QUEUE_PATHS = "scripts/ci.py scripts/package_file_list_check.py scripts/refusal.py scripts/build.ts scripts/sample-check.ts scripts/bench-*.ts scripts/percentile.ts package.json bun.lock .bun-version biome.json tsconfig.json bunfig.toml src/test/* warden/agent_warden_testlib.py .agents/skills/github-repository-settings/scripts/* kendex.toml kendex.settings.toml"
 
 # Test files outside the built-in test rule, counted as test lines rather
 # than production by the branch size and change-class measurements: the
