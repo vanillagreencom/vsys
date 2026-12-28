@@ -656,8 +656,11 @@ function copy(
       };
     }
     case "memory-cap": {
-      const workers = cause.lanes.map(identify);
-      const [firstWorker] = workers;
+      const workers = cause.lanes.map((lane) => ({
+        lane,
+        worker: identify(lane),
+      }));
+      const firstWorker = workers[0]?.worker;
       const cap = firstLane?.memoryMax;
       const limit =
         cap == null
@@ -671,7 +674,11 @@ function copy(
         namesWorkers: true,
         ways: ["The limit can stop work before it finishes."],
         keep: laneSentence(
-          workers.map((worker) => workerText(worker)),
+          workers.map(({ lane, worker }) =>
+            worker.name || worker.mainPid
+              ? workerText(worker)
+              : safe(laneText(lane)),
+          ),
           width,
           `${p(n, "Worker", "Workers")}: `,
         ),

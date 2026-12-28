@@ -1756,7 +1756,7 @@ test("an open card breaks its detail into paragraphs, one per idea", async () =>
         true,
       ]);
       expect(drawn[0]).toBe("The limit can stop work before it finishes.");
-      expect(drawn[2]).toBe("Worker: lane-a PID 40.");
+      expect(drawn[2]).toBe("Worker: repo PID 40.");
       // The breaks are rows of the same budget, so a card that spends two of
       // them is still inside it.
       expect(next - card - 1).toBeLessThanOrEqual(6);

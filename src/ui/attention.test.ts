@@ -431,6 +431,26 @@ test("the cap card reports the effective limit and names the folder", () => {
   );
 });
 
+test("the cap card distinguishes scopes without readable worker identities", () => {
+  const s = emptySnapshot();
+  s.lanes = ["alpha", "beta"].map((name) =>
+    laneSnapshot({
+      id: `agents.slice/${name}.scope`,
+      name,
+      cwd: "",
+      branch: "",
+      mainPid: 0,
+      pids: [],
+      dangerous: true,
+    }),
+  );
+  const card = present(
+    attention(s, defaults()).find((item) => item.id === "memory-cap"),
+    "the memory-cap card",
+  );
+  expect(said(card)).toEndWith("Workers: alpha, beta.");
+});
+
 test("a disk writer only gets a wait line when its own wait crossed", () => {
   const s = everyCauseSnapshot(defaults());
   const writer = present(
