@@ -84,7 +84,7 @@ ORCH_OVERSEER_LANES = "8"
 # harness. Standard class at medium effort follows the owner's 2026-10-24
 # overseer policy; this override stands only while the kendex default
 # still names high effort.
-AGENT_RUNTIME_CONTROLLER_PREFERENCE = "claude:standard:medium,copilot:claude-opus-5.5:medium,codex:gpt-6.2-sol:medium"
+AGENT_RUNTIME_CONTROLLER_PREFERENCE = "claude:standard:medium,copilot:opus:medium,codex:standard:medium"
 ORCH_HANDOFF_HEADROOM_PCT = "3"
 AGENT_RUNTIME_CODEX_CREDIT_FLOOR = "0"
 # The account folders a launch may pick among, relative to the home folder:
@@ -115,9 +115,9 @@ SECOND_OPINION_PI_COPILOT_GPT_INLINE_DIFF = "1"
 SECOND_OPINION_PI_COPILOT_GPT_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness pi --native-model github-copilot/gpt-6.1-sol --max-pct 100"
 
 # VSYS-ORCH-03 routes the codex entry through this command, with GH_TOKEN removed.
-SECOND_OPINION_CODEX_CMD = "env -u GH_TOKEN codex exec --disable hooks -m gpt-6.2-sol -s read-only -c model_reasoning_effort=xhigh --ephemeral"
+SECOND_OPINION_CODEX_CMD = "env -u GH_TOKEN codex exec --disable hooks -m codex:standard -s read-only -c model_reasoning_effort=xhigh --ephemeral"
 # The custom Codex command needs the account judge to enforce the binding limit on the allowed accounts.
-SECOND_OPINION_CODEX_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness codex --native-model gpt-6.2-sol --binding-floor --max-pct 100"
+SECOND_OPINION_CODEX_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness codex --native-model codex:standard --binding-floor --max-pct 100"
 
 # Keep the prompt scoped to vsys's agent and Copilot rules. The default also loads code-review.md.
 SECOND_OPINION_REVIEW_INSTRUCTIONS = "AGENTS.md .github/instructions/*.instructions.md .github/copilot-instructions.md"
@@ -159,7 +159,7 @@ DEV_VALIDATE_CI_CONTEXT = "CI"
 # A test file stays off the list: it is judged with the code it tests, as
 # the shipped list queues a test harness's shared library and not the tests
 # it runs. Use a glob where a category is a whole directory or file family.
-HARNESS_CI_QUEUE_PATHS = "scripts/ci.py scripts/package_file_list_check.py scripts/refusal.py scripts/build.ts scripts/sample-check.ts scripts/bench-*.ts scripts/percentile.ts package.json bun.lock .bun-version biome.json tsconfig.json bunfig.toml src/test/* warden/agent_warden_testlib.py .agents/skills/bot-instructions/scripts/* kendex.toml kendex.settings.toml"
+HARNESS_CI_QUEUE_PATHS = "scripts/ci.py scripts/package_file_list_check.py scripts/refusal.py scripts/build.ts scripts/sample-check.ts scripts/bench-*.ts scripts/percentile.ts package.json bun.lock .bun-version biome.json tsconfig.json bunfig.toml src/test/* warden/agent_warden_testlib.py .agents/skills/github-repository-settings/scripts/* kendex.toml kendex.settings.toml"
 
 # Test files outside the built-in test rule, counted as test lines rather
 # than production by the branch size and change-class measurements: the
