@@ -30,7 +30,7 @@ import { type Level, processesUnread } from "../model/verdict";
 import type { History } from "../store/history";
 import type { ReadEngineDetail } from "./agent";
 import { Agents } from "./agents";
-import { attention, type Target, verdictItem } from "./attention";
+import { attention, concernCount, type Target, verdictItem } from "./attention";
 import { Builds } from "./builds-screen";
 import {
   Confirm,
@@ -46,6 +46,7 @@ import {
   views,
 } from "./chrome";
 import { type Output, osc52 } from "./clipboard";
+import { count } from "./format";
 import { Home, homeTarget, recentChanges } from "./home";
 import { type KeyHandler, KeyProvider } from "./keys";
 import { errorText } from "./refusals";
@@ -666,7 +667,7 @@ export function App({
   const lead = verdictItem(issues);
   const unread = new Set(snapshot.errors.map((e) => e.source)).size;
   const status = lead
-    ? `${issues.length} ${issues.length === 1 ? "concern" : "concerns"}`
+    ? count(concernCount(issues), "concern")
     : (history.retentionWarning ??
       (unread
         ? `${unread} ${unread === 1 ? "source" : "sources"} unreadable`

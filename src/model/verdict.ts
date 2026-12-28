@@ -4,11 +4,12 @@ import type { Config } from "../config/config";
 import { damageCounts, integrities } from "./integrity";
 import {
   coveringGroup,
+  escaped,
   inSlice,
-  lanePressure,
   sliceCompared,
   standIn,
   standInLane,
+  worstPressure,
 } from "./lanes";
 import { laneText, unitLabel } from "./naming";
 import type {
@@ -180,16 +181,8 @@ export interface Meter {
   holder?: Consumer;
   values: Record<string, number | null>;
 }
-export type Kind = "cpu" | "memory" | "io";
-/** The resource a lane stalls on most, so one card can own that lane. */
-export function worstKind(l: Lane): Kind | null {
-  const r: [Kind, number | null][] = [
-    ["cpu", l.pressure],
-    ["memory", l.memoryPressure],
-    ["io", l.ioPressure],
-  ];
-  const best = r.filter(([, v]) => v !== null);
-  return best.sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0]?.[0] ?? null;
+export function escapedAgent(p: Proc, s: Snapshot, c: Config): boolean {
+  return p.age >= c.pressureHoldSeconds && escaped(p, c, s.capabilities);
 }
 function covers(group: Group, path: string): boolean {
   return (
@@ -377,6 +370,43 @@ interface Judgment<T> {
   subject: T;
   judged: Judged;
 }
+/** A lane sharing a core can wait even when the machine has spare CPU. */
+function stallJudgment(lane: Lane, s: Snapshot, c: Config) {
+  const host = s.system.pressure.cpu?.some ?? null;
+  const spareCpu = host !== null && host <= c.pressureAmber;
+  const pressure = host === null || spareCpu ? null : lane.pressure;
+  const wait = worstPressure({ ...lane, pressure });
+  if (wait && wait.some > c.pressureAmber)
+    return {
+      subject: lane,
+      judged: "fired" as const,
+      wait,
+      suppressedCpu: false,
+    };
+  const unread =
+    lane.memoryPressure === null ||
+    lane.ioPressure === null ||
+    lane.pressure === null ||
+    (host === null && lane.pressure > c.pressureAmber);
+  const judged: Judged = unread ? "unjudged" : "absent";
+  const suppressedCpu =
+    spareCpu && lane.pressure !== null && lane.pressure > c.pressureAmber;
+  return { subject: lane, judged, wait: null, suppressedCpu };
+}
+/** A suppressed wait gets a null summary entry only in the absence of a stall. */
+export function suppressedCpuWait(s: Snapshot, c: Config): boolean {
+  let suppressed = false;
+  for (const lane of s.lanes) {
+    const result = stallJudgment(lane, s, c);
+    if (result.wait) return false;
+    if (result.suppressedCpu) suppressed = true;
+  }
+  return suppressed;
+}
+/** Only an eligible crossing can own a card or supply a Timeline value. */
+export function stallPressure(lane: Lane, s: Snapshot, c: Config) {
+  return stallJudgment(lane, s, c).wait;
+}
 /**
  * Working memory, the figure the warden judges by under
  * `docs/architecture/warden.md`: `memory.current` less the clean inactive file
@@ -485,7 +515,7 @@ interface Judgments {
   swap: number | null;
   writer: Group | undefined;
   host: Record<HostCause, Judged>;
-  stalls: Judgment<Lane>[];
+  stalls: ReturnType<typeof stallJudgment>[];
   "memory-high": Judgment<Group>[];
   "free-space": Judgment<Volume>[];
   scratch: Judgment<ScratchRoot>[];
@@ -514,15 +544,7 @@ function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
       "system-memory": judge([memory], (n) => n > c.pressureRed),
       "system-cpu": judge([cpu], (n) => n > c.pressureRed),
     },
-    // Each resource's pressure is read on its own, so one that failed leaves
-    // the stall unjudged unless another already crossed.
-    stalls: s.lanes.map((lane) => ({
-      subject: lane,
-      judged: judge(
-        [lane.pressure, lane.memoryPressure, lane.ioPressure],
-        (n) => n > c.pressureAmber,
-      ),
-    })),
+    stalls: s.lanes.map((lane) => stallJudgment(lane, s, c)),
     "memory-high": memoryHighJudgments(s, ladder),
     "free-space": s.storage.volumes.map((volume) => ({
       subject: volume,
@@ -617,23 +639,31 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
   const diskFired = j.host.disk === "fired";
   const cpuFired = j.host["system-cpu"] === "fired";
   const memoryFired = j.host["system-memory"] === "fired";
+  type Kind = "cpu" | "memory" | "io";
   const covered = new Set<Kind>();
   if (diskFired) covered.add("io");
   if (cpuFired) covered.add("cpu");
   if (memoryFired) covered.add("memory");
-  const stalling = where(j.stalls, "fired");
-  const owned = (kind: Kind) => stalling.filter((l) => worstKind(l) === kind);
-  const loose = stalling.filter((l) => {
-    const kind = worstKind(l);
-    return kind === null || !covered.has(kind);
+  const stalling = j.stalls.flatMap(({ subject, wait }) =>
+    wait ? [{ lane: subject, ...wait }] : [],
+  );
+  const owned = (kind: Kind) =>
+    stalling.filter((wait) => wait.resource === kind).map((wait) => wait.lane);
+  const loose = stalling.filter((wait) => !covered.has(wait.resource));
+  const outside = s.lanes.filter((lane) => {
+    if (!lane.unconfined) return false;
+    const members = s.procs.filter((p) => lane.pids.includes(p.pid));
+    // Older snapshots can retain a lane's escape and age without its members.
+    if (!members.length)
+      return lane.age !== null && lane.age >= c.pressureHoldSeconds;
+    return members.some((p) => escapedAgent(p, s, c));
   });
-  const escaped = s.lanes.filter((l) => l.unconfined);
-  const [firstEscaped] = escaped;
+  const [firstEscaped] = outside;
   if (firstEscaped)
     add("unconfined", "danger", {
-      lanes: escaped,
+      lanes: outside,
       consumer: firstEscaped,
-      values: { lanes: escaped.length },
+      values: { lanes: outside.length },
     });
   const readOnly = s.storage.volumes.filter((v) => v.readOnly);
   const [firstReadOnly] = readOnly;
@@ -766,10 +796,10 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
     });
   const [firstLoose] = loose;
   if (firstLoose) {
-    const worst = Math.max(...loose.map((l) => lanePressure(l) ?? 0));
+    const worst = Math.max(...loose.map((wait) => wait.some));
     add("stalls", worst > c.pressureRed ? "danger" : "warn", {
-      lanes: loose,
-      consumer: firstLoose,
+      lanes: loose.map((wait) => wait.lane),
+      consumer: firstLoose.lane,
       values: { lanes: loose.length, worst },
     });
   }
@@ -865,7 +895,12 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
     });
   // A real agent can run temporary stand-ins without making them installs.
   const unconfirmed = s.procs.filter((proc) => {
-    if (!proc.unconfirmedTool || standIn(proc, c)) return false;
+    if (
+      !proc.unconfirmedTool ||
+      proc.age < c.pressureHoldSeconds ||
+      standIn(proc, c)
+    )
+      return false;
     const lane = s.lanes.find((lane) => lane.pids.includes(proc.pid));
     return lane ? !standInLane(lane, s.procs, c) : true;
   });

@@ -1,5 +1,5 @@
 import type { Config } from "../config/config";
-import { escaped, lanePressure, standInLane } from "../model/lanes";
+import { escaped, standInLane } from "../model/lanes";
 import { laneText } from "../model/naming";
 import type { Lane, Proc, Snapshot } from "../model/types";
 import {
@@ -13,6 +13,7 @@ import {
   type Level,
   memoryHighJudgment,
   processesUnread,
+  stallPressure,
   unjudged,
 } from "../model/verdict";
 
@@ -118,7 +119,8 @@ function subjectValues(
     };
   if (cause.id === "stalls") {
     const lane = cause.lanes.find((l) => l.id === id);
-    return { ...cause.values, worst: lane ? lanePressure(lane) : null };
+    const wait = lane && stallPressure(lane, s, c);
+    return { ...cause.values, worst: wait?.some ?? null };
   }
   return { ...cause.values };
 }

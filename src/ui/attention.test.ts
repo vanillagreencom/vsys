@@ -85,21 +85,23 @@ test("the verdict is the worst cause, formatted with its numbers", () => {
   const s = everyCauseSnapshot(c);
   const items = attention(s, c, { basePath: base });
   expect(verdictLine(items, s)).toBe(
-    "Danger: 1 lane runs outside agents.slice: escaped PID 40",
+    "Danger: The worker in repo runs without its usual limits and can slow this computer",
   );
   const swapCard = items.find((item) => item.id === "desktop-swap");
-  expect(swapCard?.title).toBe("Desktop swapped out: 512.0 MiB in app.slice");
+  expect(swapCard?.title).toBe(
+    "The desktop may respond slowly: 512 MiB of it moved from memory to disk",
+  );
   expect(said(swapCard)).toBe(
-    "gnome holds 992 B. Agents hold 80.0 GiB of page cache, which the desktop cannot use.",
+    "gnome holds 992 B in swap. Agents hold 80.0 GiB in the file cache.",
   );
   // A card whose title names lanes names them again in its detail.
   const detail = (id: string) => said(items.find((item) => item.id === id));
-  expect(detail("memory-cap")).toEndWith(" Lane: capped PID 40.");
-  expect(detail("unconfined")).toEndWith(" Lane: escaped PID 40.");
+  expect(detail("memory-cap")).toEndWith(" Worker: capped PID 40.");
+  expect(detail("unconfined")).toEndWith(" Worker: escaped PID 40.");
   s.lanes = s.lanes.filter((l) => !l.unconfined);
   s.storage.volumes = [];
   expect(verdictLine(attention(s, c, { basePath: base }), s)).toBe(
-    "Slow: Disk I/O saturated: writer PID 40 writing 200.0 MiB/s",
+    "Slow: The disk is overloaded, so all work runs slower",
   );
   s.system.pressure.io = { some: 1, full: 0, total: 0 };
   expect(verdictLine(attention(s, c, { basePath: base }), s)).toBe(
@@ -202,7 +204,7 @@ test("a process whose agent name was not confirmed by install location gets a vi
   expect(card.next).toContain("agent-tools.json");
 });
 
-test("several unconfirmed processes share one card, and a repeated tool name is counted once", () => {
+test("the install note counts every process, including repeated tool names", () => {
   const c = defaults();
   const s = emptySnapshot();
   s.procs = [
@@ -236,13 +238,9 @@ test("several unconfirmed processes share one card, and a repeated tool name is 
   const items = attention(s, c, { basePath: base });
   expect(items.map((item) => item.id)).toEqual(["unconfirmed-tool"]);
   const card = present(items[0], "the unconfirmed-tool card");
-  // Three processes, two distinct tool names: the title's count and its name
-  // list disagree in length, and neither double-counts "pi". The plural verb
-  // follows the process count, not the deduped name count.
   expect(card.title).toBe(
-    "3 processes carry an unconfirmed agent name: pi, codex",
+    "vsys cannot verify the install locations of 3 processes",
   );
-  expect(card.title).not.toContain("pi, pi");
   // Every process is still named in the detail, each with its own path, so
   // the two "pi" processes are not collapsed into the dedup either.
   expect(said(card)).toContain("pi (pid 10): pi at /usr/bin/pi");
@@ -407,6 +405,48 @@ test("a mix of a named match and a scripted match gets both pieces of advice", (
   expect(card.next).toContain("/home/reader/scripts/codex.js (codex)");
 });
 
+test("the cap card reports the effective limit and names the folder", () => {
+  const s = emptySnapshot();
+  s.lanes = [
+    laneSnapshot({
+      name: ".6claude claude vgshell",
+      cwd: "/work/vgshell",
+      memoryMax: 4_000_000_000,
+      dangerous: true,
+    }),
+  ];
+  const card = present(
+    attention(s, {
+      ...defaults(),
+      units: "decimal",
+      memoryFloor: 8_000_000_000,
+    })[0],
+    "capped worker",
+  );
+  expect(card.title).toBe(
+    "The worker in vgshell may stop early: it may use only 4 GB of memory",
+  );
+  expect(card.next).toBe(
+    "Open Agents and check the memory limit for each worker.",
+  );
+});
+
+test("a disk writer only gets a wait line when its own wait crossed", () => {
+  const s = everyCauseSnapshot(defaults());
+  const writer = present(
+    s.lanes.find((lane) => lane.name === "writer"),
+    "writer",
+  );
+  writer.cwd = "/work/vgs-2935";
+  const card = present(
+    attention(s, defaults()).find((item) => item.id === "disk"),
+    "disk",
+  );
+  expect(said(card)).toContain(
+    "VGS-2935 PID 40 waited for the disk 40% of the time over the last 10 seconds.",
+  );
+});
+
 test("nine stalling lanes produce one card that names them", () => {
   const c = defaults();
   const s = emptySnapshot();
@@ -424,13 +464,12 @@ test("nine stalling lanes produce one card that names them", () => {
   expect(stalls).toHaveLength(1);
   const stall = present(stalls[0], "the stalls card");
   expect(stall.title).toBe(
-    "9 lanes are stalling on a resource: kendex PID 100, kendex PID 101, kendex PID 102, kendex PID 103 and 5 more",
+    "The workers in repo and 8 more run slower: they wait for the disk",
   );
-  // The title lists four; the detail under it names every lane.
-  const every = Array.from({ length: 9 }, (_, i) => `kendex PID ${100 + i}`);
-  expect(said(stall)).toBe(
-    `Highest stall share 40.0% of the recent window. Lanes: ${every.join(", ")}.`,
-  );
+  for (const lane of s.lanes)
+    expect(said(stall)).toContain(
+      `repo PID ${lane.mainPid} waited for the disk 40% of the time over the last 10 seconds.`,
+    );
   expect(stall.target?.kind).not.toBe("lane");
   const cause = causes(s, c).find((x) => x.id === "stalls");
   expect(cause?.consumer).toBe(present(s.lanes[0], "the first lane"));
@@ -470,7 +509,7 @@ test("unconfined lanes are one card that states the launcher conclusion", () => 
   );
   if (!card) throw new Error("Expected one unconfined card");
   expect(card.title).toBe(
-    "2 lanes run outside agents.slice: kendex hclaude PID 40, kendex 9claude PID 40",
+    "The workers in repo and 1 more run without their usual limits",
   );
   expect(said(card)).toContain("shadowed");
   expect(said(card)).toContain("/home/user/.shadow/bin");
@@ -535,7 +574,7 @@ test("the unconfined card names a launcher only where a slice and markers exist"
   }
 });
 
-test("a saturated disk card names the lane, its linkers and a read command", () => {
+test("a saturated disk card names the writer, the waiting worker and a read command", () => {
   const c = defaults();
   const s = emptySnapshot();
   s.system.pressure.io = { some: 70, full: 41, total: 0 };
@@ -558,11 +597,9 @@ test("a saturated disk card names the lane, its linkers and a read command", () 
     (item) => item.id === "disk",
   );
   if (!card) throw new Error("Expected a disk card");
-  expect(card.title).toBe(
-    "Disk I/O saturated: lane-510341 PID 40 writing 200.0 MiB/s",
-  );
+  expect(card.title).toBe("The disk is overloaded, so all work runs slower");
   expect(said(card)).toBe(
-    "Tasks stalled on storage 70.0% of the recent window, 41.0% of it with nothing else to run, with 2 linkers running in that lane. Waiting on storage: lane-510341 PID 40, waiter PID 40.",
+    "Tasks waited for the disk 70% of the time over the last 10 seconds. lane-510341 PID 40 wrote 200.0 MiB/s. repo PID 40 waited for the disk 30% of the time over the last 10 seconds.",
   );
   expect(card.command).toBe(`cat ${c.cgroupRoot}/a/510341.scope/io.stat`);
   expect(card.danger).toBe(true);
@@ -572,7 +609,7 @@ test("a saturated disk card names the lane, its linkers and a read command", () 
   ]);
   expect(card.target).toEqual({ kind: "lane", id: "a/510341.scope" });
   expect(card.view).toBe("Agents");
-  expect(card.next).toContain("build job count for that lane");
+  expect(card.next).toContain("number of build jobs for repo PID 40");
   // A desktop scope that is not a lane sends the reader to Resources instead.
   present(s.groups[0], "the writer scope").path = "app.slice/gnome.scope";
   const scope = present(
@@ -581,7 +618,7 @@ test("a saturated disk card names the lane, its linkers and a read command", () 
   );
   expect(scope.view).toBe("Resources");
   expect(scope.target?.kind).not.toBe("lane");
-  expect(scope.next).toContain("what is writing in that scope");
+  expect(scope.next).toContain("what is writing to disk");
 });
 
 test("counted nouns in the meters and the cards are singular at one", () => {
@@ -898,7 +935,7 @@ test("the memory-reclaim card carries the scope its own text names", () => {
   expect(said(memory)).not.toContain(".scope");
 });
 
-test("the desktop-swap card drops the agents.slice command and step where no agent slice exists", () => {
+test("the desktop-swap card offers the read command only with a slice", () => {
   const c = defaults();
   const s = everyCauseSnapshot(c);
   const swapCard = () =>
@@ -910,34 +947,16 @@ test("the desktop-swap card drops the agents.slice command and step where no age
   expect(present?.command).toBe(
     `cat ${c.cgroupRoot}/${c.agentSlice}/memory.stat`,
   );
-  expect(present?.next).toBe(
-    "Reduce concurrent build work, or cap the agent slice memory so the desktop keeps its pages.",
-  );
-  // With no slice, the command is gone and the step names the agent lanes
-  // holding the swap instead of the nonexistent slice.
+  expect(present?.next).toBe("Run fewer builds at once.");
+  // The action applies even when the agent slice is absent.
   s.capabilities = s.capabilities.map((cap) =>
     cap.id === "agent-slice"
       ? { ...cap, available: false, failure: "absent" as const }
       : cap,
   );
-  // A memory-capped group can produce a lane with no tool at all (a bare
-  // scope, not an agent). The step names agent lanes only, so this one
-  // must not appear alongside them.
-  s.lanes = [
-    ...s.lanes,
-    laneSnapshot({ id: "bare.scope", name: "idle", tool: "", pids: [99] }),
-  ];
   const absent = swapCard();
   expect(absent?.command).toBeUndefined();
-  expect(absent?.next).toBe(
-    "Reduce concurrent build work, or check escaped PID 40, capped PID 40, writer PID 40 for the memory holding the desktop's pages.",
-  );
-  expect(absent?.next).not.toContain("idle");
-  // No lane left to name falls back to a step naming no slice at all.
-  s.lanes = [];
-  expect(swapCard()?.next).toBe(
-    "Reduce concurrent build work so the desktop keeps its pages.",
-  );
+  expect(absent?.next).toBe("Run fewer builds at once.");
 });
 
 const escapedFleet = (lanes: number, perLane = 1) =>
@@ -959,7 +978,7 @@ test("the unconfined card writes one sentence per conclusion, not per process", 
   // The title counts lanes and the sentences count processes, so the sentence
   // naming the lanes states both counts and reconciles them.
   expect(said(card)).toEndWith(
-    "12 processes in 2 lanes: kendex agent-0 PID 1000, kendex agent-1 PID 1006.",
+    "12 processes in 2 workers: kendex agent-0 PID 1000, kendex agent-1 PID 1006.",
   );
   // One process per lane is the boundary: the counts agree, so the sentence
   // states the lanes alone.
@@ -967,7 +986,7 @@ test("the unconfined card writes one sentence per conclusion, not per process", 
     (item) => item.id === "unconfined",
   );
   expect(said(even)).toEndWith(
-    "Lanes: kendex agent-0 PID 1000, kendex agent-1 PID 1001.",
+    "Workers: kendex agent-0 PID 1000, kendex agent-1 PID 1001.",
   );
 });
 
@@ -1033,7 +1052,7 @@ test("a card's description holds the rows the screen gives it", () => {
     20,
   ).join(" ");
   expect(narrow).toEndWith("…");
-  expect(narrow).toContain("Tasks stalled on storage");
+  expect(narrow).toContain("Tasks waited for the disk");
   // A lane whose name alone overruns the rows the sentence has: the name is
   // cut with its mark, and both counts the card promises are whole, because
   // the names are on the screen Enter opens and the counts are only here.
@@ -1045,7 +1064,7 @@ test("a card's description holds the rows the screen gives it", () => {
   );
   expect(fitted(tight, 20)).toEqual([
     "2 groups of processes: 2 bare.",
-    "Lanes: kendex vsys/is… and 1 more.",
+    "Workers: kendex vsys/is… and 1 more.",
   ]);
   // The rung between every idea apart and everything in one: the conclusions
   // join into one paragraph and the sentence naming the lanes stays a
@@ -1060,7 +1079,7 @@ test("a card's description holds the rows the screen gives it", () => {
     ),
   ).toEqual([
     "Launched bare: none of RUST_TEST_THREADS, CARGO_BUILD_JOBS is set on 60 processes in the scope tmux-spawn-0.scope. Launched bare: none of RUST_TEST_THREADS, CARGO_BUILD_JOBS is set on 60 processes in the scope tmux-spawn-1.scope.",
-    "120 processes in 30 lanes: kendex agent-0 PID 1000 and 29 more.",
+    "120 processes in 30 workers: kendex agent-0 PID 1000 and 29 more.",
   ]);
   // Every cause the ladder can report was measured, read from the ladder's
   // own table rather than a list kept here: a cause added without a fixture
@@ -1126,16 +1145,16 @@ test("a card short of room gives up the chain, then a conclusion, and counts bot
     fitted(
       attention(escapedSnapshot({ lanes: 2, scopes: 2 }), c, {
         basePath: base,
-        width: 44,
+        width: 45,
       }).find((item) => item.id === "unconfined"),
-      44,
+      45,
     ).join(" "),
   ).toContain("And 1 more group of processes not written here.");
   // At the floor a panel can be, one whole conclusion and the count of what
   // went do not fit in the rows beside the lane sentence, so the card counts
   // every conclusion instead. Nothing it shows there is cut.
   expect(detail(20)).toBe(
-    "12 groups of processes: 12 bare. Lanes: kendex agent-… and 11 more.",
+    "12 groups of processes: 12 bare. Workers: kendex agent-… and 11 more.",
   );
   // Each kind is counted under the name the sentences give it.
   expect(
@@ -1164,7 +1183,7 @@ test("a card cut to the bone still says one thing and names the lanes", () => {
   // card says is what leaves both of them on the screen.
   expect(cut).toHaveLength(1);
   expect(cut[0]).toStartWith("2 groups of");
-  expect(cut[0]).toContain("Lanes: kendex agent-0 PID 1000");
+  expect(cut[0]).toContain("Workers: kendex agent-0 PID 1000");
 });
 
 test("the lane sentence stops rather than growing with the machine", () => {
@@ -1175,16 +1194,16 @@ test("the lane sentence stops rather than growing with the machine", () => {
   );
   if (!card) throw new Error("Expected one unconfined card");
   // It stops at the lanes it has room for and says how many it did not name.
-  const lanes = said(card).slice(said(card).lastIndexOf("Lanes: "));
+  const lanes = said(card).slice(said(card).lastIndexOf("Workers: "));
   expect(lanes).toBe(
-    "Lanes: kendex agent-0 PID 1000, kendex agent-1 PID 1001, " +
+    "Workers: kendex agent-0 PID 1000, kendex agent-1 PID 1001, " +
       "kendex agent-2 PID 1002 and 54 more.",
   );
   // A wider panel is more room for the same sentence, not more sentences.
   const wide = attention(s, c, { basePath: base, width: 160 }).find(
     (item) => item.id === "unconfined",
   );
-  const wider = said(wide).slice(said(wide).lastIndexOf("Lanes: "));
+  const wider = said(wide).slice(said(wide).lastIndexOf("Workers: "));
   expect(wrapLines(wider, 160)).toHaveLength(2);
   expect(wider.split(", ").length).toBeGreaterThan(lanes.split(", ").length);
   // A panel too narrow for four names names fewer and still counts the rest,
@@ -1193,7 +1212,7 @@ test("the lane sentence stops rather than growing with the machine", () => {
     basePath: base,
     width: 24,
   }).find((item) => item.id === "unconfined");
-  expect(said(four)).toEndWith("Lanes: kendex agent-0 PID 1000 and 3 more.");
+  expect(said(four)).toEndWith("Workers: kendex agent-0 PID 1000 and 3 more.");
   // One lane has no second name to count, so a name too long for the rows it
   // has is written whole and cut by the budget, never counted as 0 more.
   const alone = escapedSnapshot({ lanes: 1 });
@@ -1206,7 +1225,7 @@ test("the lane sentence stops rather than growing with the machine", () => {
   // The name is cut to the rows the sentence has, marked where it stopped.
   expect(fitted(single, 24)).toEqual([
     "1 group of processes: 1 bare.",
-    "Lane: kendex vsys/issue-1234 kendex…",
+    "Worker: kendex vsys/issue-1234 kendex…",
   ]);
 });
 
@@ -2167,32 +2186,32 @@ test.each([
     name: "vsys's own threshold counts the groups and names them under the title",
     warden: [] as number[],
     groups: 3,
-    title: "3 groups are near the memory threshold",
-    way: "Memory reclaim can slow every task in these groups.",
+    title: "Agents are close to their memory limit, so work may slow down",
+    way: "Work may slow down as memory runs low.",
     keep: "Groups: lane-1 PID 1, lane-2 PID 2, lane-3 PID 3.",
   },
   {
     name: "one lane the warden warns for takes the warden's term",
     warden: [1],
     groups: 1,
-    title: "1 group is near its memory limit",
-    way: "The agent warden gave this warning. Memory reclaim can slow every task in this group.",
+    title: "Agents are close to their memory limit, so work may slow down",
+    way: "The agent warden gave this warning. Work may slow down as memory runs low.",
     keep: "Group: lane-1 PID 1.",
   },
   {
     name: "two lanes the warden warns for read in the plural",
     warden: [1, 2],
     groups: 2,
-    title: "2 groups are near their memory limits",
-    way: "The agent warden gave this warning. Memory reclaim can slow every task in these groups.",
+    title: "Agents are close to their memory limit, so work may slow down",
+    way: "The agent warden gave this warning. Work may slow down as memory runs low.",
     keep: "Groups: lane-1 PID 1, lane-2 PID 2.",
   },
   {
     name: "a mixed card names each lane once, by who warned for it",
     warden: [1],
     groups: 2,
-    title: "2 groups are near the memory threshold",
-    way: "The agent warden warns lane-1 PID 1 is near its memory limit. Memory reclaim can slow every task in these groups.",
+    title: "Agents are close to their memory limit, so work may slow down",
+    way: "The agent warden warns lane-1 PID 1 is near its memory limit. Work may slow down as memory runs low.",
     keep: "Near the memory threshold: lane-2 PID 2.",
   },
 ])("memory-high card: $name", ({ warden, groups, title, way, keep }) => {

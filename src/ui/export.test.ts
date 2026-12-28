@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { defaults } from "../config/config";
-import { laneText } from "../model/naming";
-import { causeOrder, causes } from "../model/verdict";
+import { causeOrder } from "../model/verdict";
 import {
   emptySnapshot,
   everyCauseSnapshot,
@@ -185,84 +184,108 @@ test("each raised cause carries its card's title and the processes it names", ()
   };
   // The second lane leads no process, so the summary lists none for it.
   quiet.lanes = [
-    laneSnapshot({ pressure: c.pressureRed + 1 }),
+    laneSnapshot({ ioPressure: c.pressureRed + 1 }),
     laneSnapshot({
       id: "agents.slice/b.scope",
       name: "lane-b",
       mainPid: 0,
-      pressure: c.pressureRed + 1,
+      ioPressure: c.pressureRed + 1,
     }),
   ];
-  // Each lane a cause names is listed by its main process.
+  // Only the flyout titles that omit workers need a second line.
   const lanePids: Record<string, string[]> = {
-    unconfined: ["escaped"],
-    "memory-cap": ["capped"],
     disk: ["writer"],
     "system-cpu": ["escaped"],
-    stalls: ["lane-a"],
   };
   const seen = new Set<string>();
-  // The causes whose Home card names a lane with its process id.
-  const named = new Set<string>();
   for (const s of [everyCauseSnapshot(c), quiet]) {
+    for (const lane of s.lanes) {
+      lane.name = `.6claude claude ${lane.name}`;
+      lane.branch = "vgs-2935";
+    }
     const cards = attention(s, c);
-    const raised = causes(s, c);
     for (const entry of summarySnapshot(s, c).verdict) {
-      if (entry.level === null) continue;
       seen.add(entry.cause);
+      if (entry.cause === "unconfirmed-tool") {
+        expect(entry).toEqual({
+          cause: "unconfirmed-tool",
+          level: null,
+          subject: null,
+        });
+        continue;
+      }
+      if (entry.level === null)
+        throw new Error(`Missing level for ${entry.cause}`);
       const card = present(
         cards.find((item) => item.id === entry.cause),
         `the ${entry.cause} card`,
       );
-      const cause = present(
-        raised.find((item) => item.id === entry.cause),
-        `the ${entry.cause} cause`,
+      expect(entry.title).toBe(card.title);
+      expect(entry.title).not.toMatch(/claude|\.scope|\.slice|PID \d/);
+      if (["unconfined", "memory-cap", "stalls"].includes(entry.cause))
+        expect(entry.title).toContain("VGS-2935");
+      expect(entry.open).toEqual([]);
+      expect(entry.processes).toEqual(
+        (lanePids[entry.cause] ?? []).map((name) => ({
+          pid: 40,
+          name: `.6claude claude ${name}`,
+        })),
       );
-      // The card's own words, with each lane it names by its name alone.
-      const lanes =
-        typeof cause.consumer === "string"
-          ? cause.lanes
-          : [...cause.lanes, cause.consumer];
-      const title = lanes.reduce(
-        (text, lane) => text.replaceAll(laneText(lane), lane.name),
-        card.title,
-      );
-      if (title !== card.title) named.add(entry.cause);
-      expect({ cause: entry.cause, title: entry.title }).toEqual({
-        cause: entry.cause,
-        title,
-      });
-      expect({ cause: entry.cause, title: entry.title }).not.toEqual({
-        cause: entry.cause,
-        title: expect.stringMatching(/PID \d/),
-      });
-      expect({ cause: entry.cause, open: entry.open }).toEqual({
-        cause: entry.cause,
-        open: [],
-      });
-      // Only an unconfirmed tool names processes of its own in `procs`.
-      expect({ cause: entry.cause, processes: entry.processes }).toEqual({
-        cause: entry.cause,
-        processes:
-          entry.cause === "unconfirmed-tool"
-            ? [{ pid: 2, name: "pi" }]
-            : (lanePids[entry.cause] ?? []).map((name) => ({ pid: 40, name })),
-      });
     }
   }
   expect([...seen].sort()).toEqual(Object.keys(causeOrder).sort());
-  // The fixture reaches every card that lists lanes, so the rows above
-  // compare a card that carries a process id with a summary that does not.
-  expect([...named]).toEqual(
-    expect.arrayContaining([
-      "disk",
-      "memory-cap",
-      "stalls",
-      "system-cpu",
-      "unconfined",
-    ]),
-  );
 });
+
+test.each([
+  ["cpu", { pressure: 34.6 }, "the CPU", 0],
+  ["memory", { memoryPressure: 34.6 }, "memory", 99.99],
+  ["io", { ioPressure: 34.6 }, "the disk", null],
+  ["memory", { memoryPressure: 100 }, "memory", 100],
+] as const)(
+  "the flyout and Home name the worker waiting for %s (%o)",
+  (kind, reading, resource, full) => {
+    const c = defaults();
+    const s = emptySnapshot();
+    s.system.pressure.cpu = { some: 15, full: 0, total: 0 };
+    const lane = laneSnapshot({
+      name: ".6claude claude vgs-2935",
+      cwd: "/work/vgs-2935",
+      ...reading,
+    });
+    s.lanes = [lane];
+    s.groups = [
+      groupSnapshot({
+        path: lane.cgroup,
+        pressure: {
+          [kind]: { some: full === 100 ? 100 : 34.6, full, total: 0 },
+        },
+      }),
+    ];
+    const title =
+      full === 100
+        ? "The worker on VGS-2935 is stopped: it waits for memory"
+        : `The worker on VGS-2935 runs slower: it waits for ${resource} 35% of the time`;
+    expect(summarySnapshot(s, c).verdict).toContainEqual({
+      cause: "stalls",
+      subject: lane.id,
+      title,
+      processes: [],
+      open: [],
+      level: "danger",
+    });
+    const card = present(
+      attention(s, c).find((item) => item.id === "stalls"),
+      "waiting worker",
+    );
+    expect(card.title).toBe(title);
+    expect(card.ways[0]).toEqual([
+      `VGS-2935 PID 40 waited for ${resource} ${full === 100 ? 100 : 35}% of the time over the last 10 seconds.`,
+    ]);
+    expect(card.next).toBe(
+      `Open Agents and check what else is using ${resource}.`,
+    );
+  },
+);
 
 test("a memory-high summary title names no group and lists each lane's main process", () => {
   const c = defaults();
@@ -304,7 +327,7 @@ test("a memory-high summary title names no group and lists each lane's main proc
     (item) => item.cause === "memory-high",
   );
   expect(entry).toMatchObject({
-    title: "3 groups are near the memory threshold",
+    title: "Agents are close to their memory limit, so work may slow down",
     processes: [
       { pid: 2853033, name: "lane-a" },
       { pid: 2853100, name: "lane-b" },

@@ -716,6 +716,7 @@ function run(
   let closes = 0;
   for (let i = 0; i < samples; i++) {
     const s = emptySnapshot(1000 + i * held.refreshMs);
+    hostCpu(s, held.pressureAmber + 1);
     s.lanes = [laneSnapshot({ pressure: pressure(i) })];
     for (const e of log.advance(s, held)) {
       if (e.kind === "alert-open") opens++;
@@ -849,6 +850,7 @@ test("a cause turning from a warning to danger is a new verdict", () => {
   const log = new EventLog();
   const stalling = (time: number, pressure: number): Snapshot => {
     const s = emptySnapshot(time);
+    hostCpu(s, held.pressureAmber + 1);
     s.lanes = [laneSnapshot({ name: "busy", pressure })];
     return s;
   };
@@ -898,13 +900,17 @@ test("each stalling lane reports its own stall share", () => {
   const log = started();
   const stalling = emptySnapshot(2000);
   stalling.lanes = [
-    laneSnapshot({ id: "a.scope", name: "lane-a", pressure: 12 }),
-    laneSnapshot({ id: "b.scope", name: "lane-b", pressure: 40 }),
+    laneSnapshot({ id: "a.scope", pressure: 29.11, memoryPressure: 12 }),
+    laneSnapshot({ id: "b.scope", pressure: 34, ioPressure: 27 }),
+    laneSnapshot({ id: "c.scope", pressure: 34 }),
   ];
   const opened = log
     .advance(stalling, c)
     .filter((e) => e.kind === "alert-open" && e.cause === "stalls");
-  expect(opened.map((e) => e.values.worst)).toEqual([12, 40]);
+  expect(opened.map((e) => [e.subjectId, e.values.worst])).toEqual([
+    ["a.scope", 12],
+    ["b.scope", 27],
+  ]);
 });
 test("two lanes sharing a display name keep separate identities", () => {
   const log = started();
@@ -1344,9 +1350,11 @@ test("an open alert stays open while its input cannot be read", () => {
       cause: "stalls",
       subjectId: "agents.slice/l.scope",
       firing: (s) => {
+        hostCpu(s, held.pressureAmber + 1);
         s.lanes = [lane(0, { pressure: held.pressureRed + 1 })];
       },
       unread: (s) => {
+        hostCpu(s, held.pressureAmber + 1);
         s.lanes = [lane(0, { pressure: null })];
       },
       quiet: (s) => {

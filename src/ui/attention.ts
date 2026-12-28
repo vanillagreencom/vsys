@@ -2,32 +2,23 @@ import { agentToolsPath } from "../config/agent-tools";
 import type { Config } from "../config/config";
 import { sliceCompared } from "../model/lanes";
 import { launcherCopy, launcherKnown, launcherTally } from "../model/launcher";
-import { laneText, programName } from "../model/naming";
+import { laneText, programName, workerName } from "../model/naming";
 import { shellLine } from "../model/shell";
 import type { CapabilityId, Lane, Snapshot } from "../model/types";
 import {
-  agentLanes,
   type Cause,
   causes,
   consumerName,
   consumerText,
+  escapedAgent,
   type Ladder,
-  type LaneName,
   type Level,
   type Meter,
   memoryHighJudgment,
+  stallPressure,
 } from "../model/verdict";
 import { capLines, fit, textWidth, wrapLines } from "./columns";
-import {
-  age,
-  amount,
-  bytes,
-  count,
-  gap,
-  plural as p,
-  percent,
-  share,
-} from "./format";
+import { age, amount, bytes, count, gap, plural as p, share } from "./format";
 import { possibleSentence } from "./integrity";
 import { capabilityReason } from "./settings";
 
@@ -58,6 +49,10 @@ export interface Attention {
   /** The verdict line when this cause tops the ladder. */
   headline: string;
   title: string;
+  /** The flyout already has the workers in this title. */
+  namesWorkers?: boolean;
+  /** Informational cards stay visible without adding a concern. */
+  note?: boolean;
   /**
    * The ways this card can write its description, best first, each of them the
    * paragraphs that way draws, one per idea. The screen picks one against the
@@ -216,6 +211,49 @@ function laneSentence(names: string[], width: number, head: string): string {
   return named(room);
 }
 
+const wholePercent = (n: number | null | undefined) =>
+  n == null ? gap : `${Math.round(n)}%`;
+const resources = { cpu: "the CPU", memory: "memory", io: "the disk" };
+const period = "over the last 10 seconds";
+
+function workerText(lane: Lane): string {
+  const { name, place } = workerName(lane);
+  return laneText({ name: place ? name : "Worker", mainPid: lane.mainPid });
+}
+
+function workerTitle(lane: Lane, count: number, effect: string) {
+  const { name, place } = workerName(lane);
+  const more = count > 1 ? ` and ${count - 1} more` : "";
+  const who = [p(count, "worker", "workers"), place, name]
+    .filter(Boolean)
+    .join(" ");
+  const title = `The ${who}${more} ${effect}`;
+  if (textWidth(title) <= 80) return title;
+  const short = `${p(count, "Worker", "Workers")} ${name}${more}`.trim();
+  if (textWidth(`${short} ${effect}`) <= 80) return `${short} ${effect}`;
+  return fit(short, 80).trimEnd();
+}
+
+function waits(lanes: Lane[], s: Snapshot, c: Config) {
+  return lanes.flatMap((lane) => {
+    const wait = stallPressure(lane, s, c);
+    if (!wait) return [];
+    const resource = resources[wait.resource];
+    const full = s.groups.find((g) => g.path === lane.cgroup)?.pressure[
+      wait.resource
+    ]?.full;
+    return [
+      {
+        lane,
+        resource,
+        stopped: full === 100,
+        some: wait.some,
+        detail: `${workerText(lane)} waited for ${resource} ${wholePercent(wait.some)} of the time ${period}.`,
+      },
+    ];
+  });
+}
+
 /** Every word and every formatted number the Overview shows lives here. */
 function copy(
   cause: Cause,
@@ -223,15 +261,17 @@ function copy(
   c: Config,
   basePath: string[],
   width: number,
-  laneName: LaneName,
 ): Copy {
   const b = (n: number | null | undefined) => bytes(n, c);
   const v = cause.values;
   const n = cause.lanes.length;
-  const consumer = consumerText(cause.consumer, laneName);
-  const laneNames = cause.lanes.map(laneName);
-  const names = list(laneNames);
-  const every = laneSentence(laneNames, width, `${p(n, "Lane", "Lanes")}: `);
+  const consumer = consumerText(cause.consumer);
+  const laneNames = cause.lanes.map(laneText);
+  const every = laneSentence(
+    laneNames,
+    width,
+    `${p(n, "Worker", "Workers")}: `,
+  );
   const mounts = list(cause.paths);
   const [firstLane] = cause.lanes;
   const lane: Target | undefined =
@@ -251,7 +291,9 @@ function copy(
   switch (cause.id) {
     case "unconfined": {
       const escaped = s.procs.filter(
-        (x) => x.tool && cause.lanes.some((l) => l.pids.includes(x.pid)),
+        (x) =>
+          escapedAgent(x, s, c) &&
+          cause.lanes.some((l) => l.pids.includes(x.pid)),
       );
       // A card names a launcher only where one exists to have placed the
       // agent; anywhere else it states the limit that does not apply.
@@ -260,7 +302,7 @@ function copy(
         ? launcherCopy(escaped, s.procs, c, basePath)
         : [];
       const said = groups.map((g) => g.conclusion);
-      const processHead = `${escaped.length} processes in ${n} ${p(n, "lane", "lanes")}: `;
+      const processHead = `${escaped.length} processes in ${n} ${p(n, "worker", "workers")}: `;
       // What a narrow panel gives up, in order: the ancestor chains, then a
       // conclusion at a time from the last. The first conclusion and the lane
       // sentence are what the card exists to say. Every conclusion given up is
@@ -280,10 +322,21 @@ function copy(
       rungs.push([launcherTally(groups)]);
       return {
         word: "Danger",
-        title: `${n} ${p(n, "lane runs", "lanes run")} outside ${c.agentSlice}: ${names}`,
+        title: firstLane
+          ? workerTitle(
+              firstLane,
+              n,
+              p(
+                n,
+                "runs without its usual limits and can slow this computer",
+                "run without their usual limits",
+              ),
+            )
+          : "",
+        namesWorkers: true,
         ways: groups.length
           ? rungs
-          : [`${c.agentSlice} limits do not apply to these processes.`],
+          : ["The agent limits do not apply to these processes."],
         // The title counts lanes and the sentences above count processes, so
         // the sentence naming the lanes states both counts rather than leave
         // a reader to doubt either.
@@ -293,15 +346,17 @@ function copy(
             : every,
         next: launcher
           ? `Stop each process, then restart it through the agent launcher.`
-          : `Stop each process and start it again inside ${c.agentSlice}.`,
-        command: shellLine([
-          "systemd-run",
-          "--user",
-          `--slice=${c.agentSlice}`,
-          "--scope",
-          "--",
-          firstLane?.tool || "AGENT",
-        ]),
+          : "Stop each process and restart it with the agent limits.",
+        command: firstLane?.tool
+          ? shellLine([
+              "systemd-run",
+              "--user",
+              `--slice=${c.agentSlice}`,
+              "--scope",
+              "--",
+              firstLane.tool,
+            ])
+          : undefined,
         view: "Agents",
         target: lane,
       };
@@ -507,13 +562,16 @@ function copy(
           : undefined;
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
-        title: `Disk I/O ${cause.level === "danger" ? "saturated" : "stalling tasks"}: ${consumer} writing ${b(v.writeRate)}/s`,
+        title: "The disk is overloaded, so all work runs slower",
         ways: [
-          `Tasks stalled on storage ${percent(v.some)} of the recent window, ${percent(v.full)} of it with nothing else to run${v.linkers ? `, with ${count(v.linkers, "linker")} running in that lane` : ""}.${v.stalling ? ` Waiting on storage: ${names}.` : ""}`,
+          [
+            `Tasks waited for the disk ${wholePercent(v.some)} of the time ${period}. ${consumer} wrote ${b(v.writeRate)}/s.`,
+            ...waits(cause.lanes, s, c).map((wait) => wait.detail),
+          ],
         ],
         next: writer
-          ? "Lower the build job count for that lane until the stall percentage falls."
-          : "Open Resources and find what is writing in that scope, then reduce its work.",
+          ? `Reduce the number of build jobs for ${workerText(writer)}.`
+          : "Open Resources and check what is writing to disk.",
         // No resolved group is no path, and a command naming an unresolved
         // path is one a reader would copy and run against nothing.
         command: cause.groups[0]
@@ -527,23 +585,16 @@ function copy(
       };
     }
     case "desktop-swap": {
-      // Where no agent slice exists, there is no systemd unit to read or cap:
-      // the agent lanes holding the swap are what the reader has instead.
       const compared = sliceCompared(s.capabilities);
-      const swapping = agentLanes(s.lanes);
-      const agentNames = list(swapping.map(laneName));
       return {
         word: "Slow",
         headline: `Slow: desktop swapped out, agents hold ${b(v.cache)} of page cache`,
-        title: `Desktop swapped out: ${b(v.swap)} in ${c.desktopSlice}`,
+        title: `The desktop may respond slowly: ${b(v.swap).replace(".0 ", " ")} of it moved from memory to disk`,
         ways: [
-          `${consumer ? `${consumer} holds ${b(v.holder)}. ` : ""}Agents hold ${b(v.cache)} of page cache, which the desktop cannot use.`,
+          `${consumer ? `${consumer} holds ${b(v.holder)} in swap. ` : ""}${v.cache == null ? "" : `Agents hold ${b(v.cache)} in the file cache.`}`.trim() ||
+            "The desktop has data in swap.",
         ],
-        next: compared
-          ? "Reduce concurrent build work, or cap the agent slice memory so the desktop keeps its pages."
-          : swapping.length
-            ? `Reduce concurrent build work, or check ${agentNames} for the memory holding the desktop's pages.`
-            : "Reduce concurrent build work so the desktop keeps its pages.",
+        next: "Run fewer builds at once.",
         command: compared
           ? shellLine(["cat", `${c.cgroupRoot}/${c.agentSlice}/memory.stat`])
           : undefined,
@@ -569,13 +620,21 @@ function copy(
         target: consumer ? { kind: "path", path: consumer } : undefined,
       };
     }
-    case "memory-cap":
+    case "memory-cap": {
+      const cap = firstLane?.memoryMax;
+      const limit =
+        cap == null
+          ? ""
+          : `: it may use only ${b(cap).replace(".0 ", " ")} of memory`;
       return {
         word: "Danger",
-        title: `${n} ${p(n, "lane has", "lanes have")} a memory limit below ${b(v.floor)}: ${names}`,
+        title: firstLane
+          ? workerTitle(firstLane, n, `may stop early${n === 1 ? limit : ""}`)
+          : "",
+        namesWorkers: true,
         ways: ["The limit can stop work before it finishes."],
         keep: every,
-        next: "Open the lane and check its effective memory.max against the parent slices.",
+        next: "Open Agents and check the memory limit for each worker.",
         command: shellLine([
           "systemctl",
           "--user",
@@ -587,33 +646,56 @@ function copy(
         view: "Agents",
         target: lane,
       };
-    case "stalls":
+    }
+    case "stalls": {
+      const waiting = waits(cause.lanes, s, c);
+      const worst = waiting.find((wait) => wait.some === v.worst);
+      if (!worst)
+        throw new Error("Missing pressure reading for a waiting worker");
+      const kinds = [...new Set(waiting.map((wait) => wait.resource))];
+      const resource = new Intl.ListFormat("en", {
+        type: "conjunction",
+      }).format(kinds);
+      const effect =
+        n > 1
+          ? `run slower: they wait for ${resource}`
+          : worst.stopped
+            ? `is stopped: it waits for ${resource}`
+            : `runs slower: it waits for ${resource} ${wholePercent(worst.some)} of the time`;
       return {
         word: cause.level === "danger" ? "Slow" : "Busy",
-        title: `${n} ${p(n, "lane is", "lanes are")} stalling on a resource: ${names}`,
-        ways: [`Highest stall share ${percent(v.worst)} of the recent window.`],
-        keep: every,
-        next: "Open Agents and compare the CPU, memory and I/O pressure columns to find which resource is short.",
+        title: workerTitle(worst.lane, n, effect),
+        namesWorkers: true,
+        ways: [waiting.map((wait) => wait.detail)],
+        next: `Open Agents and check what else is using ${resource}.`,
         view: "Agents",
         target: lane,
       };
+    }
     case "system-memory":
       return {
         word: "Slow",
-        title: `Memory reclaim stalls tasks ${percent(v.some)} of the recent window`,
+        title: "This computer is short of memory, so all work runs slower",
         ways: [
-          `${consumer ? `${consumer} holds the most swap.` : "No scope holds swap yet, so reclaim is dropping page cache."}${n ? ` Waiting on memory: ${names}.` : ""}`,
+          [
+            `Tasks waited for memory ${wholePercent(v.some)} of the time ${period}.`,
+            ...waits(cause.lanes, s, c).map((wait) => wait.detail),
+            ...(consumer ? [`${consumer} holds the most swap.`] : []),
+          ],
         ],
-        next: "Open Resources and reduce the work in the group with the largest memory use.",
+        next: "Open Resources and reduce the work using the most memory.",
         view: "Resources",
         target: group,
       };
     case "system-cpu":
       return {
         word: "Slow",
-        title: `Tasks wait for CPU ${percent(v.some)} of the recent window${consumer ? `, busiest lane ${consumer}` : ""}`,
+        title: "This computer is short of CPU, so all work runs slower",
         ways: [
-          `${consumer ? `${consumer} is the busiest lane.` : "No lane is running, so the load is outside the watched slices."}${n ? ` Waiting on CPU: ${names}.` : ""}`,
+          [
+            `Tasks waited for the CPU ${wholePercent(v.some)} of the time ${period}.`,
+            ...waits(cause.lanes, s, c).map((wait) => wait.detail),
+          ],
         ],
         next: "Open Agents and sort by CPU to find the lane to pause.",
         view: "Agents",
@@ -628,10 +710,10 @@ function copy(
         word: "Busy",
         title:
           units > 1
-            ? `${units} system services used CPU for an hour: ${list(cause.groups.map((g) => consumerName(g, s, laneName)))}`
-            : `${consumer} used ${percent(v.hour)} of a core for an hour`,
+            ? `${units} services used at least ${wholePercent(v.threshold)} of a CPU core for an hour and may be stuck`
+            : `${unit} used ${wholePercent(v.hour)} of a CPU core for an hour and may be stuck`,
         ways: [
-          `${consumer} averaged ${percent(v.hour)} of one core over the last hour, at or above the threshold of ${percent(v.threshold)}. A service stuck in a loop looks like this.`,
+          `${consumer} averaged ${wholePercent(v.hour)} of one core over the last hour, at or above the threshold of ${wholePercent(v.threshold)}. A service stuck in a loop looks like this.`,
         ],
         next: `Check the log of ${consumer}, and restart it if it is stuck: ${shellLine(["sudo", "systemctl", "restart", unit])}`,
         // The copy key offers only the read: a restart is a step the reader
@@ -649,21 +731,17 @@ function copy(
           memoryHighJudgment(g, s).judged === "warden",
       );
       const named = (of: typeof cause.groups) =>
-        of.map((g) => consumerName(g, s, laneName));
-      const reclaim = `Memory reclaim can slow every task in ${p(groups, "this group", "these groups")}.`;
+        of.map((g) => consumerName(g, s));
+      const reclaim = "Work may slow down as memory runs low.";
       // A card the warden's warnings alone raised states the warden's
       // condition, not vsys's threshold; a mixed card names which are its.
       const wardens = warned.length === groups;
       const mixed = warned.length > 0 && !wardens;
-      // The title only counts: readers outside vsys, such as a bar widget,
-      // draw it whole. The names go under it, each group named once, so a
-      // mixed card names here only the groups its warden sentence does not.
+      // A mixed card names here only the groups its warden sentence omits.
       const rest = cause.groups.filter((g) => !warned.some((w) => w === g));
       return {
         word: "Busy",
-        title: wardens
-          ? `${groups} ${p(groups, "group is near its memory limit", "groups are near their memory limits")}`
-          : `${groups} ${p(groups, "group is", "groups are")} near the memory threshold`,
+        title: "Agents are close to their memory limit, so work may slow down",
         ways: [
           wardens
             ? `The agent warden gave this warning. ${reclaim}`
@@ -678,7 +756,7 @@ function copy(
               width,
               `${p(groups, "Group", "Groups")}: `,
             ),
-        next: "Open Resources and raise memory.high, or reduce the work running there.",
+        next: "Open Resources and reduce the work running there or raise the memory limit.",
         view: "Resources",
         target: group,
       };
@@ -703,9 +781,6 @@ function copy(
       };
     case "unconfirmed-tool": {
       const unconfirmed = cause.procs;
-      const toolNames = list([
-        ...new Set(unconfirmed.map((proc) => proc.unconfirmedTool ?? "")),
-      ]);
       // Every process is named here, never elided behind a count: this card
       // is the only place on the dashboard that names an unconfirmed process
       // at all, unlike a lane or a mount list, which still has its own
@@ -716,18 +791,8 @@ function copy(
             `${programName(proc)} (pid ${proc.pid}): ${proc.unconfirmedTool ?? ""} at ${proc.unconfirmedPath ?? "a path vsys could not read"}`,
         )
         .join(", ");
-      // A script against a tool with no install location at all is the one
-      // case vsys can fail to read without ever rejecting a path, so some of
-      // these processes can carry no path to name. Naming a path above the
-      // fragment advice, or lying outside a location that was never read, is
-      // wrong for exactly those, so the two groups get their own sentence.
       const readable = unconfirmed.filter((proc) => proc.unconfirmedPath);
       const unread = unconfirmed.filter((proc) => !proc.unconfirmedPath);
-      const sentence = !unread.length
-        ? "Each process's path lies outside every install location vsys knows for its name, so vsys does not count it as an agent."
-        : !readable.length
-          ? "vsys could not read a script path for any of them, so none is counted as an agent."
-          : "Each process with a path shown lies outside every install location vsys knows for its name; vsys could not read one for the rest at all. Neither is counted as an agent.";
       // A name match checked one whole executable path, where an executables
       // entry is the right, narrower fix; a scripted match (or a snapshot
       // recorded before vsys distinguished the two) checked a script path,
@@ -767,13 +832,22 @@ function copy(
       const checkAdvice = unreadTools.length
         ? `vsys could not read a script path for ${unreadTools.join(", ")}, so check each such process directly, by its command line or working directory, for the real one, then open Settings and add a paths fragment covering it to the agent-tools overlay at ${agentToolsPath}.`
         : "";
-      const next = [executablesAdvice, pathsAdvice, checkAdvice]
+      const next = [
+        "No action is needed for unrelated programs. Check each path before adding it in Settings.",
+        executablesAdvice,
+        pathsAdvice,
+        checkAdvice,
+      ]
         .filter((part) => part !== "")
         .join(" ");
       return {
         word: "Unconfirmed",
-        title: `${count(unconfirmed.length, "process", "processes")} ${p(unconfirmed.length, "carries", "carry")} an unconfirmed agent name: ${toolNames}`,
-        ways: [`${names}. ${sentence}`],
+        note: true,
+        title:
+          unconfirmed.length === 1
+            ? `vsys cannot verify where ${cause.consumer} is installed`
+            : `vsys cannot verify the install locations of ${unconfirmed.length} processes`,
+        ways: [`${names}. vsys leaves these processes out of the agent count.`],
         next,
         command: shellLine(["cat", agentToolsPath]),
         view: "Settings",
@@ -783,9 +857,7 @@ function copy(
 }
 /**
  * Cards are grouped by cause, never by lane. Nine lanes stalling on one
- * saturated disk produce one card that names all nine. `laneName` writes each
- * lane the cards name, from the cause's lanes and its consumer; a reader that
- * draws no process id, such as the summary, passes the bare name.
+ * saturated disk produce one card that names all nine in its detail.
  */
 export function attention(
   s: Snapshot,
@@ -793,12 +865,10 @@ export function attention(
   o: {
     basePath?: string[];
     width?: number;
-    laneName?: LaneName;
   } & Ladder = {},
 ): Attention[] {
   const basePath = o.basePath ?? (process.env.PATH ?? "").split(":");
   const width = o.width ?? defaultDetailWidth;
-  const laneName = o.laneName ?? laneText;
   return causes(s, c, o).map((cause) => {
     const { word, headline, ways, keep, ...card } = copy(
       cause,
@@ -806,7 +876,6 @@ export function attention(
       c,
       basePath,
       width,
-      laneName,
     );
     return {
       id: cause.id,
@@ -820,6 +889,10 @@ export function attention(
     };
   });
 }
+export function concernCount(items: Attention[]): number {
+  return items.filter((item) => !item.note).length;
+}
+
 /** The worst cause that speaks for the machine. Housekeeping never does. */
 export function verdictItem(items: Attention[]): Attention | undefined {
   return items.find((item) => item.verdictWorthy);

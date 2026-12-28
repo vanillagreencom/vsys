@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { defaults } from "../config/config";
-import { processSnapshot } from "../test/fixture";
+import { laneSnapshot, processSnapshot } from "../test/fixture";
 import {
   accountName,
   jobserver,
@@ -8,7 +8,17 @@ import {
   paneName,
   programName,
   unitLabel,
+  workerName,
 } from "./naming";
+
+test.each([
+  ["fix/vgs-2935-retry", "/work/vgs-2928", "on", "VGS-2935"],
+  ["main", "/work/vgs-2928", "on", "VGS-2928"],
+  ["main", "/work/vgshell", "in", "vgshell"],
+  ["", "", "", "40"],
+])("worker label for branch %s in %s", (branch, cwd, place, name) => {
+  expect(workerName(laneSnapshot({ branch, cwd }))).toEqual({ place, name });
+});
 
 test("program names follow argv rather than a renamed main thread", () => {
   const rows: [string[], string, string][] = [

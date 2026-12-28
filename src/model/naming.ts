@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import type { CollectionConfig } from "../collect/settings";
 import { serverPart } from "../collect/tmux";
-import type { Proc } from "./types";
+import type { Lane, Proc } from "./types";
 
 /** comm may name a runtime's main thread instead of argv[0]'s program. */
 export function programName(proc: Proc): string {
@@ -230,4 +230,14 @@ export function unitLabel(name: string): string {
  */
 export function laneText(lane: { name: string; mainPid: number }): string {
   return lane.mainPid ? `${lane.name} PID ${lane.mainPid}` : lane.name;
+}
+
+/** The work a warning names, independent of the account and lane label. */
+export function workerName(lane: Lane) {
+  const folder = basename(lane.cwd);
+  const item = /\b[a-z][a-z0-9]*-\d+\b/i;
+  const id = lane.branch.match(item)?.[0] ?? folder.match(item)?.[0];
+  if (id) return { name: id.toUpperCase(), place: "on" };
+  if (folder) return { name: folder, place: "in" };
+  return { name: lane.mainPid ? String(lane.mainPid) : "", place: "" };
 }

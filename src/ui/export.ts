@@ -1,6 +1,5 @@
 import type { Config } from "../config/config";
 import { exportedSnapshot, exportJson, safe } from "../model/export";
-import { programName } from "../model/naming";
 import type { Lane, Snapshot, SourceError } from "../model/types";
 import {
   type Cause,
@@ -10,6 +9,7 @@ import {
   type Level,
   type Meter,
   meters,
+  suppressedCpuWait,
 } from "../model/verdict";
 import { attention } from "./attention";
 
@@ -22,9 +22,8 @@ export interface SummaryProcess {
 }
 /**
  * A cause the ladder raised carries its Home card's title, so the summary and
- * the card say the same words, with each lane the cause names written by name
- * alone, and the processes the cause names. A cause that could not be
- * measured has no card and no level.
+ * the card say the same words. A note or a wait that needs no action has
+ * no level in the flyout.
  */
 export type SummaryCause =
   | {
@@ -80,16 +79,13 @@ function namedLanes(cause: Cause, s: Snapshot): Lane[] {
 }
 
 /**
- * The processes a cause names: its own `procs`, then each named lane's main
- * process. A lane leading no process has none to list.
+ * The flyout can list each named lane's main process. Its process-only
+ * cause, an unconfirmed install, stays on Home.
  */
 function processes(cause: Cause, s: Snapshot): SummaryProcess[] {
-  return [
-    ...cause.procs.map((proc) => ({ pid: proc.pid, name: programName(proc) })),
-    ...namedLanes(cause, s)
-      .filter((lane) => lane.mainPid)
-      .map((lane) => ({ pid: lane.mainPid, name: lane.name })),
-  ];
+  return namedLanes(cause, s)
+    .filter((lane) => lane.mainPid)
+    .map((lane) => ({ pid: lane.mainPid, name: lane.name }));
 }
 
 /** A reading `meters()` sets on every meter of this id; an unread one is null. */
@@ -144,27 +140,26 @@ export function summarySnapshot(
   c: Config,
   options: SummaryOptions = {},
 ): Summary {
-  // One card per cause, keyed by the cause it was written for. The widget
-  // draws no process id, so a lane is its name; the ids are in `processes`.
-  // It draws the warden's own items beside this summary, so a warning the
+  // The widget draws the warden's own items beside this summary, so a warning the
   // warden gives is its item there, not a second one here.
   const ladder = { besideWarden: true };
-  const cards = attention(s, c, { laneName: (lane) => lane.name, ...ladder });
-  const titles = new Map(cards.map((card) => [card.id, card.title]));
+  const cards = new Map(attention(s, c, ladder).map((card) => [card.id, card]));
   const verdict: SummaryCause[] = causes(s, c, ladder).map((cause) => {
-    const title = titles.get(cause.id);
-    if (title === undefined)
-      throw new Error(`Cause ${cause.id} has no attention card`);
+    const card = cards.get(cause.id);
+    if (!card) throw new Error(`Cause ${cause.id} has no attention card`);
+    if (card.note) return { cause: cause.id, level: null, subject: null };
     return {
       cause: cause.id,
       level: cause.level,
       subject: subject(cause),
-      title,
-      processes: processes(cause, s),
+      title: card.title,
+      processes: card.namesWorkers ? [] : processes(cause, s),
       // No vsys argument opens vsys at a cause yet.
       open: [],
     };
   });
+  if (suppressedCpuWait(s, c))
+    verdict.push({ cause: "stalls", level: null, subject: null });
   if (options.scratchMeasured === false)
     verdict.push({ cause: "scratch", level: null, subject: null });
   // Until a unit has an hour average, as in a `--once` run, the cause is

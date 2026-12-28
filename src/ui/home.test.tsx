@@ -10,6 +10,7 @@ import {
   everyCauseSnapshot,
   groupSnapshot,
   laneSnapshot,
+  processSnapshot,
   serviceSnapshot,
 } from "../test/fixture";
 import {
@@ -112,11 +113,56 @@ test("Home lists the newest changes first, and each opens the moment it names", 
   expect(homeItems([], s, 5).some((row) => row.kind === "change")).toBe(false);
 });
 
+test("a brief launcher is quiet and an older unverified install adds only a note", async () => {
+  const c = defaults();
+  const s = emptySnapshot();
+  const lane = laneSnapshot({ unconfined: true, pids: [40, 41], age: 3600 });
+  const agent = processSnapshot({
+    group: "/session.slice/desktop.scope",
+    age: 3,
+  });
+  const candidate = processSnapshot({
+    pid: 41,
+    group: agent.group,
+    age: 3,
+    tool: null,
+    unconfirmedTool: "codex",
+    command: ["bash", "/home/user/.local/bin/codex", "app-server"],
+    unconfirmedPath: "/home/user/.local/bin/codex",
+  });
+  s.lanes = [lane];
+  s.procs = [agent, candidate];
+  const t = await mount(s, c);
+  try {
+    await t.press("1");
+    expect(t.frame()).toContain("nothing needs attention");
+    expect(t.frame()).not.toContain("cannot verify");
+    expect(t.frame()).not.toContain("without its usual limits");
+    const older = { ...candidate, age: c.pressureHoldSeconds + 1 };
+    await t.update({ ...s, time: s.time + 1000, procs: [agent, older] });
+    expect(t.frame()).toContain(
+      "Note vsys cannot verify where codex is installed",
+    );
+    expect(t.frame()).toContain("nothing needs attention");
+    expect(t.frame()).not.toContain("Warning vsys");
+    await t.update({
+      ...s,
+      time: s.time + 2000,
+      procs: [{ ...agent, age: older.age }, older],
+    });
+    expect(t.frame()).toContain("1 concern");
+    expect(t.frame()).toContain("without its usual limits");
+    expect(t.frame()).not.toContain("2 concerns");
+  } finally {
+    await t.close();
+  }
+});
+
 test("Home keeps the selected concern in view and opens its agent", async () => {
   const c = defaults();
   // One card per cause, so the list is grouped and still long enough to scroll.
   const s = everyCauseSnapshot(c);
-  const t = await mount(s, c, { width: 80, height: 25 });
+  const t = await mount(s, c, { width: 80, height: 27 });
   try {
     await t.ui.renderOnce();
     const cards = attention(s, c);
@@ -132,11 +178,11 @@ test("Home keeps the selected concern in view and opens its agent", async () => 
     expect(t.frame()).toContain("/scratch");
     expect(t.frame().split("\n")[0]).toContain("vsys");
     // A title longer than its row is cut with the mark, not at the edge.
-    const cpu = t
+    const swap = t
       .frame()
       .split("\n")
-      .find((row) => row.includes("wait for CPU"));
-    expect(cpu?.trimEnd().endsWith("…")).toBe(true);
+      .find((row) => row.includes("desktop may respond slowly"));
+    expect(swap?.trimEnd().endsWith("…")).toBe(true);
     for (let i = 0; i < cards.length - 1; i++) await t.press("up");
     await t.press("enter");
     expect(t.frame()).toContain("escaped");
@@ -238,7 +284,7 @@ test("opening a concern lands on the row the card names", async () => {
 test("Home opens with the most urgent row selected", async () => {
   const c = defaults();
   const busy = everyCauseSnapshot(c);
-  const t = await mount(busy, c, { width: 160, height: 44 });
+  const t = await mount(busy, c, { width: 180, height: 44 });
   try {
     await t.press("1");
     // With a concern open, the selection is that concern, not an agent. The
@@ -1111,7 +1157,7 @@ test("a concern's detail is drawn as a child of its row while the row holds the 
         .split("\n")
         .find(
           (line) =>
-            line.includes("runs outside agents.slice") &&
+            line.includes("runs without its usual limits") &&
             (line.includes("▸") || line.includes("▾")),
         ) ?? "";
     expect(top()).toContain("▾");
@@ -1548,7 +1594,7 @@ test("an open card writes what its room holds, and every action line shows", asy
   // screen with short chrome above the list writes more than a narrow one.
   const seen: Record<string, string[]> = {};
   for (const size of [
-    { width: 80, height: 32 },
+    { width: 80, height: 31 },
     { width: 160, height: 36 },
   ]) {
     const t = await mount(s, c, size);
@@ -1592,12 +1638,12 @@ test("an open card writes what its room holds, and every action line shows", asy
   // and its trail for each scope, then the sentence naming the lanes, each
   // its own paragraph with a blank row between them.
   const tallRows = present(seen["160x36"], "the tall screen's card");
-  const shortRows = present(seen["80x32"], "the short screen's card");
+  const shortRows = present(seen["80x31"], "the short screen's card");
   const tall = tallRows.join(" ").replace(/\s+/g, " ");
   expect(tall.split("Launched bare")).toHaveLength(3);
   expect(tall).toContain("tmux-spawn-0.scope. Started from PID 1000");
   expect(tall).toContain("tmux-spawn-1.scope. Started from PID 1002");
-  expect(tall).toContain("10 processes in 5 lanes: kendex agent-0 PID 1000");
+  expect(tall).toContain("10 processes in 5 workers: kendex agent-0 PID 1000");
   expect(tallRows.filter((row) => row === "")).toHaveLength(3);
   // The short screen spends twelve of its rows on the verdict, the tiles and
   // the headings above the list, so the card gives ground the way it is
@@ -1606,7 +1652,7 @@ test("an open card writes what its room holds, and every action line shows", asy
   expect(short).not.toContain("Started from PID");
   expect(short).not.toContain("Launched bare");
   expect(short).toContain("2 groups of processes: 2 bare.");
-  expect(short).toContain("10 processes in 5 lanes: kendex agent-0 PID 1000");
+  expect(short).toContain("10 processes in 5 workers: kendex agent-0 PID 1000");
   expect(shortRows.length).toBeLessThan(tallRows.length);
 });
 
@@ -1643,7 +1689,7 @@ test("an open card breaks its detail into paragraphs, one per idea", async () =>
         true,
       ]);
       expect(drawn[0]).toBe("The limit can stop work before it finishes.");
-      expect(drawn[2]).toBe("Lane: lane-a PID 40.");
+      expect(drawn[2]).toBe("Worker: lane-a PID 40.");
       // The breaks are rows of the same budget, so a card that spends two of
       // them is still inside it.
       expect(next - card - 1).toBeLessThanOrEqual(6);
@@ -1699,7 +1745,7 @@ test("a screen too short for every fact counts what the card gave up", async () 
   // rather than saying nothing, and the two lines to act on stay on screen.
   const tiny = await open({ width: 160, height: 23 });
   expect(tiny.detail).toBe(
-    "2 groups of processes: 2 bare. 10 processes in 5 lanes: kendex agent-0 " +
+    "2 groups of processes: 2 bare. 10 processes in 5 workers: kendex agent-0 " +
       "PID 1000, kendex agent-1 PID 1002, kendex agent-2 PID 1004, kendex " +
       "agent-3 PID 1006 and 1 more.",
   );
@@ -2111,11 +2157,11 @@ test("Home wraps its single truthful verdict status, including unknown pressure"
   ];
   for (const [sample, expected] of [
     [missing, "Health unknown: no pressure data on this kernel"],
-    [busy, "Warning: busy used 40.0% of a core for an hour"],
     [
-      slow,
-      "Warning: Tasks wait for CPU 40.0% of the recent window, busiest lane long-agent-worktree-name-with-enough-words-to-wrap-the-verdict PID 40",
+      busy,
+      "Warning: busy.service used 40% of a CPU core for an hour and may be stuck",
     ],
+    [slow, "Warning: This computer is short of CPU, so all work runs slower"],
   ] as const) {
     const t = await mount(sample, c, { width: 80, height: 40 });
     try {
