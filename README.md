@@ -64,6 +64,8 @@ curl -fsSL https://raw.githubusercontent.com/vanillagreencom/vsys/main/scripts/s
 curl -fsSL https://raw.githubusercontent.com/vanillagreencom/vsys/main/scripts/smart-reporter/install | sudo bash
 ```
 
+Reading a Herdr terminal can start the core for the session that `hc` selects. To stop that core again, quit vsys. Then run [`hc server stop`](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md#hc-server-stop) with the same session selection. Stopping the core can end programs running in its terminals.
+
 ## Setup
 
 Settings live in `~/.config/vsys/config.toml`. Edit them from the Settings screen or in the file.
