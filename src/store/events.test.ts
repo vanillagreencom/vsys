@@ -899,6 +899,9 @@ test("each over-quota path reports its own size, not the largest", () => {
 test("each stalling lane reports its own stall share", () => {
   const log = started();
   const stalling = emptySnapshot(2000);
+  stalling.system.cores = 32;
+  stalling.system.load = [9, 0, 0];
+  stalling.system.pressure.cpu = { some: 42, full: 0, total: 0 };
   stalling.lanes = [
     laneSnapshot({ id: "a.scope", pressure: 29.11, memoryPressure: 12 }),
     laneSnapshot({ id: "b.scope", pressure: 34, ioPressure: 27 }),
@@ -906,10 +909,11 @@ test("each stalling lane reports its own stall share", () => {
   ];
   const opened = log
     .advance(stalling, c)
-    .filter((e) => e.kind === "alert-open" && e.cause === "stalls");
+    .filter((e) => e.kind === "alert-open");
+  expect(opened.map((e) => e.cause)).toEqual(["stalls", "stalls"]);
   expect(opened.map((e) => [e.subjectId, e.values.worst])).toEqual([
-    ["a.scope", 12],
     ["b.scope", 27],
+    ["a.scope", 12],
   ]);
 });
 test("two lanes sharing a display name keep separate identities", () => {
@@ -945,9 +949,7 @@ test("host CPU pressure is one host alert while the busiest lane changes", () =>
     const alerts: [string, string][] = [];
     for (let i = 0; i < 60; i++) {
       const s = emptySnapshot(1000 + i * held.refreshMs);
-      s.system.pressure = {
-        cpu: { some: held.pressureRed + 1, full: 0, total: 0 },
-      };
+      hostCpu(s, held.pressureRed + 1);
       // No lane stalls on CPU, and the two trade the busiest spot each sample.
       s.lanes = ["a.scope", "b.scope"].map((id, n) =>
         laneSnapshot({
@@ -1291,6 +1293,7 @@ const desktopRoot = (swap: number | null) =>
   groupSnapshot({ path: ".", name: held.desktopSlice, swap });
 /** Host CPU pressure at `some`. */
 const hostCpu = (s: Snapshot, some: number) => {
+  s.system.load = [s.system.cores, 0, 0];
   s.system.pressure = { cpu: { some, full: 0, total: 0 } };
 };
 /** Opens the row's alert and returns the log with the time it last fired. */
@@ -1321,11 +1324,10 @@ test("an open alert stays open while its input cannot be read", () => {
       cause: "system-cpu",
       subjectId: "",
       firing: (s) => {
-        s.system.pressure = {
-          cpu: { some: held.pressureRed + 1, full: 0, total: 0 },
-        };
+        hostCpu(s, held.pressureRed + 1);
       },
       unread: (s) => {
+        s.system.load = [s.system.cores, 0, 0];
         s.system.pressure = {};
       },
       quiet: () => {},

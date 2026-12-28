@@ -181,7 +181,11 @@ export interface Meter {
   holder?: Consumer;
   values: Record<string, number | null>;
 }
-export function escapedAgent(p: Proc, s: Snapshot, c: Config): boolean {
+export function escapedAgent(
+  p: Proc,
+  s: Snapshot,
+  c: CollectionConfig,
+): boolean {
   return p.age >= c.pressureHoldSeconds && escaped(p, c, s.capabilities);
 }
 function covers(group: Group, path: string): boolean {
@@ -370,11 +374,16 @@ interface Judgment<T> {
   subject: T;
   judged: Judged;
 }
-/** A lane sharing a core can wait even when the machine has spare CPU. */
-function stallJudgment(lane: Lane, s: Snapshot, c: Config) {
-  const host = s.system.pressure.cpu?.some ?? null;
-  const spareCpu = host !== null && host <= c.pressureAmber;
-  const pressure = host === null || spareCpu ? null : lane.pressure;
+/** Sharing a core can cause CPU waits while other cores sit idle. */
+export function cpuJudgment(s: Snapshot, threshold: number): Judged {
+  const minute = s.system.load?.[0];
+  const pressure = s.system.pressure.cpu?.some;
+  if (minute === undefined || !Number.isFinite(minute) || pressure == null)
+    return "unjudged";
+  return minute >= s.system.cores && pressure > threshold ? "fired" : "absent";
+}
+function stallJudgment(lane: Lane, cpu: Judged, c: Config) {
+  const pressure = cpu === "fired" ? lane.pressure : null;
   const wait = worstPressure({ ...lane, pressure });
   if (wait && wait.some > c.pressureAmber)
     return {
@@ -387,17 +396,20 @@ function stallJudgment(lane: Lane, s: Snapshot, c: Config) {
     lane.memoryPressure === null ||
     lane.ioPressure === null ||
     lane.pressure === null ||
-    (host === null && lane.pressure > c.pressureAmber);
+    (cpu === "unjudged" && lane.pressure > c.pressureAmber);
   const judged: Judged = unread ? "unjudged" : "absent";
   const suppressedCpu =
-    spareCpu && lane.pressure !== null && lane.pressure > c.pressureAmber;
+    cpu === "absent" &&
+    lane.pressure !== null &&
+    lane.pressure > c.pressureAmber;
   return { subject: lane, judged, wait: null, suppressedCpu };
 }
 /** A suppressed wait gets a null summary entry only in the absence of a stall. */
 export function suppressedCpuWait(s: Snapshot, c: Config): boolean {
+  const cpu = cpuJudgment(s, c.pressureAmber);
   let suppressed = false;
   for (const lane of s.lanes) {
-    const result = stallJudgment(lane, s, c);
+    const result = stallJudgment(lane, cpu, c);
     if (result.wait) return false;
     if (result.suppressedCpu) suppressed = true;
   }
@@ -405,7 +417,7 @@ export function suppressedCpuWait(s: Snapshot, c: Config): boolean {
 }
 /** Only an eligible crossing can own a card or supply a Timeline value. */
 export function stallPressure(lane: Lane, s: Snapshot, c: Config) {
-  return stallJudgment(lane, s, c).wait;
+  return stallJudgment(lane, cpuJudgment(s, c.pressureAmber), c).wait;
 }
 /**
  * Working memory, the figure the warden judges by under
@@ -524,6 +536,7 @@ interface Judgments {
 function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
   const io = s.system.pressure.io?.some ?? null;
   const cpu = s.system.pressure.cpu?.some ?? null;
+  const cpuWait = cpuJudgment(s, c.pressureAmber);
   const memory = s.system.pressure.memory?.some ?? null;
   const swap = sliceSum(s.groups, c.desktopSlice, (g) => g.swap);
   const writer = topWriter(s.groups);
@@ -542,9 +555,9 @@ function judgments(s: Snapshot, c: Config, ladder: Ladder = {}): Judgments {
         ? judge([swap], (n) => n > c.swapFloor)
         : "absent",
       "system-memory": judge([memory], (n) => n > c.pressureRed),
-      "system-cpu": judge([cpu], (n) => n > c.pressureRed),
+      "system-cpu": cpuJudgment(s, c.pressureRed),
     },
-    stalls: s.lanes.map((lane) => stallJudgment(lane, s, c)),
+    stalls: s.lanes.map((lane) => stallJudgment(lane, cpuWait, c)),
     "memory-high": memoryHighJudgments(s, ladder),
     "free-space": s.storage.volumes.map((volume) => ({
       subject: volume,
@@ -649,7 +662,9 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
   );
   const owned = (kind: Kind) =>
     stalling.filter((wait) => wait.resource === kind).map((wait) => wait.lane);
-  const loose = stalling.filter((wait) => !covered.has(wait.resource));
+  const loose = stalling
+    .filter((wait) => !covered.has(wait.resource))
+    .sort((a, b) => b.some - a.some);
   const outside = s.lanes.filter((lane) => {
     if (!lane.unconfined) return false;
     const members = s.procs.filter((p) => lane.pids.includes(p.pid));
@@ -796,7 +811,7 @@ export function causes(s: Snapshot, c: Config, ladder: Ladder = {}): Cause[] {
     });
   const [firstLoose] = loose;
   if (firstLoose) {
-    const worst = Math.max(...loose.map((wait) => wait.some));
+    const worst = firstLoose.some;
     add("stalls", worst > c.pressureRed ? "danger" : "warn", {
       lanes: loose.map((wait) => wait.lane),
       consumer: firstLoose.lane,

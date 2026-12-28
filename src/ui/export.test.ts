@@ -246,6 +246,7 @@ test.each([
   (kind, reading, resource, full) => {
     const c = defaults();
     const s = emptySnapshot();
+    s.system.load = [s.system.cores, 0, 0];
     s.system.pressure.cpu = { some: 15, full: 0, total: 0 };
     const lane = laneSnapshot({
       name: ".6claude claude vgs-2935",
@@ -327,10 +328,79 @@ test("a memory-high summary title names no group and lists each lane's main proc
     (item) => item.cause === "memory-high",
   );
   expect(entry).toMatchObject({
-    title: "Agents are close to their memory limit, so work may slow down",
+    title: "Programs are close to their memory limit, so work may slow down",
     processes: [
       { pid: 2853033, name: "lane-a" },
       { pid: 2853100, name: "lane-b" },
     ],
+  });
+});
+
+test.each([
+  [
+    "stalls",
+    { ioPressure: 34.6 },
+    "runs slower: it waits for the disk 35% of the time",
+  ],
+  [
+    "unconfined",
+    { unconfined: true },
+    "runs without its usual limits and can slow this computer",
+  ],
+  [
+    "memory-cap",
+    { dangerous: true, memoryMax: 4_000_000_000 },
+    "may stop early: it may use only 4 GB of memory",
+  ],
+] as const)(
+  "a long folder leaves the reason visible for %s",
+  (cause, reading, reason) => {
+    const c = {
+      ...defaults(),
+      units: "decimal" as const,
+      memoryFloor: 8_000_000_000,
+    };
+    const s = emptySnapshot();
+    const lane = laneSnapshot({
+      cwd: "/work/feature-authentication-rewrite",
+      ...reading,
+    });
+    s.lanes = [lane];
+    const card = present(
+      attention(s, c).find((item) => item.id === cause),
+      "worker card",
+    );
+    expect(card.title).toStartWith("Worker feature-");
+    expect(card.title).toEndWith(`… ${reason}`);
+    expect(Bun.stringWidth(card.title)).toBeLessThanOrEqual(80);
+    expect(summarySnapshot(s, c).verdict).toContainEqual({
+      cause,
+      subject: lane.id,
+      level: "danger",
+      title: card.title,
+      processes: [],
+      open: [],
+    });
+  },
+);
+
+test("the worst wait owns both the flyout title and its target", () => {
+  const c = defaults();
+  const s = emptySnapshot();
+  const first = laneSnapshot({ cwd: "/work/vgs-2928", ioPressure: 15 });
+  const worst = laneSnapshot({
+    id: "agents.slice/b.scope",
+    cwd: "/work/vgs-2935",
+    ioPressure: 60,
+  });
+  s.lanes = [first, worst];
+  expect(summarySnapshot(s, c).verdict).toContainEqual({
+    cause: "stalls",
+    subject: worst.id,
+    level: "danger",
+    title:
+      "The workers on VGS-2935 and 1 more run slower: they wait for the disk",
+    processes: [],
+    open: [],
   });
 });

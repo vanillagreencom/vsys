@@ -1,6 +1,6 @@
 import { agentToolsPath } from "../config/agent-tools";
 import type { Config } from "../config/config";
-import { sliceCompared } from "../model/lanes";
+import { inSlice, sliceCompared } from "../model/lanes";
 import { launcherCopy, launcherKnown, launcherTally } from "../model/launcher";
 import { laneText, programName, workerName } from "../model/naming";
 import { shellLine } from "../model/shell";
@@ -224,14 +224,16 @@ function workerText(lane: Lane): string {
 function workerTitle(lane: Lane, count: number, effect: string) {
   const { name, place } = workerName(lane);
   const more = count > 1 ? ` and ${count - 1} more` : "";
-  const who = [p(count, "worker", "workers"), place, name]
-    .filter(Boolean)
-    .join(" ");
-  const title = `The ${who}${more} ${effect}`;
+  const worker = p(count, "worker", "workers");
+  const prefix = place ? `The ${worker} ${place}` : `The ${worker}`;
+  const suffix = `${more} ${effect}`;
+  const title = `${prefix}${name ? ` ${name}` : ""}${suffix}`;
   if (textWidth(title) <= 80) return title;
-  const short = `${p(count, "Worker", "Workers")} ${name}${more}`.trim();
-  if (textWidth(`${short} ${effect}`) <= 80) return `${short} ${effect}`;
-  return fit(short, 80).trimEnd();
+  // Reserve the reason and count before shortening the folder.
+  const short = p(count, "Worker", "Workers");
+  const room = 80 - textWidth(`${short} ${suffix}`);
+  const label = fit(name, room).trimEnd();
+  return `${short}${label ? ` ${label}` : ""}${suffix}`;
 }
 
 function waits(lanes: Lane[], s: Snapshot, c: Config) {
@@ -649,7 +651,7 @@ function copy(
     }
     case "stalls": {
       const waiting = waits(cause.lanes, s, c);
-      const worst = waiting.find((wait) => wait.some === v.worst);
+      const [worst] = waiting;
       if (!worst)
         throw new Error("Missing pressure reading for a waiting worker");
       const kinds = [...new Set(waiting.map((wait) => wait.resource))];
@@ -725,6 +727,14 @@ function copy(
     }
     case "memory-high": {
       const groups = cause.groups.length;
+      const agentsOnly = cause.groups.every(
+        (g) =>
+          g.name === c.agentSlice ||
+          inSlice(
+            "kernelPath" in g ? (g.kernelPath ?? g.path) : g.path,
+            c.agentSlice,
+          ),
+      );
       const warned = s.groups.filter(
         (g) =>
           cause.groups.includes(g) &&
@@ -741,7 +751,9 @@ function copy(
       const rest = cause.groups.filter((g) => !warned.some((w) => w === g));
       return {
         word: "Busy",
-        title: "Agents are close to their memory limit, so work may slow down",
+        title: agentsOnly
+          ? "Agents are close to their memory limit, so work may slow down"
+          : "Programs are close to their memory limit, so work may slow down",
         ways: [
           wardens
             ? `The agent warden gave this warning. ${reclaim}`

@@ -269,6 +269,7 @@ test.each([
 test("a saturated disk names the writing scope and carries its numbers", () => {
   const c = defaults();
   const s = healthy();
+  s.system.load = [s.system.cores, 0, 0];
   s.system.pressure.cpu = { some: c.pressureAmber + 1, full: 0, total: 0 };
   s.system.pressure.io = { some: 70, full: 41, total: 0 };
   s.groups = [
@@ -305,17 +306,33 @@ test("a saturated disk names the writing scope and carries its numbers", () => {
   expect(ladder[1]?.lanes.map((l) => l.name)).toEqual(["cruncher"]);
 });
 
-test("machine CPU wait gates lane CPU before ranking memory and disk waits", () => {
+test("the one-minute load gates CPU waits on the machine and each lane", () => {
   const c = defaults();
   const s = healthy();
   s.system.cores = 32;
+  s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
   s.groups = [groupSnapshot({ path: ".", cpuPercent: 32 * 20 })];
   const lane = laneSnapshot({ cpu: 97, pressure: 29.11 });
   s.lanes = [lane, laneSnapshot({ id: "b.scope", pressure: 34 })];
+  s.system.load = [9, 40, 40];
   expect(causes(s, c)).toEqual([]);
   expect(summarySnapshot(s, c).verdict).toEqual([
     { cause: "stalls", level: null, subject: null },
   ]);
+  expect(meterOf(s, c, "cpu").values.system).toBe(42);
+  for (const load of [32, 40]) {
+    s.system.load = [load, 9, 9];
+    expect(causes(s, c)).toMatchObject([
+      { id: "system-cpu", lanes: s.lanes, values: { some: 42 } },
+    ]);
+  }
+  s.system.load = [];
+  expect(causes(s, c)).toEqual([]);
+  const unread = unjudged(s, c);
+  expect(unread["system-cpu"]).toEqual(new Set(["", lane.id, "b.scope", "."]));
+  expect(unread.stalls).toEqual(new Set([lane.id, "b.scope"]));
+  expect(summarySnapshot(s, c).verdict).toEqual([]);
+  s.system.load = [32, 0, 0];
   s.lanes = [lane];
   for (const [host, id] of [
     [c.pressureAmber, undefined],
@@ -330,11 +347,12 @@ test("machine CPU wait gates lane CPU before ranking memory and disk waits", () 
   expect(causes(s, c)).toEqual([]);
   expect(unjudged(s, c).stalls).toEqual(new Set([lane.id]));
   expect(summarySnapshot(s, c).verdict).toEqual([]);
+  s.system.load = [9, 0, 0];
   for (const [resource, reading, level] of [
     ["memory", { memoryPressure: 14 }, "warn"],
     ["io", { ioPressure: 27 }, "danger"],
   ] as const) {
-    s.system.pressure.cpu = { some: 1, full: 0, total: 0 };
+    s.system.pressure.cpu = { some: 42, full: 0, total: 0 };
     const waiting = { ...lane, ...reading };
     s.lanes = [waiting];
     expect(stallPressure(waiting, s, c)?.resource).toBe(resource);
@@ -1507,6 +1525,7 @@ test("unjudged names each cause whose own reading could not be taken", () => {
     [
       "lane pressure under host CPU that fired",
       (s) => {
+        s.system.load = [s.system.cores, 0, 0];
         s.system.pressure.cpu = { some: c.pressureRed + 1, full: 0, total: 0 };
         laneUnread(s);
       },

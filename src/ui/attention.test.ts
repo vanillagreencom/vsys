@@ -993,6 +993,7 @@ test("the unconfined card writes one sentence per conclusion, not per process", 
 test("a card's description holds the rows the screen gives it", () => {
   const c = defaults();
   const crowded = escapedFleet(30, 4);
+  crowded.system.load = [crowded.system.cores, 0, 0];
   crowded.system.pressure = {
     cpu: { some: 90, full: 0, total: 0 },
     memory: { some: 80, full: 0, total: 0 },
@@ -2245,4 +2246,21 @@ test.each([
     ways: [[way]],
     keep,
   });
+});
+
+test("a desktop-only memory warning names programs", () => {
+  const c = defaults();
+  const s = emptySnapshot();
+  s.groups = [
+    groupSnapshot({
+      path: c.desktopSlice,
+      name: c.desktopSlice,
+      memory: 95,
+      high: 100,
+    }),
+  ];
+  const card = attention(s, c).find((item) => item.id === "memory-high");
+  expect(card?.title).toBe(
+    "Programs are close to their memory limit, so work may slow down",
+  );
 });

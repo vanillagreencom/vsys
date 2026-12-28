@@ -2148,6 +2148,7 @@ test("Home wraps its single truthful verdict status, including unknown pressure"
     }),
   ];
   const slow = emptySnapshot();
+  slow.system.load = [slow.system.cores, 0, 0];
   slow.system.pressure = { cpu: { some: 40, full: 0, total: 0 } };
   slow.lanes = [
     laneSnapshot({

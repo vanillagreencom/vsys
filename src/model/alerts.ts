@@ -1,11 +1,12 @@
 import { spawnText } from "../collect/io";
 import type { CollectionConfig } from "../collect/settings";
 import type { Config } from "../config/config";
-import { escaped } from "./lanes";
 import { laneText } from "./naming";
 import type { Alert, Rule, Snapshot } from "./types";
 import {
   consumerName,
+  cpuJudgment,
+  escapedAgent,
   memoryHighJudgment,
   processesUnread,
   scratchJudgments,
@@ -45,7 +46,7 @@ export class AlertEngine {
       hit(
         "unconfined",
         `${p.pid}:${p.start}:${p.tool}`,
-        escaped(p, c, s.capabilities),
+        escapedAgent(p, s, c),
         `${p.tool} PID ${p.pid} runs outside ${c.agentSlice}`,
       );
     }
@@ -62,6 +63,7 @@ export class AlertEngine {
         `${laneText(l)} has a memory cap below ${c.memoryFloor} bytes`,
       );
     }
+    const cpu = cpuJudgment(s, c.pressureAmber);
     for (const g of s.groups) {
       const { judged } = memoryHighJudgment(g, s);
       keep(`memory-high:${g.path}`, judged === "unjudged");
@@ -78,10 +80,11 @@ export class AlertEngine {
       );
       for (const [kind, p] of Object.entries(g.pressure)) {
         const key = `${g.path}/${kind}`;
-        if (p === null) {
+        const host = kind === "cpu" ? cpu : "fired";
+        if (p === null || host === "unjudged") {
           keep(`pressure:${key}`, true);
           if (this.pressureSince.has(key)) pressureKeys.add(key);
-        } else if (p.some > c.pressureAmber) {
+        } else if (host === "fired" && p.some > c.pressureAmber) {
           pressureKeys.add(key);
           const since = this.pressureSince.get(key) ?? s.time;
           this.pressureSince.set(key, since);
