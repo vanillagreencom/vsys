@@ -16,6 +16,14 @@ metadata:
 - Use the live lifecycle and Verifying role in kendex.toml [skill-instructions].linear for planning, audits, cycles, roadmaps and research completion. (PM-038)
 - The numeric estimate is the project-management package's relative size class, and the time beside an item is one nonstop-hours-to-merge figure, per project-management § Disposition. Planned and review-created issues use it. (ORCH-M22)
 - Each post-merge Done-when observation names its evidence, location, why the branch cannot prove it, and a deadline after merge but within three days. Linear and orch use this policy. (PM-042)
+
+### Project taxonomy
+
+Use `ci-infra` for work on tests, builds, or their cost.
+
+```json
+{"priority_defaults": {"ci-infra": 1}}
+```
 <!-- kendex:project-instructions:end -->
 
 # Project Management
