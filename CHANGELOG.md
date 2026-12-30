@@ -61,7 +61,7 @@ Notable changes, per [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). E
 - Outside the agent's tmux server, Go to terminal uses `xdg-terminal-exec` or copies an attach command if it is missing. A stopped or replaced server disables the jump and pane read.
 - A lane near its memory threshold is named by the lane on the Home card instead of by its scope's process id, and `vsys --once --summary` lists the lane's main process.
 - Memory warnings exclude reclaimable file cache. The warden warns at 75% of each lane's `memory.high`. vsys credits the warden and omits its warnings from desktop notices and `--summary`.
-- The memory warning title counts groups near their limit. Home lists their names below it, and `--once --summary` lists each lane's main process.
+- The memory warning title is one short sentence without a group count or lane names. Home lists the groups below it, and `--once --summary` lists each lane's main process.
 - vsys-git names its source address literally, so unattended updates can pin it.
 - Switching Herdr details loads the new agent's screen and jump when fresh terminal proof arrives within the new deadline, even if a timed-out sample publishes first.
 - Agents shows each Herdr terminal once when agents share a scope. Home opens the selected Herdr agent's terminal when that agent leads the scope and each agent has its own terminal.
@@ -104,14 +104,14 @@ Notable changes, per [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). E
 - An empty held udisks reading, from a failed first read or two listing failures in a row, no longer stands in for "no drives" until the next sample finds a real one.
 - A drive reporting no Serial, no WWN and no TimeDetected now shows unknown rather than risk a departed drive's stale reading; one with a TimeDetected is told apart by it like any other drive.
 - A down or unresponsive system bus during udisks' 10-minute hold now has its swap-check listing asked once per sample, not twice, and reported as that sample's own outcome.
-- The damaged-files card's block-repair count now names a filesystem whose own block count is unread instead of silently leaving its share out.
+- The damaged-files card now says how many filesystems it excluded from the block-repair total because their counts were unreadable.
 - The damaged-files card preserves mount names containing sequences such as `$&` and `$$` in its next step.
 - A mixed damaged-files card's next step now names the specific mount each clause addresses, instead of a generic "that filesystem"/"these filesystems".
 - The damaged-files card now says when no filesystem's block count could be read, and its next step checks an unread filesystem before pointing to a backup for one with a report.
 - The damaged-files card no longer reads a readable filesystem's own damage count as unknown just because another aggregated filesystem's report is unavailable.
 - A drive udisks newly sees, or one that newly reports a serial, WWN or TimeDetected, shows its lifetime writes in the sample it appears, not up to ten minutes later.
 - Stop is no longer offered for a scope nested inside a container, whose bare name could stop the user manager and end the session; Freeze and Thaw still are.
-- A filesystem whose scrub corrected every checksum error it found no longer reads "New errors since last check" until the next scrub, when vsys read the counter before the scrub ended.
+- Storage clears "New errors since last check" when a finished scrub accounts for all the counter growth and leaves no damage, even if vsys read the counter before the scrub ended.
 - A group-less agent lane no longer draws the root group's memory cap as its own; it reads the cap, and the danger badge, of the group actually covering it, or unknown outside the configured root.
 - An agent exec'd from its scope's own shell no longer keeps that shell's account, name, pane, title or jobserver value for its whole life; the dashboard reads the agent's own values after the exec.
 - A watched scope with no readable member now reads unknown CPU and swap instead of 0.
@@ -119,7 +119,7 @@ Notable changes, per [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). E
 - A cgroup that has done no block I/O yet now shows Read and Written as zero bytes rather than not available, and its first write gets a rate.
 - The dashboard no longer exits with "Snapshot times must increase" when the system clock steps backward. It keeps running, and history records nothing until the clock passes the newest stored sample.
 - A filesystem whose scrub corrected every checksum error it found while vsys was not running no longer reads "New errors since last check" when vsys next starts.
-- A lane with no readable member shows no age or memory in agent views or the export, no age in its Timeline stop line, and no PID in agent detail; old recordings replay with no age or memory.
+- For a lane with no readable member, agent views and exports leave age and memory unknown. Agent detail marks the PID as unavailable, and Timeline shows "up not available" on the stop row.
 - Two dashboards sharing a history database no longer end one with `database is locked` when sample writes overlap; a write waits up to 50 ms. Moving history into it from settings still can.
 - An exported snapshot no longer gives a lane with no readable process a main PID of 0: the JSON carries `null` and the Markdown report writes `?`.
 - On a first sample with neither CPU share read, the CPU wait tile says once that the in-use share is not available, and fits the Resources tile at 100 columns unless a capability reason is added.
