@@ -14,8 +14,10 @@ bun src/main.ts --once             # one JSON snapshot, no terminal; exit 2 on s
 
 ## Test
 
+Before pushing, run the test files your change reaches. Run wider suites only when you are unsure which tests it reaches. The merge queue's CI run proves the whole check contract.
+
 ```sh
-python3 scripts/ci.py              # the whole check contract; run before claiming a change green
+python3 scripts/ci.py              # reproduce a queue failure or check this machine after a system update
 bun test --parallel src/           # the application suites, from the repository root
 python3 -m unittest discover -s scripts -p '*_test.py'
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s warden -p '*_test.py'
