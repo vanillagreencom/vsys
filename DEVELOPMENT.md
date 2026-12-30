@@ -16,7 +16,7 @@ bun src/main.ts --once             # one JSON snapshot, no terminal; exit 2 on s
 
 ```sh
 python3 scripts/ci.py              # the whole check contract; run before claiming a change green
-bun test src/                      # the application suites, from the repository root
+bun test --parallel src/           # the application suites, from the repository root
 python3 -m unittest discover -s scripts -p '*_test.py'
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s warden -p '*_test.py'
 ```
