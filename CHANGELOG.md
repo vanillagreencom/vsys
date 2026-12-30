@@ -4,7 +4,7 @@ Notable changes, per [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). E
 
 ## [Unreleased]
 
-## [0.10.1] - 2026-12-30
+## [0.11.0] - 2026-12-30
 
 ### Added
 
@@ -18,7 +18,7 @@ Notable changes, per [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). E
 
 - The warden's `status.json` adds an `items` list in schema 1.3. Each item gives a level, title, detail and vsys arguments. The warden marks automatic cleanup as `info`.
 - System services show their CPU average so far and its span while the hour average fills.
-- `vsys --once --summary` writes `vsys.summary.v2`. Warnings carry the Home title, `processes` with PIDs and names, and an empty `open` list. Titles that name workers leave `processes` empty.
+- **Breaking:** `vsys --once --summary` adds `title`, `processes` and `open` to warnings. Scripts checking `schema` must accept `vsys.summary.v2`. Existing fields keep their names and meaning.
 - The drive and scrub reporter installers now start each error with one fixed `key=value` line naming what failed, such as `checksum=vsys-smart-report mismatch`, and explain it on the lines after.
 - The vsys installer now opens each refusal it reports with one fixed `key=value` line naming what failed, such as `checksum=vsys-v1.2.0-linux-x86_64.tar.gz mismatch`, then explains it.
 - At 150 columns or more, Resources, Storage and Timeline show details beside the list. Storage wraps cleared error dates. Resources fits the Tasks column on narrower screens.
