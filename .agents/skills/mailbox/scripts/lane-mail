@@ -2972,6 +2972,13 @@ lm_label_due() {
   [ "$HOST" -eq 0 ] && [ "$ITEM" != overseer ] && [ "${KENDEX_LANE_ORIGIN:-}" -ef "$MAIL_ROOT" ] &&
     [ -z "${TMUX_PANE:-}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ -S "${HC_TERMINAL_SOCKET:-}" ] &&
     command -v timeout >/dev/null || return 1
+  local copy
+  # Every checkout copy must be able to keep the advertised count current.
+  # Older copies lack the label writer.
+  for copy in "$MAIL_ROOT"/{skills,.[!.]*/skills}/mailbox/scripts/lane-mail; do
+    [ -f "$copy" ] || continue
+    grep -Fxq -- 'lm_label() {' "$copy" 2>/dev/null || return 1
+  done
   LABEL_PROGRAM="$(type -P hc || type -P herdr-core)"
 }
 
