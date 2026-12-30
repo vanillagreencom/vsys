@@ -1,1 +1,0 @@
-- Agents shows the verified terminal title for unnamed Herdr terminals when the running agent provides one.

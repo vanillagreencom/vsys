@@ -1,1 +1,0 @@
-- A drive reporting no Serial, no WWN and no TimeDetected now shows unknown rather than risk a departed drive's stale reading; one with a TimeDetected is told apart by it like any other drive.
