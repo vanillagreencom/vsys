@@ -5,7 +5,8 @@ A Linux terminal dashboard for agent processes and system health, in TypeScript 
 ## Commands
 
 - Before pushing, run the test files your change reaches. Run wider suites only when you are unsure which tests it reaches.
-- The merge queue's CI run proves the whole check contract. Run `python3 scripts/ci.py` from the repository root to reproduce a failure in the queue or check your machine after a system update.
+- The merge queue runs the checks your change reaches. When CI selects the application job, it runs the whole `scripts/ci.py` contract.
+- Run `python3 scripts/ci.py` from the repository root to reproduce a queue failure or check your machine after a system update.
 - `bun test --parallel src/`: the application suites alone, from the repository root; a run started elsewhere fails and says so.
 - `bun src/main.ts --once`: one JSON snapshot with no terminal, which is how a script sees real output.
 - The repository pins its Bun in `.bun-version` and ships it as a dependency. Where the system Bun differs, prefix a command with `PATH="$PWD/node_modules/.bin:$PATH"`.

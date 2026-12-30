@@ -14,7 +14,7 @@ bun src/main.ts --once             # one JSON snapshot, no terminal; exit 2 on s
 
 ## Test
 
-Before pushing, run the test files your change reaches. Run wider suites only when you are unsure which tests it reaches. The merge queue's CI run proves the whole check contract.
+Before pushing, run the test files your change reaches. Run wider suites only when you are unsure which tests it reaches. The merge queue runs the checks your change reaches. When CI selects the application job, it runs the whole `scripts/ci.py` contract.
 
 ```sh
 python3 scripts/ci.py              # reproduce a queue failure or check this machine after a system update

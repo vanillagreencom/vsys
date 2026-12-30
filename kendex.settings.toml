@@ -130,15 +130,16 @@ DECISIONS_DIR = "docs/decisions"
 
 # Full validation runs at development completion, except in a round that
 # DEV_VALIDATE_CI_CONTEXT below leaves to CI. Submit reuses the round's
-# result for the same commit. The merge group runs the full suites.
-# The pull request run skips them.
+# result for the same commit. The merge group runs the full suites when
+# CI selects the application job. Under queue-only policy the pull request
+# run skips them.
 # scripts/ci.py holds the Python suites and the dependency, lint, type, test
 # and build checks.
 DEV_VALIDATE_CMD = "python3 scripts/ci.py"
 
 # The "main required checks" ruleset (24148612) requires CI on main.
-# The merge group runs the full suites in DEV_VALIDATE_CMD.
-# The pull request run skips them.
+# The merge group runs the full suites in DEV_VALIDATE_CMD when CI selects
+# the application job. Under queue-only policy the pull request run skips them.
 # An empty setting keeps validation local (ci-fallback=setting-empty).
 # See `orch-runtime validate entry --help` for when the worker runs validation locally.
 # A covered fix round on an open pull request also leaves validation to CI.
