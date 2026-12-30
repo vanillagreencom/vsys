@@ -8,7 +8,7 @@
     "start": "bun src/main.ts",
     "lint": "biome check src scripts/*.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test src/",
+    "test": "bun test --parallel src/",
     "build": "bun scripts/build.ts dist",
     "compile": "bun scripts/build.ts compile vsys",
     "smoke": "bun scripts/sample-check.ts bun dist/main.js && bun scripts/sample-check.ts --compile",

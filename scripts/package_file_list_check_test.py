@@ -379,16 +379,13 @@ class InstallScript(unittest.TestCase):
             )
             mv.chmod(0o755)
         if self.fail_old_tree_delete:
-            system_rm = shutil.which("rm", path=os.environ["PATH"])
-            if system_rm is None:
-                raise AssertionError("rm not found")
             rm = commands / "rm"
             rm.write_text(
                 "#!/bin/sh\n"
                 "for arg do\n"
                 "  case \"$arg\" in */.vsys.old.*) exit 41 ;; esac\n"
                 "done\n"
-                f"exec {system_rm} \"$@\"\n"
+                "exec /bin/rm \"$@\"\n"
             )
             rm.chmod(0o755)
         # install.sh and tar's gzip child use only this directory, so the
