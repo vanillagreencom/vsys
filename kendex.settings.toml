@@ -28,14 +28,6 @@ REVIEW_GATE_MODE = "enforce"
 
 # Required status contexts on main, ";"-separated, compared by the standard report.
 GITHUB_STANDARD_CONTEXTS = "CI"
-# Bypass actors the standard report admits, TYPE:ID:MODE ";"-separated: QUEUE
-# on a ruleset holding merge_queue alone, CHECKS on one holding
-# required_status_checks alone. 4925608 is vanillagreen-fleet-lanes, 5115517
-# vanillagreen-overseer; "always" bypasses on a push or a pull request,
-# "pull_request" on a pull request only. The rulesets grant that access;
-# these keys grant none.
-GITHUB_STANDARD_QUEUE_BYPASS = "Integration:4925608:always;Integration:5115517:pull_request"
-GITHUB_STANDARD_CHECKS_BYPASS = "Integration:5115517:pull_request"
 # Review files for the GitHub bots: "on" renders the full doctrine and the
 # bots [bot-instructions.bots] enables; "off" renders local review only.
 GITHUB_STANDARD_BOT_REVIEW = "on"
@@ -114,8 +106,8 @@ SECOND_OPINION_PI_COPILOT_GPT_INLINE_DIFF = "1"
 # The custom Pi command needs its own check of the Copilot seat's GPT-6.1 Sol quota.
 SECOND_OPINION_PI_COPILOT_GPT_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness pi --native-model github-copilot/gpt-6.1-sol --max-pct 100"
 
-# VSYS-ORCH-03 routes the codex entry through this command, with GH_TOKEN removed.
-SECOND_OPINION_CODEX_CMD = "env -u GH_TOKEN codex exec --disable hooks -m codex:standard -s read-only -c model_reasoning_effort=xhigh --ephemeral"
+# VSYS-ORCH-03 routes the codex entry through this command, with GH_TOKEN and GITHUB_TOKEN removed.
+SECOND_OPINION_CODEX_CMD = "env -u GH_TOKEN -u GITHUB_TOKEN codex exec --disable hooks -m codex:standard -s read-only -c model_reasoning_effort=xhigh --ephemeral"
 # The custom Codex command needs the account judge to enforce the binding limit on the allowed accounts.
 SECOND_OPINION_CODEX_ROOM_CMD = ".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --harness codex --native-model codex:standard --binding-floor --max-pct 100"
 
