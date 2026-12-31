@@ -48,7 +48,9 @@ REVIEW_GATE_REFRESH_AUTHOR = "vanillagreen-fleet-lanes[bot]"
 # that cap: every lane runs inside it and must stay inside it. Remedy: run
 # the reproduction as a plain process with its temp dir under the worktree's
 # tmp/, still inside the slice.
-COMMAND_SAFETY_DENY_PATTERN = "(^|[^[:alnum:]_-])systemd-run[[:space:]][^;|&]*Memory(Max|High)=[0-9]+[KkMm]([^[:alnum:]]|$)"
+# One punctuation character may precede the digits, so a quoted value is
+# refused too: the settings loader accepts no quote inside a value.
+COMMAND_SAFETY_DENY_PATTERN = "(^|[^[:alnum:]_-])systemd-run[[:space:]][^;|&]*Memory(Max|High)=[[:punct:]]?[0-9]+[KkMm]([^[:alnum:]]|$)"
 
 # The runtime quiet window.
 ORCH_REPORT_QUIET_HOURS = "21-8"
