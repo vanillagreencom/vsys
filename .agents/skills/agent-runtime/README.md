@@ -85,6 +85,35 @@ A confined worker's commits carry no signature of yours, and a repository that r
 
 On Ubuntu systems with AppArmor's Bubblewrap restrictions, a program inside a confined worker cannot start another user namespace.
 
+### Refuse unprotected starts
+
+Some starts on Linux cannot run in the sandbox. By default such a start goes on, and its launch record names the cause. To have this computer refuse them, put this in `~/.config/kendex/user-settings/env.toml`:
+
+```toml
+[env]
+AGENT_RUNTIME_UNCONFINED_START = "refuse"
+```
+
+An unprotected start then stops before a window opens and prints one line with the cause and the repair:
+
+```text
+agent-runtime: launch-unconfined harness=copilot cause=token-on-session-bus setting=AGENT_RUNTIME_UNCONFINED_START fix=update-copilot-cli
+```
+
+- To turn the setting off, remove its line.
+- The setting is for one computer. A value in a repository's settings, in `.env.local` or in the environment changes nothing.
+- `refuse` is its one word. Any other word, or a settings file that cannot be read, also refuses an unprotected start. The line names the word or the file.
+- `orch-runtime ready --duty launch` names each assistant that would be refused, before a start. A start that names no grants is refused only when it starts.
+
+These starts stay outside the setting:
+
+- An assistant you start by hand.
+- A helper process that `agent-runtime process lead` starts.
+- A controller, such as an overseer or Jarvis's own session.
+- A hosted start. Its host protects it.
+- A service that asks for `unattended-words` and runs the assistant itself.
+- Every start on macOS.
+
 ## Account roster
 
 `agent-runtime accounts roster` returns each account's usage data in `result.rows[].record`.
@@ -93,7 +122,7 @@ The host renews Claude access tokens with ten minutes left, so it updates the sh
 
 - The orch fleet watch owns the renewal schedule. Each observation pass, every 240 seconds by default, renews the account of each confined Claude worker of the same user on the machine, whatever fleet started it.
 - The schedule serves workers whose seat view binds the account's credentials read-only, which cannot refresh their own sign-in. A confined worker that refreshes a writable seat of its own, such as a lane-host worker's `/run/kendex-seat`, names no configured account folder, and the schedule skips it as unconfigured.
-- A protected local Linux Claude worker's read-only copy holds its Claude access token and sign-in metadata. The host keeps the Claude refresh token in the account's own file.
+- A protected local Linux Claude worker's read-only copy holds only its Claude access token and sign-in metadata. The host keeps the Claude refresh token in the account's own file.
 - On Linux, the fleet watch checks for sign-in changes every 250 ms while it has a protected Claude worker. It updates the worker's read-only copy whoever renewed the sign-in. A machine stall or a fleet lock held for more than about a second during renewal can still fail a prompt. The next prompt can use the new sign-in in the same session.
 - A worker is found by the command name `claude` or that of the Claude binary `AGENT_RUNTIME_HARNESS_BINARIES` names. The schedule renews only a worker's Claude home that is one of the configured account folders.
 - A machine with no fleet watch has no schedule. There, something must read accounts at least once every four minutes, since an account read also renews a token inside the window.
